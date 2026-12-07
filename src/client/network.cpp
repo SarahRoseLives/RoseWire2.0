@@ -143,7 +143,9 @@ bool NetworkClient::start(const ClientConfig& cfg, const Identity& identity, std
     state_.sharedBytes = shared_.totalBytes;
 
     channelsPath_ = cfg.configDir + "/channels.bin";
+    channelSharesPath_ = cfg.configDir + "/channel_shares.conf";
     loadChannelStore();
+    loadChannelShares();
     ensureBuiltinChannel();
     pushToast("RoseWire ready. Connecting to bootstrap " + cfg.bootstrapHost + ":" +
               std::to_string(cfg.bootstrapPort) + "...");

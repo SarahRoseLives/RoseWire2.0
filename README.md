@@ -304,11 +304,12 @@ sysctl -w net.ipv4.ip_forward=0
 
 ### Channel file shares
 
-Each channel can point at its own share folder from **Channels → Settings**.
-The channel's **Search Files** tab searches only peers in that channel, and the
-Peer Browser shows only that peer's files for the selected channel. Clearing a
-share removes the remote channel index. Channel share paths are persisted in
-`<config>/channel_shares.conf`.
+Each channel can point at its own share folder from **Channels → Settings**;
+use **Browse...** to open RoseWire’s in-app folder browser, navigate to a folder, and click **Use This Folder** (or type the path and click **Set share**). The
+channel's **Search Files** tab searches only peers in that channel, and the Peer
+Browser shows only that peer's files for the selected channel. Clearing a share
+removes the remote channel index. Channel share paths persist across restarts
+in `<config>/channel_shares.conf`.
 
 Peers exchange small channel file summaries first. **Search Files** sends a
 debounced, channel-scoped query to online members; each peer searches only its

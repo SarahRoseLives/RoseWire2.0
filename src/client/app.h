@@ -38,6 +38,7 @@ private:
     void drawBrowseChannelsDialog(NetState& st);
     void drawChannelManagerDialog(NetState& st);
     void drawImportInviteDialog(NetState& st);
+    void drawShareBrowserDialog(NetState& st);
 
     ChannelState* selectedChannel(NetState& st);
     bool amIAdmin(const ChannelState& ch, NetState& st);
@@ -62,6 +63,7 @@ private:
     bool showBrowseChannels_ = false;
     bool showChannelManager_ = false;
     bool showImportInvite_ = false;
+    bool showShareBrowser_ = false;
 
     char nickBuf_[64] = {0};
     char chatBuf_[4096] = {0};
@@ -70,6 +72,9 @@ private:
     char channelName_[64] = {0};
     char sharePath_[1024] = {0};
     std::string sharePathChannel_;
+    char shareBrowserPath_[4096] = {0};
+    std::string shareBrowserChannel_;
+    std::string shareBrowserError_;
     char channelTopic_[256] = {0};
     bool createPrivate_ = false;
     char directoryFilter_[128] = {0};

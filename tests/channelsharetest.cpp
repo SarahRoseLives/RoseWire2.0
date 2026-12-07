@@ -234,6 +234,19 @@ int main() {
     CHECK(channelFiles(nc, a.idHex(), ch1Id).empty(), "C cannot see channel one index after joining two");
 
     na.stop(); nb.stop(); nc.stop();
+
+    // Restarting a client must reload the persisted channel share.
+    NetworkClient reloaded;
+    CHECK(reloaded.start(ca, a, err), ("reload start: " + err).c_str());
+    {
+        std::lock_guard<std::mutex> lk(reloaded.mutex());
+        auto it = reloaded.state().channelShareRoots.find(ch2Id);
+        CHECK(it != reloaded.state().channelShareRoots.end() &&
+                  it->second == (base / "a" / "two").string(),
+              "channel share persists across restart");
+    }
+    reloaded.stop();
+
     kill(pid, SIGTERM);
     waitpid(pid, nullptr, 0);
     std::error_code ec;

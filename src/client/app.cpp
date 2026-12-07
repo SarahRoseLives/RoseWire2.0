@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <map>
 #include <set>
 
@@ -78,6 +79,7 @@ bool peerInChannel(const ChannelState& ch, const std::string& peerId) {
 }
 
 bool peerOnline(const NetPeer& p) { return p.online || p.route != RouteKind::Offline; }
+
 
 } // namespace
 
@@ -161,6 +163,7 @@ void App::draw() {
     drawBrowseChannelsDialog(st);
     drawChannelManagerDialog(st);
     drawImportInviteDialog(st);
+    drawShareBrowserDialog(st);
     if (showMetrics_) drawMetrics(st);
     if (editingNick_) drawNickBar(st);
     drawToasts();
@@ -631,7 +634,7 @@ void App::drawSearch(NetState& st, ChannelState& channel) {
     if (ImGui::BeginTable("##searchtable", 4, flags,
                           ImVec2(0.0f, ImGui::GetContentRegionAvail().y))) {
         ImGui::TableSetupColumn("File Name", ImGuiTableColumnFlags_WidthStretch, 3.0f);
-        ImGui::TableSetupColumn("Peer", ImGuiTableColumnFlags_WidthFixed, 150.0f);
+        ImGui::TableSetupColumn("Peer", ImGuiTableColumnFlags_WidthFixed, 180.0f);
         ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, 80.0f);
         ImGui::TableSetupColumn("Get", ImGuiTableColumnFlags_WidthFixed, 56.0f);
         ImGui::TableSetupScrollFreeze(0, 1);
@@ -721,10 +724,6 @@ void App::drawPeerBrowser(NetState& st) {
                              sizeof peerFilter_);
     ImGui::Separator();
 
-    std::string shareChannel;
-    if (ChannelState* sc = selectedChannel(st); sc && sc->joined)
-        shareChannel = channelIdHex(sc->manifest.id);
-
     ImGui::BeginChild("##peertree", ImVec2(0, -1), false);
     if (!channelEntries) {
         uint32_t expected = 0;
@@ -770,16 +769,9 @@ void App::drawPeerBrowser(NetState& st) {
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", f->name.c_str());
                 ImGui::SameLine();
                 ImGui::TextDisabled("(%s)", humanBytes(f->size).c_str());
-                ImGui::SameLine(ImGui::GetWindowWidth() - 116.0f);
+                ImGui::SameLine(ImGui::GetWindowWidth() - 70.0f);
                 if (ImGui::SmallButton("Get"))
                     net_.requestChannelFile(peer.id, chId, hexEncode(f->id.data(), 32));
-                ImGui::SameLine();
-                ImGui::BeginDisabled(shareChannel.empty());
-                if (ImGui::SmallButton("Share")) {
-                    net_.sendChannelChat(shareChannel, "sharing a file from the swarm", f->folder,
-                                         f->name, peer.id, peer.nickname);
-                }
-                ImGui::EndDisabled();
                 ImGui::PopID();
             }
             ImGui::TreePop();
@@ -795,9 +787,16 @@ void App::drawTransfers(NetState& st) {
     ImGui::Begin("Transfers");
     ImGui::TextDisabled("BLAKE2b chunk verification active");
     int active = 0;
-    for (auto& t : st.transfers) if (t.active) ++active;
+    int activeUp = 0;
+    int activeDown = 0;
+    for (auto& t : st.transfers) {
+        if (!t.active) continue;
+        ++active;
+        if (t.outgoing) ++activeUp;
+        else ++activeDown;
+    }
     ImGui::SameLine();
-    ImGui::TextDisabled("| %d active", active);
+    ImGui::TextDisabled("| %d active (%d up, %d down)", active, activeUp, activeDown);
     ImGui::SameLine(ImGui::GetWindowWidth() - 110.0f);
     if (ImGui::SmallButton("Clear Done")) net_.clearCompletedTransfers();
 
@@ -805,7 +804,7 @@ void App::drawTransfers(NetState& st) {
                                   ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp;
     if (ImGui::BeginTable("##transfers", 5, flags)) {
         ImGui::TableSetupColumn("File", ImGuiTableColumnFlags_WidthStretch, 2.4f);
-        ImGui::TableSetupColumn("Peer", ImGuiTableColumnFlags_WidthFixed, 150.0f);
+        ImGui::TableSetupColumn("Peer", ImGuiTableColumnFlags_WidthFixed, 180.0f);
         ImGui::TableSetupColumn("Route", ImGuiTableColumnFlags_WidthFixed, 130.0f);
         ImGui::TableSetupColumn("Speed", ImGuiTableColumnFlags_WidthFixed, 110.0f);
         ImGui::TableSetupColumn("Progress", ImGuiTableColumnFlags_WidthFixed, 220.0f);
@@ -824,7 +823,14 @@ void App::drawTransfers(NetState& st) {
             if (ImGui::IsItemHovered())
                 ImGui::SetTooltip("%s\n%s", t.fileName.c_str(), t.path.c_str());
             ImGui::TableSetColumnIndex(1);
-            ImGui::TextUnformatted(("@" + t.peerName).c_str());
+            {
+                ImVec4 dirColor = t.outgoing ? hexColor("#fbbf24") : hexColor("#4ade80");
+                ImGui::TextColored(dirColor, t.outgoing ? "↑ To @%s" : "↓ From @%s",
+                                   t.peerName.c_str());
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip(t.outgoing ? "Uploading to @%s" : "Downloading from @%s",
+                                      t.peerName.c_str());
+            }
             ImGui::TableSetColumnIndex(2);
             ImGui::TextDisabled("%s", t.route.c_str());
             ImGui::TableSetColumnIndex(3);
@@ -983,6 +989,15 @@ void App::drawChannelManagerDialog(NetState& st) {
     ImGui::SetNextItemWidth(-1.0f);
     ImGui::InputTextWithHint("##channelshare", "folder path shared with this channel only",
                              sharePath_, sizeof sharePath_);
+    if (ImGui::Button("Browse...")) {
+        showShareBrowser_ = true;
+        shareBrowserChannel_ = id;
+        shareBrowserError_.clear();
+        const char* home = getenv("HOME");
+        const char* initial = sharePath_[0] ? sharePath_ : (home ? home : "/");
+        std::snprintf(shareBrowserPath_, sizeof shareBrowserPath_, "%s", initial);
+    }
+    ImGui::SameLine();
     if (ImGui::Button("Set share")) net_.setChannelShare(id, sharePath_);
     ImGui::SameLine();
     ImGui::BeginDisabled(st.channelShareRoots.find(id) == st.channelShareRoots.end());
@@ -1093,6 +1108,89 @@ void App::drawChannelManagerDialog(NetState& st) {
             ImGui::TextDisabled("Removing members rotates the roster version.");
         }
     }
+    ImGui::End();
+}
+
+void App::drawShareBrowserDialog(NetState& st) {
+    if (!showShareBrowser_) return;
+    ImGui::SetNextWindowSize(ImVec2(680.0f, 520.0f), ImGuiCond_FirstUseEver);
+    ImGui::Begin("Select Channel Share Folder", &showShareBrowser_,
+                 ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoSavedSettings);
+
+    ImGui::SetNextItemWidth(-150.0f);
+    ImGui::InputText("##sharebrowserpath", shareBrowserPath_, sizeof shareBrowserPath_);
+    ImGui::SameLine();
+    if (ImGui::Button("Go")) {
+        std::error_code ec;
+        std::filesystem::path p(shareBrowserPath_);
+        if (!std::filesystem::is_directory(p, ec)) shareBrowserError_ = "Not a directory";
+        else shareBrowserError_.clear();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Home")) {
+        const char* home = getenv("HOME");
+        std::snprintf(shareBrowserPath_, sizeof shareBrowserPath_, "%s", home ? home : "/");
+        shareBrowserError_.clear();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Up")) {
+        std::filesystem::path p(shareBrowserPath_);
+        auto parent = p.parent_path();
+        if (!parent.empty()) {
+            std::snprintf(shareBrowserPath_, sizeof shareBrowserPath_, "%s", parent.string().c_str());
+            shareBrowserError_.clear();
+        }
+    }
+
+    std::filesystem::path current(shareBrowserPath_);
+    std::error_code ec;
+    if (!std::filesystem::is_directory(current, ec)) {
+        ImGui::TextColored(hexColor("#f87171"), "Not a directory: %s", shareBrowserPath_);
+    } else {
+        ImGui::TextDisabled("%s", current.string().c_str());
+        std::vector<std::string> dirs;
+        std::filesystem::directory_iterator it(current,
+            std::filesystem::directory_options::skip_permission_denied, ec);
+        std::filesystem::directory_iterator end;
+        for (; !ec && it != end; it.increment(ec)) {
+            std::error_code fec;
+            if (!it->is_directory(fec) || fec) continue;
+            std::string name = it->path().filename().string();
+            if (name.empty() || name[0] == '.') continue;
+            dirs.push_back(name);
+        }
+        std::sort(dirs.begin(), dirs.end());
+        ImGui::BeginChild("##sharesubdirs", ImVec2(0, -44), true);
+        for (auto& name : dirs) {
+            std::string label = name + "/";
+            if (ImGui::Selectable(label.c_str())) {
+                std::filesystem::path next = current / name;
+                std::snprintf(shareBrowserPath_, sizeof shareBrowserPath_, "%s",
+                              next.string().c_str());
+                shareBrowserError_.clear();
+            }
+        }
+        if (dirs.empty()) ImGui::TextDisabled("No subfolders here.");
+        ImGui::EndChild();
+    }
+
+    if (!shareBrowserError_.empty())
+        ImGui::TextColored(hexColor("#f87171"), "%s", shareBrowserError_.c_str());
+    if (ImGui::Button("Use This Folder")) {
+        std::filesystem::path p(shareBrowserPath_);
+        std::error_code uec;
+        if (std::filesystem::is_directory(p, uec)) {
+            std::string chosen = p.lexically_normal().string();
+            std::snprintf(sharePath_, sizeof sharePath_, "%s", chosen.c_str());
+            net_.setChannelShare(shareBrowserChannel_, chosen);
+            appToast(st, "Channel share set to " + chosen);
+            showShareBrowser_ = false;
+        } else {
+            shareBrowserError_ = "Select an existing directory first";
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel")) showShareBrowser_ = false;
     ImGui::End();
 }
 
