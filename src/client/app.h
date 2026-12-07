@@ -1,0 +1,88 @@
+#pragma once
+#include "client/network.h"
+
+#include <imgui.h>
+
+#include <deque>
+#include <string>
+#include <vector>
+
+struct GLFWwindow;
+
+namespace rw {
+
+class App {
+public:
+    App(NetworkClient& net, GLFWwindow* window);
+
+    void draw();
+
+    void setResetLayout(bool v) { resetLayout_ = v; }
+    void setNeedsInitialLayout(bool v) { needsInitialLayout_ = v; }
+
+private:
+    void drawMenuBar(NetState& st);
+    void drawNickBar(NetState& st);
+    void buildLayout(ImGuiID dockId);
+    void drawLeftPanel(NetState& st);
+    void drawCenterPanel(NetState& st);
+    void drawChat(NetState& st, ChannelState& channel);
+    void drawSearch(NetState& st);
+    void drawPeerBrowser(NetState& st);
+    void drawTransfers(NetState& st);
+    void drawMetrics(NetState& st);
+    void drawToasts();
+    void collectToasts(NetState& st);
+
+    void drawCreateChannelDialog(NetState& st);
+    void drawBrowseChannelsDialog(NetState& st);
+    void drawChannelManagerDialog(NetState& st);
+    void drawImportInviteDialog(NetState& st);
+
+    ChannelState* selectedChannel(NetState& st);
+    bool amIAdmin(const ChannelState& ch, NetState& st);
+    std::string peerLabel(NetState& st, const std::string& peerId);
+    void appToast(NetState& st, const std::string& text);
+
+    NetworkClient& net_;
+    GLFWwindow* window_ = nullptr;
+
+    bool layoutBuilt_ = false;
+    int resizeRebuilds_ = 0;
+    ImVec2 builtSize_ = ImVec2(0, 0);
+    bool resetLayout_ = false;
+    bool needsInitialLayout_ = false;
+    bool classic_ = false;
+    bool showMetrics_ = false;
+    bool showOffline_ = true;
+    bool editingNick_ = false;
+    bool refocusChat_ = false;
+
+    bool showCreateChannel_ = false;
+    bool showBrowseChannels_ = false;
+    bool showChannelManager_ = false;
+    bool showImportInvite_ = false;
+
+    char nickBuf_[64] = {0};
+    char chatBuf_[4096] = {0};
+    char searchBuf_[256] = {0};
+    char peerFilter_[128] = {0};
+    char channelName_[64] = {0};
+    char channelTopic_[256] = {0};
+    bool createPrivate_ = false;
+    char directoryFilter_[128] = {0};
+    char inviteCodeInput_[2048] = {0};
+    char invitePeerFilter_[64] = {0};
+
+    std::string selectedChannel_;
+    std::string selectedPeer_;
+    std::string inviteTargetPeer_;
+
+    struct Toast {
+        std::string text;
+        uint64_t expires = 0;
+    };
+    std::deque<Toast> toasts_;
+};
+
+} // namespace rw

@@ -1,0 +1,2254 @@
+#include "client/network.h"
+#include "core/net.h"
+#include "core/util.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <set>
+
+#include <fcntl.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+namespace fs = std::filesystem;
+
+namespace rw {
+
+const char* routeLabel(RouteKind k) {
+    switch (k) {
+    case RouteKind::Direct: return "Direct P2P";
+    case RouteKind::PeerRelay: return "Peer relay";
+    case RouteKind::BootstrapRelay: return "Bootstrap relay";
+    case RouteKind::Connecting: return "Connecting";
+    case RouteKind::Offline: return "Offline";
+    }
+    return "Offline";
+}
+
+namespace {
+
+Key32 keyFromHex(const std::string& hex) {
+    Key32 k{};
+    auto v = hexDecode(hex);
+    std::memcpy(k.data(), v.data(), std::min<size_t>(v.size(), 32));
+    return k;
+}
+
+std::string idHexOf(const Key32& k) { return hexEncode(k.data(), k.size()); }
+
+uint64_t randomU64() {
+    auto b = randomBytes(8);
+    uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) v |= uint64_t(b[size_t(i)]) << (8 * i);
+    return v ? v : 1;
+}
+
+std::string peerColor(const std::string& id) {
+    uint32_t h = 2166136261u;
+    for (unsigned char c : id) { h ^= c; h *= 16777619u; }
+    double hue = double(h % 360);
+    double s = 0.52, v = 0.96;
+    double c = v * s;
+    double x = c * (1 - std::abs(std::fmod(hue / 60.0, 2.0) - 1));
+    double m = v - c;
+    double r = 0, g = 0, b = 0;
+    if (hue < 60) { r = c; g = x; }
+    else if (hue < 120) { r = x; g = c; }
+    else if (hue < 180) { g = c; b = x; }
+    else if (hue < 240) { g = x; b = c; }
+    else if (hue < 300) { r = x; b = c; }
+    else { r = c; b = x; }
+    char buf[16];
+    std::snprintf(buf, sizeof buf, "#%02x%02x%02x", int((r + m) * 255), int((g + m) * 255),
+                  int((b + m) * 255));
+    return buf;
+}
+
+bool nameInList(const std::vector<std::string>& list, const std::string& name) {
+    if (name.empty()) return false;
+    return std::find(list.begin(), list.end(), name) != list.end();
+}
+
+} // namespace
+
+NetworkClient::NetworkClient() = default;
+NetworkClient::~NetworkClient() { stop(); }
+
+bool NetworkClient::start(const ClientConfig& cfg, const Identity& identity, std::string& err) {
+    cryptoInit();
+    initWebRtc();
+    cfg_ = cfg;
+    if (cfg_.nickname.size() > 40) cfg_.nickname.resize(40);
+    identity_ = identity;
+    identity_.nickname = cfg_.nickname;
+
+    state_ = NetState{};
+    state_.localId = identity_.idHex();
+    state_.nickname = cfg.nickname;
+    state_.shareDir = cfg.shareDir;
+    state_.downloadDir = cfg.downloadDir;
+    state_.bootstrapHost = cfg.bootstrapHost;
+    state_.bootstrapPort = cfg.bootstrapPort;
+    state_.forceRelay = cfg.forceRelay;
+    state_.startedMs = nowMs();
+
+    std::error_code ec;
+    fs::create_directories(cfg.shareDir, ec);
+    fs::create_directories(cfg.downloadDir, ec);
+    ensureDirectory(cfg.downloadDir);
+
+    shared_.scan(cfg.shareDir);
+    state_.sharedCount = shared_.files.size();
+    state_.sharedBytes = shared_.totalBytes;
+
+    channelsPath_ = cfg.configDir + "/channels.bin";
+    loadChannelStore();
+    ensureBuiltinChannel();
+    pushToast("RoseWire ready. Connecting to bootstrap " + cfg.bootstrapHost + ":" +
+              std::to_string(cfg.bootstrapPort) + "...");
+
+    listenFd_ = createListener("", cfg.listenPort, err);
+    if (listenFd_ < 0) {
+        err = "failed to open listening socket: " + err;
+        return false;
+    }
+    uint16_t actualPort = localPort(listenFd_);
+    cfg_.listenPort = actualPort;
+    state_.listenPort = actualPort;
+
+    int p[2];
+    if (pipe(p) != 0) {
+        err = "failed to create wake pipe";
+        close(listenFd_);
+        listenFd_ = -1;
+        return false;
+    }
+    wakePipe_[0] = p[0];
+    wakePipe_[1] = p[1];
+    setNonBlocking(wakePipe_[0]);
+    setNonBlocking(wakePipe_[1]);
+
+    running_.store(true);
+    thread_ = std::thread([this] { run(); });
+    return true;
+}
+
+void NetworkClient::stop() {
+    if (!running_.exchange(false)) return;
+    if (wakePipe_[1] >= 0) {
+        char b = 1;
+        (void)!write(wakePipe_[1], &b, 1);
+    }
+    if (thread_.joinable()) thread_.join();
+    if (wakePipe_[0] >= 0) close(wakePipe_[0]);
+    if (wakePipe_[1] >= 0) close(wakePipe_[1]);
+    wakePipe_[0] = wakePipe_[1] = -1;
+    if (listenFd_ >= 0) close(listenFd_);
+    listenFd_ = -1;
+}
+
+// ---------------------------------------------------------------------------
+// Public command API (called from the UI thread)
+// ---------------------------------------------------------------------------
+
+void NetworkClient::createChannel(const std::string& name, const std::string& topic,
+                                  bool isPrivate) {
+    std::lock_guard<std::mutex> lk(cmdMu_);
+    Command c;
+    c.type = Command::CreateChannel;
+    c.a = name;
+    c.b = topic;
+    c.flag = isPrivate;
+    commands_.push_back(std::move(c));
+    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+}
+void NetworkClient::joinPublicChannel(const std::string& channelIdHex) {
+    std::lock_guard<std::mutex> lk(cmdMu_);
+    Command c;
+    c.type = Command::JoinPublic;
+    c.a = channelIdHex;
+    commands_.push_back(std::move(c));
+    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+}
+void NetworkClient::leaveChannel(const std::string& channelIdHex) {
+    std::lock_guard<std::mutex> lk(cmdMu_);
+    Command c;
+    c.type = Command::LeaveChannel;
+    c.a = channelIdHex;
+    commands_.push_back(std::move(c));
+    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+}
+void NetworkClient::sendChannelChat(const std::string& channelIdHex, const std::string& text,
+                                    const std::string& fileFolder, const std::string& fileName,
+                                    const std::string& fileOwnerId,
+                                    const std::string& fileOwnerName) {
+    std::lock_guard<std::mutex> lk(cmdMu_);
+    Command c;
+    c.type = Command::ChannelChat;
+    c.a = channelIdHex;
+    c.b = text;
+    c.c = fileFolder;
+    c.d = fileName;
+    c.e = fileOwnerId;
+    c.f = fileOwnerName;
+    commands_.push_back(std::move(c));
+    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+}
+void NetworkClient::inviteToChannel(const std::string& channelIdHex, const std::string& peerIdHex) {
+    std::lock_guard<std::mutex> lk(cmdMu_);
+    Command c;
+    c.type = Command::InviteMember;
+    c.a = channelIdHex;
+    c.b = peerIdHex;
+    commands_.push_back(std::move(c));
+    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+}
+void NetworkClient::removeChannelMember(const std::string& channelIdHex,
+                                        const std::string& peerIdHex) {
+    std::lock_guard<std::mutex> lk(cmdMu_);
+    Command c;
+    c.type = Command::RemoveMember;
+    c.a = channelIdHex;
+    c.b = peerIdHex;
+    commands_.push_back(std::move(c));
+    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+}
+void NetworkClient::generateInviteCode(const std::string& channelIdHex) {
+    std::lock_guard<std::mutex> lk(cmdMu_);
+    Command c;
+    c.type = Command::GenerateInvite;
+    c.a = channelIdHex;
+    commands_.push_back(std::move(c));
+    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+}
+void NetworkClient::importInviteCode(const std::string& code) {
+    std::lock_guard<std::mutex> lk(cmdMu_);
+    Command c;
+    c.type = Command::ImportInvite;
+    c.a = code;
+    commands_.push_back(std::move(c));
+    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+}
+void NetworkClient::approveJoin(const std::string& channelIdHex,
+                                const std::string& requesterIdHex) {
+    std::lock_guard<std::mutex> lk(cmdMu_);
+    Command c;
+    c.type = Command::ApproveJoin;
+    c.a = channelIdHex;
+    c.b = requesterIdHex;
+    commands_.push_back(std::move(c));
+    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+}
+void NetworkClient::rejectJoin(const std::string& channelIdHex,
+                               const std::string& requesterIdHex) {
+    std::lock_guard<std::mutex> lk(cmdMu_);
+    Command c;
+    c.type = Command::RejectJoin;
+    c.a = channelIdHex;
+    c.b = requesterIdHex;
+    commands_.push_back(std::move(c));
+    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+}
+void NetworkClient::requestChannelDirectory() {
+    std::lock_guard<std::mutex> lk(cmdMu_);
+    Command c;
+    c.type = Command::Directory;
+    commands_.push_back(std::move(c));
+    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+}
+
+void NetworkClient::requestFile(const std::string& peerId, const std::string& fileIdHex) {
+    std::lock_guard<std::mutex> lk(cmdMu_);
+    Command c;
+    c.type = Command::RequestFile;
+    c.a = peerId;
+    c.b = fileIdHex;
+    commands_.push_back(std::move(c));
+    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+}
+
+void NetworkClient::setNickname(const std::string& nickname) {
+    std::lock_guard<std::mutex> lk(cmdMu_);
+    Command c;
+    c.type = Command::Nick;
+    c.a = nickname;
+    commands_.push_back(std::move(c));
+    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+}
+
+void NetworkClient::rescan() {
+    std::lock_guard<std::mutex> lk(cmdMu_);
+    Command c;
+    c.type = Command::Rescan;
+    commands_.push_back(std::move(c));
+    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+}
+
+void NetworkClient::setForceRelay(bool enabled) {
+    std::lock_guard<std::mutex> lk(cmdMu_);
+    Command c;
+    c.type = Command::ForceRelay;
+    c.flag = enabled;
+    commands_.push_back(std::move(c));
+    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+}
+
+void NetworkClient::reconnectBootstrap() {
+    std::lock_guard<std::mutex> lk(cmdMu_);
+    Command c;
+    c.type = Command::Reconnect;
+    commands_.push_back(std::move(c));
+    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+}
+
+void NetworkClient::clearCompletedTransfers() {
+    std::lock_guard<std::mutex> lk(cmdMu_);
+    Command c;
+    c.type = Command::ClearDone;
+    commands_.push_back(std::move(c));
+    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+}
+
+void NetworkClient::dismissPeer(const std::string& peerId) {
+    std::lock_guard<std::mutex> lk(cmdMu_);
+    Command c;
+    c.type = Command::DismissPeer;
+    c.a = peerId;
+    commands_.push_back(std::move(c));
+    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+}
+
+// ---------------------------------------------------------------------------
+// Main loop
+// ---------------------------------------------------------------------------
+
+void NetworkClient::run() {
+    uint64_t lastPublish = 0;
+    while (running_.load(std::memory_order_relaxed)) {
+        std::vector<struct pollfd> pfds;
+        std::vector<int> tags; // -2 listener, -1 wake, >=0 conn fd
+        if (listenFd_ >= 0) {
+            pfds.push_back({listenFd_, POLLIN, 0});
+            tags.push_back(-2);
+        }
+        pfds.push_back({wakePipe_[0], POLLIN, 0});
+        tags.push_back(-1);
+        for (auto& [fd, c] : conns_) {
+            if (c->closing) continue;
+            short ev = POLLIN;
+            if (c->kind == Conn::PendingBootstrap || c->kind == Conn::PendingDirect)
+                ev = POLLOUT;
+            else if (!c->out.empty())
+                ev |= POLLOUT;
+            pfds.push_back({fd, ev, 0});
+            tags.push_back(fd);
+        }
+
+        int pr = poll(pfds.data(), pfds.size(), 20);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            logError("client poll: %s", std::strerror(errno));
+            break;
+        }
+
+        for (size_t i = 0; i < pfds.size(); ++i) {
+            int tag = tags[i];
+            if (tag == -2) {
+                if (pfds[i].revents & POLLIN) {
+                    for (;;) {
+                        std::string ip;
+                        uint16_t port = 0;
+                        int fd = acceptConn(listenFd_, ip, port);
+                        if (fd < 0) break;
+                        if (conns_.size() > 512) { close(fd); continue; }
+                        Conn* c = addConn(fd, Conn::DirectIn);
+                        uint64_t ch = makeDirectChannel(fd, false, {});
+                        c->channelId = ch;
+                        logInfo("inbound peer connection from %s:%u", ip.c_str(), unsigned(port));
+                    }
+                }
+                continue;
+            }
+            if (tag == -1) {
+                char buf[64];
+                while (read(wakePipe_[0], buf, sizeof buf) > 0) {}
+                continue;
+            }
+            auto it = conns_.find(tag);
+            if (it == conns_.end()) continue;
+            Conn& c = *it->second;
+            if (pfds[i].revents & (POLLERR | POLLHUP)) {
+                c.closing = true;
+                continue;
+            }
+            if (c.kind == Conn::PendingBootstrap || c.kind == Conn::PendingDirect) {
+                if (pfds[i].revents & (POLLOUT | POLLIN)) finishPending(c);
+                continue;
+            }
+            if (pfds[i].revents & POLLIN) {
+                uint8_t buf[65536];
+                for (;;) {
+                    ssize_t n = recv(c.fd, buf, sizeof buf, 0);
+                    if (n > 0) {
+                        c.lastRecv = nowMs();
+                        c.parser.append(buf, size_t(n));
+                        while (auto payload = c.parser.next()) {
+                            if (c.kind == Conn::Bootstrap) handleBootstrap(c, *payload);
+                            else handleDirect(c, *payload);
+                            if (c.closing) break;
+                        }
+                        if (c.parser.error()) c.closing = true;
+                        if (c.closing) break;
+                        continue;
+                    }
+                    if (n == 0) { c.closing = true; break; }
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                    c.closing = true;
+                    break;
+                }
+            }
+            if (!c.closing && (pfds[i].revents & POLLOUT)) flushConn(c);
+        }
+
+        drainCommands();
+        drainRtcEvents();
+        uint64_t now = nowMs();
+        tick(now);
+        flushWebRtc();
+        reapClosed();
+        for (auto& [fd, c] : conns_) {
+            if (!c->closing && !c->out.empty() &&
+                c->kind != Conn::PendingBootstrap && c->kind != Conn::PendingDirect)
+                flushConn(*c);
+        }
+        if (now - lastPublish > 1000) {
+            lastPublish = now;
+            recomputeCounts();
+        }
+    }
+
+    closeAllWebRtc();
+    for (auto& [fd, c] : conns_) if (fd >= 0) close(fd);
+    conns_.clear();
+    channels_.clear();
+}
+
+void NetworkClient::drainCommands() {
+    std::deque<Command> local;
+    {
+        std::lock_guard<std::mutex> lk(cmdMu_);
+        local.swap(commands_);
+    }
+    for (auto& cmd : local) {
+        switch (cmd.type) {
+        case Command::ChannelChat:
+            doSendChannelChat(cmd.a, cmd.b, cmd.c, cmd.d, cmd.e, cmd.f);
+            break;
+        case Command::CreateChannel:
+            doCreateChannel(cmd.a, cmd.b, cmd.flag);
+            break;
+        case Command::JoinPublic:
+            doJoinPublic(cmd.a);
+            break;
+        case Command::LeaveChannel:
+            doLeaveChannel(cmd.a);
+            break;
+        case Command::InviteMember:
+            doInviteMember(cmd.a, cmd.b);
+            break;
+        case Command::RemoveMember:
+            doRemoveMember(cmd.a, cmd.b);
+            break;
+        case Command::GenerateInvite:
+            doGenerateInvite(cmd.a);
+            break;
+        case Command::ImportInvite:
+            doImportInvite(cmd.a);
+            break;
+        case Command::ApproveJoin:
+            doApproveJoin(cmd.a, cmd.b);
+            break;
+        case Command::RejectJoin:
+            doRejectJoin(cmd.a, cmd.b);
+            break;
+        case Command::Directory:
+            doDirectoryRequest();
+            break;
+        case Command::RequestFile: {
+            std::string peerId = cmd.a;
+            std::string fileId = cmd.b;
+            FileEntry entry;
+            bool found = false;
+            {
+                std::lock_guard<std::mutex> lk(stateMu_);
+                auto pit = state_.peers.find(peerId);
+                if (pit != state_.peers.end()) {
+                    for (auto& f : pit->second.files) {
+                        if (hexEncode(f.id.data(), 32) == fileId) {
+                            entry = f;
+                            found = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!found) {
+                pushToast("File is no longer in that peer's index");
+                break;
+            }
+            ensureDirectory(cfg_.downloadDir);
+            uint64_t id = nextTransferId_++;
+            std::string safeName = sanitizeFilename(entry.name);
+            std::string path = uniqueDownloadPath(cfg_.downloadDir, safeName);
+            Download d;
+            d.peerId = peerId;
+            d.transferId = id;
+            d.path = path;
+            d.fileId = entry.id;
+            d.size = entry.size;
+            downloads_[id] = d;
+            {
+                std::lock_guard<std::mutex> lk(stateMu_);
+                NetTransfer t;
+                t.id = id;
+                t.wireId = id;
+                t.fileName = entry.name;
+                t.folder = entry.folder;
+                t.peerId = peerId;
+                auto pit = state_.peers.find(peerId);
+                t.peerName = pit != state_.peers.end() ? pit->second.nickname : shortId(peerId);
+                t.path = path;
+                t.size = entry.size;
+                t.active = true;
+                t.startedMs = nowMs();
+                t.lastUpdateMs = t.startedMs;
+                t.route = pit != state_.peers.end() ? routeLabel(pit->second.route) : "Pending";
+                state_.transfers.insert(state_.transfers.begin(), t);
+            }
+            Writer w = message(Msg::FileRequest);
+            w.u64(id);
+            writeKey32(w, entry.id);
+            sendToPeer(peerId, w.take());
+            pushToast("Queued \"" + entry.name + "\" from @" +
+                      shortId(peerId, 4, 4));
+            wanted_.insert(peerId);
+            break;
+        }
+        case Command::Nick: {
+            std::string nick = cmd.a.substr(0, 40);
+            if (nick.empty()) break;
+            cfg_.nickname = nick;
+            identity_.nickname = nick;
+            {
+                std::lock_guard<std::mutex> lk(stateMu_);
+                state_.nickname = nick;
+            }
+            for (auto& [id, r] : routes_) {
+                if (r.ready) sendPresence(id);
+            }
+            // Persist the nickname next to the identity.
+            if (!cfg_.configDir.empty()) {
+                std::string path = cfg_.configDir + "/nickname";
+                FILE* f = fopen(path.c_str(), "w");
+                if (f) { fprintf(f, "%s\n", nick.c_str()); fclose(f); }
+            }
+            sendRegister();
+            pushToast("Nickname changed to @" + nick);
+            break;
+        }
+        case Command::Rescan: {
+            shared_.scan(cfg_.shareDir);
+            {
+                std::lock_guard<std::mutex> lk(stateMu_);
+                state_.sharedCount = shared_.files.size();
+                state_.sharedBytes = shared_.totalBytes;
+            }
+            for (auto& [id, r] : routes_) if (r.ready) sendFileIndex(id);
+            pushToast("Rescanned " + cfg_.shareDir + " (" +
+                      std::to_string(shared_.files.size()) + " files)");
+            break;
+        }
+        case Command::ForceRelay: {
+            cfg_.forceRelay = cmd.flag;
+            {
+                std::lock_guard<std::mutex> lk(stateMu_);
+                state_.forceRelay = cmd.flag;
+            }
+            relayTried_.clear();
+            relayAttempt_.clear();
+            pushToast(cmd.flag ? "Relay-only mode enabled" : "Direct P2P enabled");
+            if (cmd.flag) {
+                for (auto& [id, p] : state_.peers) {
+                    if (p.listed) wanted_.insert(id);
+                }
+                // Drop direct links when forcing relays.
+                std::vector<uint64_t> toClose;
+                for (auto& [id, ch] : channels_)
+                    if (ch->direct && ch->secure) toClose.push_back(id);
+                for (uint64_t id : toClose) closeChannel(id, true, "relay-only mode");
+            }
+            break;
+        }
+        case Command::Reconnect: {
+            std::vector<int> boot;
+            for (auto& [fd, c] : conns_)
+                if (c->kind == Conn::Bootstrap) boot.push_back(fd);
+            for (int fd : boot) requestCloseConn(fd);
+            bootstrapAttempts_ = 0;
+            bootstrapRetryAt_ = nowMs();
+            pushToast("Reconnecting to bootstrap...");
+            break;
+        }
+        case Command::ClearDone: {
+            std::lock_guard<std::mutex> lk(stateMu_);
+            state_.transfers.erase(
+                std::remove_if(state_.transfers.begin(), state_.transfers.end(),
+                               [](const NetTransfer& t) { return !t.active; }),
+                state_.transfers.end());
+            break;
+        }
+        case Command::DismissPeer: {
+            std::lock_guard<std::mutex> lk(stateMu_);
+            state_.peers.erase(cmd.a);
+            break;
+        }
+        }
+    }
+}
+
+void NetworkClient::tick(uint64_t now) {
+    // Bootstrap reconnection.
+    if (bootstrapRetryAt_ <= now) {
+        bool haveBootstrap = false;
+        for (auto& [fd, c] : conns_)
+            if ((c->kind == Conn::Bootstrap || c->kind == Conn::PendingBootstrap) && !c->closing)
+                haveBootstrap = true;
+        if (!haveBootstrap) connectBootstrap(now);
+    }
+
+    // Connection timeouts.
+    for (auto& [fd, c] : conns_) {
+        if (c->closing) continue;
+        if ((c->kind == Conn::PendingDirect || c->kind == Conn::PendingBootstrap) &&
+            now - c->connectStart > 5000) {
+            logWarn("connect timeout to %s:%u", c->host.c_str(), unsigned(c->port));
+            c->closing = true;
+        }
+        if ((c->kind == Conn::DirectIn || c->kind == Conn::DirectOut) &&
+            now - c->lastRecv > 180000) {
+            c->closing = true;
+        }
+    }
+
+    // Handshake timeouts.
+    {
+        std::vector<uint64_t> dead;
+        for (auto& [id, ch] : channels_)
+            if (!ch->secure && now - ch->created > 12000) dead.push_back(id);
+        for (uint64_t id : dead) closeChannel(id, true, "handshake timeout");
+    }
+
+    // Relay open timeouts.
+    {
+        std::vector<std::pair<int, uint64_t>> expired;
+        for (auto& [k, p] : pendingOpens_)
+            if (now - p.created > 9000) expired.push_back(k);
+        for (auto& k : expired) {
+            auto it = pendingOpens_.find(k);
+            if (it == pendingOpens_.end()) continue;
+            std::string target = it->second.targetId;
+            pendingOpens_.erase(it);
+            relayAttempt_.erase(target);
+            pushToast("Relay to " + shortId(target, 4, 4) + " failed, retrying...");
+            wanted_.insert(target);
+        }
+    }
+
+    // Try to satisfy peers we owe traffic to.
+    std::vector<std::string> wanted(wanted_.begin(), wanted_.end());
+    for (auto& id : wanted) {
+        if (id == identity_.idHex()) { wanted_.erase(id); continue; }
+        if (routes_.count(id)) { wanted_.erase(id); continue; }
+        auto pit = state_.peers.find(id);
+        if (pit == state_.peers.end()) { wanted_.erase(id); continue; }
+        const PeerInfo info = [&] {
+            PeerInfo p;
+            p.id = pit->second.id;
+            p.nickname = pit->second.nickname;
+            p.host = pit->second.host;
+            p.port = pit->second.port;
+            p.relayCapable = pit->second.relayCapable;
+            return p;
+        }();
+
+        auto& disc = discovery_[id];
+        if (!cfg_.forceRelay && !disc.connecting) {
+            startDirectConnect(id, info, now);
+        }
+        bool relayTime =
+            (cfg_.forceRelay ||
+             (noDirectIds_.count(id) && now >= disc.nextAttempt) ||
+             (disc.attempts >= 1 && !disc.connecting && now >= disc.nextAttempt)) &&
+            !peerChannelActive(id);
+        if (relayTime) {
+            bool opening = false;
+            for (auto& [k, p] : pendingOpens_)
+                if (p.targetId == id) opening = true;
+            if (opening) continue;
+            openRelay(id, now);
+        }
+    }
+
+    {
+        std::vector<std::string> offerPeers;
+        {
+            std::lock_guard<std::mutex> lk(stateMu_);
+            for (auto& [id, p] : state_.peers) {
+                if (p.listed && id != identity_.idHex()) offerPeers.push_back(id);
+            }
+        }
+        for (auto& id : offerPeers) maybeStartRtcOffer(id, now);
+    }
+    sweepWebRtc(now);
+
+    maybeRetryPendingPublicCreates(now);
+    retryPendingChannelJoins(now);
+
+    pumpUploads(now);
+    pumpPings(now);
+
+    // Mark offline peers that are no longer in the directory and have no route.
+    if (now - lastPeerListRefresh_ > 5000) {
+        lastPeerListRefresh_ = now;
+        std::lock_guard<std::mutex> lk(stateMu_);
+        for (auto& [id, p] : state_.peers) {
+            if (!p.listed && !routes_.count(id)) {
+                p.online = false;
+                p.route = RouteKind::Offline;
+            }
+        }
+    }
+}
+
+void NetworkClient::pumpPings(uint64_t now) {
+    if (now - lastPing_ < 3000) return;
+    lastPing_ = now;
+    for (auto& [id, r] : routes_) {
+        if (!r.ready) continue;
+        Writer w = message(Msg::PingSec);
+        w.u64(now);
+        sendToPeer(id, w.take());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Socket plumbing
+// ---------------------------------------------------------------------------
+
+NetworkClient::Conn* NetworkClient::addConn(int fd, Conn::Kind kind) {
+    auto c = std::make_unique<Conn>();
+    c->fd = fd;
+    c->kind = kind;
+    c->lastRecv = nowMs();
+    c->connectStart = nowMs();
+    Conn* p = c.get();
+    conns_[fd] = std::move(c);
+    return p;
+}
+
+NetworkClient::Conn* NetworkClient::connByFd(int fd) {
+    auto it = conns_.find(fd);
+    return it == conns_.end() ? nullptr : it->second.get();
+}
+
+NetworkClient::Channel* NetworkClient::channelById(uint64_t id) {
+    auto it = channels_.find(id);
+    return it == channels_.end() ? nullptr : it->second.get();
+}
+
+void NetworkClient::requestCloseConn(int fd) {
+    auto it = conns_.find(fd);
+    if (it != conns_.end()) it->second->closing = true;
+}
+
+void NetworkClient::appendConn(Conn& c, const std::vector<uint8_t>& frame) {
+    if (c.closing) return;
+    if (c.out.size() + frame.size() > 256ull * 1024 * 1024) {
+        logWarn("outbound queue overflow, closing connection");
+        c.closing = true;
+        return;
+    }
+    c.out.insert(c.out.end(), frame.begin(), frame.end());
+}
+
+bool NetworkClient::sendPayload(Conn& c, const std::vector<uint8_t>& payload) {
+    if (c.closing) return false;
+    appendConn(c, makeFrame(payload));
+    return !c.closing;
+}
+
+void NetworkClient::flushConn(Conn& c) {
+    while (!c.out.empty()) {
+        ssize_t n = send(c.fd, c.out.data(), c.out.size(), MSG_NOSIGNAL);
+        if (n > 0) {
+            c.out.erase(c.out.begin(), c.out.begin() + n);
+            continue;
+        }
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+        c.closing = true;
+        return;
+    }
+}
+
+void NetworkClient::reapClosed() {
+    std::vector<int> dead;
+    for (auto& [fd, c] : conns_)
+        if (c->closing) dead.push_back(fd);
+
+    for (int fd : dead) {
+        auto it = conns_.find(fd);
+        if (it == conns_.end()) continue;
+        Conn& c = *it->second;
+
+        // Circuits carried by this connection.
+        std::vector<uint64_t> circuits;
+        for (auto& [k, chId] : circuitIndex_)
+            if (k.first == fd) circuits.push_back(chId);
+        for (uint64_t chId : circuits) closeChannel(chId, false, "carrier closed");
+
+        // Pending opens on this carrier.
+        for (auto pit = pendingOpens_.begin(); pit != pendingOpens_.end();) {
+            if (pit->first.first == fd) pit = pendingOpens_.erase(pit);
+            else ++pit;
+        }
+
+        // If we were relaying for someone, tell the other side.
+        std::vector<std::pair<int, uint64_t>> relayKeys;
+        for (auto& [k, other] : relayMap_)
+            if (k.first == fd) relayKeys.push_back(k);
+        for (auto& k : relayKeys) {
+            auto mit = relayMap_.find(k);
+            if (mit == relayMap_.end()) continue;
+            int other = mit->second;
+            relayMap_.erase(mit);
+            relayMap_.erase({other, k.second});
+            Conn* oc = connByFd(other);
+            if (oc) sendRelayClosed(other, k.second);
+        }
+
+        if (c.channelId) closeChannel(c.channelId, false, "connection closed");
+
+        bool wasBootstrap = c.kind == Conn::Bootstrap;
+        if (wasBootstrap) {
+            std::lock_guard<std::mutex> lk(stateMu_);
+            state_.bootstrapOnline = false;
+        }
+        if (c.kind == Conn::PendingBootstrap) {
+            bootstrapAttempts_++;
+            uint64_t backoff = std::min<uint64_t>(15000, 1000ull << std::min(bootstrapAttempts_, 4));
+            bootstrapRetryAt_ = nowMs() + backoff;
+        }
+        if (c.kind == Conn::PendingDirect) {
+            auto& d = discovery_[c.expectedPeer];
+            d.connecting = false;
+            d.attempts++;
+            uint64_t backoff = std::min<uint64_t>(20000, 1000ull << std::min(d.attempts, 4));
+            d.nextAttempt = nowMs() + backoff;
+            if (d.attempts >= 2) wanted_.insert(c.expectedPeer);
+            std::lock_guard<std::mutex> lk(stateMu_);
+            auto pit = state_.peers.find(c.expectedPeer);
+            if (pit != state_.peers.end() && !routes_.count(c.expectedPeer)) {
+                pit->second.route = RouteKind::Connecting;
+            }
+        }
+        close(fd);
+        conns_.erase(it);
+        if (wasBootstrap) pushToast("Disconnected from bootstrap.");
+    }
+}
+
+void NetworkClient::closeAll() {
+    for (auto& [fd, c] : conns_) if (fd >= 0) close(fd);
+    conns_.clear();
+}
+
+// ---------------------------------------------------------------------------
+// Bootstrap link
+// ---------------------------------------------------------------------------
+
+void NetworkClient::connectBootstrap(uint64_t now) {
+    std::string err;
+    int fd = startConnect(cfg_.bootstrapHost, cfg_.bootstrapPort, err);
+    if (fd < 0) {
+        bootstrapAttempts_++;
+        uint64_t backoff = std::min<uint64_t>(15000, 1000ull << std::min(bootstrapAttempts_, 4));
+        bootstrapRetryAt_ = now + backoff;
+        std::lock_guard<std::mutex> lk(stateMu_);
+        state_.lastError = "bootstrap: " + err;
+        return;
+    }
+    Conn* c = addConn(fd, Conn::PendingBootstrap);
+    c->host = cfg_.bootstrapHost;
+    c->port = cfg_.bootstrapPort;
+    c->attempts = bootstrapAttempts_;
+    if (finishConnect(fd) == 1) {
+        c->kind = Conn::Bootstrap;
+        sendRegister();
+    }
+}
+
+void NetworkClient::sendRegister() {
+    Conn* c = nullptr;
+    for (auto& [fd, conn] : conns_)
+        if (conn->kind == Conn::Bootstrap) c = conn.get();
+    if (!c) return;
+    Writer w = message(Msg::Register);
+    writeKey32(w, identity_.pk);
+    w.str(cfg_.nickname);
+    w.u16(cfg_.listenPort);
+    w.b(true);
+    sendPayload(*c, w.take());
+}
+
+void NetworkClient::handleBootstrap(Conn& c, const std::vector<uint8_t>& payload) {
+    Reader r(payload);
+    uint16_t type = r.u16();
+    if (!r.ok()) return;
+    switch (Msg(type)) {
+    case Msg::RegisterOk: {
+        c.registered = true;
+        bootstrapAttempts_ = 0;
+        {
+            std::lock_guard<std::mutex> lk(stateMu_);
+            state_.bootstrapOnline = true;
+        }
+        pushToast("Connected to bootstrap.");
+        doDirectoryRequest();
+        maybeRetryPendingPublicCreates(nowMs());
+        break;
+    }
+    case Msg::PeerList: handlePeerList(r); break;
+    case Msg::Ping: {
+        Writer w = message(Msg::Pong);
+        w.u64(nowMs());
+        sendPayload(c, w.take());
+        break;
+    }
+    case Msg::Pong: break;
+    case Msg::Error: {
+        std::string reason = r.str();
+        {
+            std::lock_guard<std::mutex> lk(stateMu_);
+            state_.lastError = "bootstrap: " + reason;
+        }
+        pushToast("Bootstrap error: " + reason);
+        break;
+    }
+    case Msg::RelayOpenOk: handleRelayOk(c.fd, r); break;
+    case Msg::RelayOpenFail: handleRelayFail(c.fd, r); break;
+    case Msg::RelayIncoming: handleRelayIncoming(c.fd, r); break;
+    case Msg::RelayData: handleRelayData(c.fd, r); break;
+    case Msg::RelayClose: handleRelayClose(c.fd, r); break;
+    case Msg::RtcSignal: {
+        Key32 from = readKey32(r);
+        Key32 to = readKey32(r);
+        uint8_t kind = r.u8();
+        std::string mid = r.str();
+        std::string payload = r.str();
+        if (r.ok() && idHexOf(to) == identity_.idHex())
+            handleRtcSignal(idHexOf(from), kind, mid, payload);
+        break;
+    }
+    case Msg::ChannelPublishOk: handleChannelPublishOk(r); break;
+    case Msg::ChannelPublishFail: handleChannelPublishFail(r); break;
+    case Msg::ChannelDirectory: handleChannelDirectory(r); break;
+    case Msg::Bye: c.closing = true; break;
+    default: break;
+    }
+}
+
+void NetworkClient::handlePeerList(Reader& r) {
+    uint16_t count = r.u16();
+    std::set<std::string> listed;
+    std::string self = identity_.idHex();
+    for (uint16_t i = 0; i < count && r.ok(); ++i) {
+        PeerInfo p;
+        if (!readPeer(r, p)) break;
+        listed.insert(p.id);
+        if (p.id == self) {
+            std::lock_guard<std::mutex> lk(stateMu_);
+            state_.listenEndpoint = p.host + ":" + std::to_string(p.port);
+            continue;
+        }
+        bool noDirect = nameInList(cfg_.noDirectNames, p.nickname);
+        if (noDirect) noDirectIds_.insert(p.id);
+        {
+            std::lock_guard<std::mutex> lk(stateMu_);
+            NetPeer& np = ensurePeerLocked(p.id);
+            np.nickname = p.nickname.empty() ? shortId(p.id) : p.nickname;
+            np.host = p.host;
+            np.port = p.port;
+            np.relayCapable = p.relayCapable;
+            np.noDirect = noDirect;
+            np.listed = true;
+            np.online = true;
+            np.lastSeen = p.lastSeen;
+            np.signaling = p.host + ":" + std::to_string(p.port);
+            if (np.note.empty()) np.note = noDirect ? "relay path" : "discovered";
+            if (np.color.empty()) np.color = peerColor(p.id);
+        }
+        wanted_.insert(p.id);
+        if (noDirect) {
+            auto rit = routes_.find(p.id);
+            if (rit != routes_.end()) {
+                Channel* tch = channelById(rit->second.channelId);
+                if (tch && tch->direct) closeChannel(tch->id, true, "direct link disabled");
+            }
+        }
+        auto& disc = discovery_[p.id];
+        if (noDirect && disc.nextAttempt == 0) disc.nextAttempt = nowMs() + 6000;
+        if (!cfg_.forceRelay && !noDirect && !disc.connecting && !routes_.count(p.id) &&
+            nowMs() >= disc.nextAttempt) {
+            startDirectConnect(p.id, p, nowMs());
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(stateMu_);
+        for (auto& [id, p] : state_.peers) {
+            if (listed.count(id)) continue;
+            p.listed = false;
+            if (!routes_.count(id)) {
+                p.online = false;
+                p.route = RouteKind::Offline;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct connections
+// ---------------------------------------------------------------------------
+
+void NetworkClient::startDirectConnect(const std::string& peerId, const PeerInfo& info,
+                                       uint64_t now) {
+    if (cfg_.forceRelay) return;
+    if (cfg_.webrtcOnly) return;
+    if (peerId == identity_.idHex()) return;
+    if (routes_.count(peerId)) return;
+    if (noDirectIds_.count(peerId)) return;
+    if (peerChannelActive(peerId)) return;
+    auto& d = discovery_[peerId];
+    if (d.connecting || now < d.nextAttempt) return;
+    if (info.host.empty() || info.port == 0) return;
+
+    std::string err;
+    int fd = startConnect(info.host, info.port, err);
+    d.attempts++;
+    if (fd < 0) {
+        d.nextAttempt = now + std::min<uint64_t>(20000, 1000ull << std::min(d.attempts, 4));
+        d.lastFail = err;
+        if (d.attempts >= 2) wanted_.insert(peerId);
+        return;
+    }
+    Conn* c = addConn(fd, Conn::PendingDirect);
+    c->host = info.host;
+    c->port = info.port;
+    c->expectedPeer = peerId;
+    c->attempts = d.attempts;
+    d.connecting = true;
+    if (finishConnect(fd) == 1) finishPending(*c);
+}
+
+void NetworkClient::finishPending(Conn& c) {
+    int r = finishConnect(c.fd);
+    if (r < 0) {
+        c.closing = true;
+        return;
+    }
+    if (r == 0) return;
+
+    if (c.kind == Conn::PendingBootstrap) {
+        c.kind = Conn::Bootstrap;
+        c.lastRecv = nowMs();
+        sendRegister();
+        return;
+    }
+    if (c.kind == Conn::PendingDirect) {
+        c.kind = Conn::DirectOut;
+        c.lastRecv = nowMs();
+        auto& d = discovery_[c.expectedPeer];
+        d.connecting = false;
+        uint64_t ch = makeDirectChannel(c.fd, true, c.expectedPeer);
+        c.channelId = ch;
+    }
+}
+
+void NetworkClient::handleDirect(Conn& c, const std::vector<uint8_t>& payload) {
+    dispatchCarrierPayload(c.fd, payload);
+}
+
+void NetworkClient::dispatchCarrierPayload(int carrier, const std::vector<uint8_t>& payload) {
+    Reader r(payload);
+    uint16_t type = r.u16();
+    if (!r.ok()) return;
+    switch (Msg(type)) {
+    case Msg::Hello:
+    case Msg::HelloAck:
+    case Msg::Secure: {
+        uint64_t chId = channelOnCarrier(carrier);
+        if (chId) {
+            Channel* ch = channelById(chId);
+            if (ch) channelFeed(*ch, payload);
+        }
+        break;
+    }
+    case Msg::RelayOpen: handleRelayOpen(carrier, r); break;
+    case Msg::RelayData: handleRelayData(carrier, r); break;
+    case Msg::RelayClose: handleRelayClose(carrier, r); break;
+    case Msg::RelayIncoming: handleRelayIncoming(carrier, r); break;
+    case Msg::RelayOpenOk: handleRelayOk(carrier, r); break;
+    case Msg::RelayOpenFail: handleRelayFail(carrier, r); break;
+    case Msg::Ping: {
+        Writer w = message(Msg::Pong);
+        w.u64(nowMs());
+        sendCarrierPayload(carrier, w.take());
+        break;
+    }
+    case Msg::Pong: break;
+    case Msg::Bye:
+        if (carrier > 0) requestCloseConn(carrier);
+        else closeWebRtcLink(-carrier, "peer closed");
+        break;
+    default: break;
+    }
+}
+
+void NetworkClient::directSecured(uint64_t channelId) {
+    Channel* ch = channelById(channelId);
+    if (!ch) return;
+    auto& d = discovery_[ch->peerId];
+    d.connecting = false;
+    d.attempts = 0;
+    d.nextAttempt = 0;
+}
+
+// ---------------------------------------------------------------------------
+// Channels and handshakes
+// ---------------------------------------------------------------------------
+
+uint64_t NetworkClient::makeDirectChannel(int fd, bool initiator, std::string expectedPeer) {
+    auto ch = std::make_unique<Channel>();
+    ch->id = nextChannelId_++;
+    ch->direct = true;
+    ch->carrierFd = fd;
+    ch->initiator = initiator;
+    ch->expectedPeer = std::move(expectedPeer);
+    ch->created = nowMs();
+    ch->sec = std::make_shared<SecureSession>();
+    auto hello = ch->sec->makeHello(identity_);
+    ch->haveLocal = true;
+    Writer hw = message(Msg::Hello);
+    hw.bytes(hello.encode());
+    ch->localHello = hw.take();
+
+    uint64_t id = ch->id;
+    Channel* ptr = ch.get();
+    channels_[id] = std::move(ch);
+    if (initiator) {
+        channelSendRaw(*ptr, ptr->localHello);
+    }
+    return id;
+}
+
+uint64_t NetworkClient::makeWebRtcChannel(int linkId, bool initiator, std::string expectedPeer) {
+    auto ch = std::make_unique<Channel>();
+    ch->id = nextChannelId_++;
+    ch->direct = true;
+    ch->webrtc = true;
+    ch->carrierFd = -linkId;
+    ch->initiator = initiator;
+    ch->expectedPeer = std::move(expectedPeer);
+    ch->created = nowMs();
+    ch->sec = std::make_shared<SecureSession>();
+    auto hello = ch->sec->makeHello(identity_);
+    ch->haveLocal = true;
+    Writer hw = message(Msg::Hello);
+    hw.bytes(hello.encode());
+    ch->localHello = hw.take();
+
+    uint64_t id = ch->id;
+    Channel* ptr = ch.get();
+    channels_[id] = std::move(ch);
+    if (initiator) channelSendRaw(*ptr, ptr->localHello);
+    return id;
+}
+
+uint64_t NetworkClient::makeCircuitChannel(int carrierFd, uint64_t cid, bool initiator,
+                                           std::string peer, bool viaBootstrap) {
+    auto ch = std::make_unique<Channel>();
+    ch->id = nextChannelId_++;
+    ch->direct = false;
+    ch->carrierFd = carrierFd;
+    ch->circuit = cid;
+    ch->viaBootstrap = viaBootstrap;
+    ch->initiator = initiator;
+    ch->expectedPeer = std::move(peer);
+    ch->created = nowMs();
+    ch->sec = std::make_shared<SecureSession>();
+    auto hello = ch->sec->makeHello(identity_);
+    ch->haveLocal = true;
+    Writer hw = message(initiator ? Msg::Hello : Msg::HelloAck);
+    hw.bytes(hello.encode());
+    ch->localHello = hw.take();
+
+    uint64_t id = ch->id;
+    Channel* ptr = ch.get();
+    channels_[id] = std::move(ch);
+    circuitIndex_[{carrierFd, cid}] = id;
+    if (initiator) channelSendRaw(*ptr, ptr->localHello);
+    return id;
+}
+
+bool NetworkClient::channelSendRaw(Channel& ch, const std::vector<uint8_t>& inner) {
+    if (ch.circuit) {
+        Writer w = message(Msg::RelayData);
+        w.u64(ch.circuit);
+        w.bytes(inner);
+        return sendCarrierPayload(ch.carrierFd, w.take());
+    }
+    return sendCarrierPayload(ch.carrierFd, inner);
+}
+
+void NetworkClient::channelFeed(Channel& ch, const std::vector<uint8_t>& inner) {
+    Reader r(inner);
+    uint16_t type = r.u16();
+    if (!r.ok()) return;
+
+    if (type == uint16_t(Msg::Hello) || type == uint16_t(Msg::HelloAck)) {
+        channelHandleHandshake(ch, type, r);
+        return;
+    }
+    if (!ch.secure) return;
+    if (type != uint16_t(Msg::Secure)) {
+        return;
+    }
+    auto blob = r.bytes();
+    if (!r.ok()) return;
+    auto plain = ch.sec->open(blob);
+    if (!plain) {
+        pushToast("Dropping peer with a bad encrypted frame");
+        closeChannel(ch.id, true, "decrypt failure");
+        return;
+    }
+    handleApp(ch, *plain);
+}
+
+void NetworkClient::channelHandleHandshake(Channel& ch, uint16_t type, Reader& r) {
+    if (ch.secure) return;
+    auto bytes = r.bytes();
+    if (!r.ok()) return;
+    auto hello = HandshakeHello::decode(bytes);
+    if (!hello) {
+        closeChannel(ch.id, true, "bad handshake");
+        return;
+    }
+    std::string id = idHexOf(hello->idPk);
+    if (!ch.expectedPeer.empty() && id != ch.expectedPeer) {
+        logWarn("handshake identity mismatch: expected %s got %s", ch.expectedPeer.c_str(),
+                id.c_str());
+        closeChannel(ch.id, true, "identity mismatch");
+        return;
+    }
+    if (!ch.haveLocal) {
+        auto mine = ch.sec->makeHello(identity_);
+        ch.haveLocal = true;
+        Writer hw = message(Msg::HelloAck);
+        hw.bytes(mine.encode());
+        ch.localHello = hw.take();
+    }
+    if (!ch.sec->acceptHello(*hello)) {
+        closeChannel(ch.id, true, "signature verification failed");
+        return;
+    }
+    ch.peerId = ch.sec->peerIdHex();
+    ch.nickname = hello->nickname.empty() ? shortId(ch.peerId, 4, 4) : hello->nickname;
+
+    if (!ch.initiator) {
+        channelSendRaw(ch, ch.localHello);
+    }
+    ch.secure = true;
+    (void)type;
+    channelSecured(ch);
+}
+
+void NetworkClient::channelSecured(Channel& ch) {
+    if (ch.direct &&
+        (cfg_.forceRelay || (cfg_.webrtcOnly && !ch.webrtc) ||
+         noDirectIds_.count(ch.peerId) || nameInList(cfg_.noDirectNames, ch.nickname))) {
+        noDirectIds_.insert(ch.peerId);
+        {
+            std::lock_guard<std::mutex> lk(stateMu_);
+            NetPeer& p = ensurePeerLocked(ch.peerId);
+            p.noDirect = true;
+        }
+        closeChannel(ch.id, true, "direct link disabled");
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(stateMu_);
+        NetPeer& p = ensurePeerLocked(ch.peerId);
+        if (p.nickname.empty() || p.nickname == shortId(ch.peerId, 4, 4))
+            p.nickname = ch.nickname;
+    }
+    directSecured(ch.id);
+    installRoute(ch);
+
+    // If we already have a better route, close this now-redundant channel.
+    auto rit = routes_.find(ch.peerId);
+    if (rit != routes_.end() && rit->second.ready && rit->second.channelId != ch.id) {
+        closeChannel(ch.id, true, "duplicate link");
+        return;
+    }
+
+    // Flush app messages that were queued while handshaking.
+    for (auto& msg : ch.pending) sendOnChannel(ch, msg);
+    ch.pending.clear();
+}
+
+void NetworkClient::installRoute(Channel& ch) {
+    // Both sides must agree on which physical link wins, otherwise they can
+    // close each other's chosen route. Prefer the link initiated by the
+    // lexicographically lower identity, with direct > peer-relay > bootstrap.
+    bool localLow = identity_.idHex() < ch.peerId;
+    bool preferred = (ch.initiator == localLow);
+    int base;
+    if (ch.webrtc) base = 0;             // ICE/STUN direct link is best
+    else if (ch.direct) base = 1;        // plain TCP direct
+    else base = ch.viaBootstrap ? 6 : 4; // relays
+    int rank = ch.webrtc ? 0 : base + (preferred ? 0 : 1);
+    ch.rank = rank;
+
+    auto it = routes_.find(ch.peerId);
+    bool better = it == routes_.end() || !it->second.ready || rank < it->second.rank;
+    if (!better) {
+        updatePeerRoute(ch.peerId);
+        return;
+    }
+
+    uint64_t oldId = (it != routes_.end()) ? it->second.channelId : 0;
+    routes_[ch.peerId] = Route{ch.id, rank, true};
+    ch.isRoute = true;
+
+    if (oldId && oldId != ch.id) {
+        // Keep the previous link alive so frames already in flight are not
+        // dropped during a route upgrade (e.g. TCP -> WebRTC). It is simply
+        // no longer selected for new traffic.
+        Channel* old = channelById(oldId);
+        if (old) old->isRoute = false;
+    }
+
+    updatePeerRoute(ch.peerId);
+    sendPresence(ch.peerId);
+    sendFileIndex(ch.peerId);
+    sendChannelSync(ch.peerId);
+
+    auto qit = peerQueue_.find(ch.peerId);
+    if (qit != peerQueue_.end()) {
+        for (auto& msg : qit->second) sendOnChannel(ch, msg);
+        peerQueue_.erase(qit);
+    }
+    wanted_.erase(ch.peerId);
+    discovery_[ch.peerId].attempts = 0;
+    discovery_[ch.peerId].nextAttempt = 0;
+    relayTried_.erase(ch.peerId);
+    relayAttempt_.erase(ch.peerId);
+    relayWaitStart_.erase(ch.peerId);
+    relayFailTime_.erase(ch.peerId);
+    relayForcePeerUntil_.erase(ch.peerId);
+    relayFailCount_.erase(ch.peerId);
+}
+
+void NetworkClient::closeChannel(uint64_t id, bool notifyCarrier, const std::string& reason) {
+    auto it = channels_.find(id);
+    if (it == channels_.end()) return;
+    Channel& ch = *it->second;
+    if (ch.closing) return;
+    ch.closing = true;
+
+    if (!ch.direct) {
+        circuitIndex_.erase({ch.carrierFd, ch.circuit});
+        if (notifyCarrier) sendRelayClosed(ch.carrierFd, ch.circuit);
+    }
+    if (ch.isRoute) {
+        auto rit = routes_.find(ch.peerId);
+        if (rit != routes_.end() && rit->second.channelId == ch.id) routes_.erase(rit);
+        ch.isRoute = false;
+    }
+
+    bool wasWebRtc = ch.webrtc;
+    int rtcLinkId = -ch.carrierFd;
+    if (wasWebRtc) {
+        if (WebRtcLink* l = webrtcLink(rtcLinkId)) l->channelId = 0;
+    } else if (ch.direct && notifyCarrier) {
+        requestCloseConn(ch.carrierFd);
+    }
+
+    Conn* c = connByFd(ch.carrierFd);
+    if (c && c->channelId == ch.id) c->channelId = 0;
+
+    std::string peer = ch.peerId;
+    uint64_t closedId = ch.id;
+    channels_.erase(it);
+
+    if (!peer.empty()) {
+        // A file transfer is pinned to the channel that carried FileBegin.
+        // It cannot migrate to another route mid-stream, so fail transfers
+        // pinned to this closed channel even if the peer has another route.
+        std::vector<uint64_t> deadDown;
+        for (auto& [tid, d] : downloads_)
+            if (d.peerId == peer && d.channelId == closedId) deadDown.push_back(tid);
+        for (uint64_t tid : deadDown) {
+            auto dit = downloads_.find(tid);
+            if (dit != downloads_.end()) {
+                failTransfer(dit->second.transferId, "link lost: " + reason);
+                downloads_.erase(dit);
+            }
+        }
+        for (auto uit = uploads_.begin(); uit != uploads_.end();) {
+            if (uit->second.peerId == peer && uit->second.channelId == closedId) {
+                failTransfer(uit->second.uiId, "link lost: " + reason);
+                uit = uploads_.erase(uit);
+            } else {
+                ++uit;
+            }
+        }
+        // Only fail the rest if this peer has no alternative route left.
+        if (!routes_.count(peer)) {
+            deadDown.clear();
+            for (auto& [tid, d] : downloads_)
+                if (d.peerId == peer) deadDown.push_back(tid);
+            for (uint64_t tid : deadDown) {
+                auto dit = downloads_.find(tid);
+                if (dit != downloads_.end()) {
+                    failTransfer(dit->second.transferId, "link lost: " + reason);
+                    downloads_.erase(dit);
+                }
+            }
+            for (auto uit = uploads_.begin(); uit != uploads_.end();) {
+                if (uit->second.peerId == peer) {
+                    failTransfer(uit->second.uiId, "link lost: " + reason);
+                    uit = uploads_.erase(uit);
+                } else {
+                    ++uit;
+                }
+            }
+            discovery_[peer].nextAttempt = nowMs() + 700;
+            wanted_.insert(peer);
+        }
+        updatePeerRoute(peer);
+    }
+    if (wasWebRtc) destroyWebRtcLink(rtcLinkId);
+}
+
+void NetworkClient::sendToPeer(const std::string& peerId, const std::vector<uint8_t>& inner) {
+    if (peerId == identity_.idHex()) return;
+    auto rit = routes_.find(peerId);
+    if (rit != routes_.end() && rit->second.ready) {
+        Channel* ch = channelById(rit->second.channelId);
+        if (ch && ch->secure) {
+            sendOnChannel(*ch, inner);
+            return;
+        }
+    }
+    auto& q = peerQueue_[peerId];
+    if (q.size() < 4096) q.push_back(inner);
+    wanted_.insert(peerId);
+    if (!cfg_.forceRelay) {
+        Channel* a = nullptr;
+        if (channelForPeer(peerId, a)) return;
+        auto pit = state_.peers.find(peerId);
+        if (pit != state_.peers.end()) {
+            PeerInfo info;
+            info.id = pit->second.id;
+            info.nickname = pit->second.nickname;
+            info.host = pit->second.host;
+            info.port = pit->second.port;
+            startDirectConnect(peerId, info, nowMs());
+        }
+    }
+}
+
+bool NetworkClient::sendOnChannel(Channel& ch, const std::vector<uint8_t>& inner) {
+    if (!ch.secure) {
+        ch.pending.push_back(inner);
+        return true;
+    }
+    // Check space before sealing/sending so a full WebRTC queue cannot make
+    // the caller advance its stream offset past an unsent frame.
+    if (!carrierWritable(ch.carrierFd, inner.size() + 512)) return false;
+    auto sealed = ch.sec->seal(inner);
+    if (sealed.empty()) return false;
+    Writer w = message(Msg::Secure);
+    w.bytes(sealed);
+    return channelSendRaw(ch, w.take());
+}
+
+bool NetworkClient::peerChannelActive(const std::string& peerId) {
+    for (auto& [id, ch] : channels_) {
+        if (ch->closing) continue;
+        if (ch->peerId == peerId) return true;
+        if (ch->peerId.empty() && ch->expectedPeer == peerId) return true;
+    }
+    return false;
+}
+
+bool NetworkClient::channelForPeer(const std::string& peerId, Channel*& out) {
+    auto it = routes_.find(peerId);
+    if (it == routes_.end() || !it->second.ready) return false;
+    Channel* ch = channelById(it->second.channelId);
+    if (!ch || !ch->secure) return false;
+    out = ch;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Relay
+// ---------------------------------------------------------------------------
+
+void NetworkClient::openRelay(const std::string& peerId, uint64_t now) {
+    if (peerChannelActive(peerId)) return;
+    auto& tried = relayTried_[peerId];
+    auto failIt = relayFailTime_.find(peerId);
+    if (failIt != relayFailTime_.end() && now - failIt->second > 3500) {
+        // Topology changes: retry peers that previously could not relay.
+        tried.clear();
+        relayFailTime_.erase(failIt);
+    }
+    int carrier = 0;
+    bool viaBootstrap = false;
+
+    // Prefer another peer that we're directly linked to.
+    for (auto& [id, route] : routes_) {
+        if (id == peerId || !route.ready) continue;
+        Channel* ch = channelById(route.channelId);
+        if (!ch || !ch->direct || !ch->secure) continue;
+        if (tried.count(ch->carrierFd)) continue;
+        auto pit = state_.peers.find(id);
+        if (pit != state_.peers.end() && !pit->second.relayCapable) continue;
+        carrier = ch->carrierFd;
+        break;
+    }
+    if (carrier == 0) {
+        auto force = relayForcePeerUntil_.find(peerId);
+        if (force != relayForcePeerUntil_.end() && now < force->second &&
+            relayFailCount_[peerId] < 2) {
+            return;
+        }
+        // Don't race to the bootstrap: give another peer a chance to become a
+        // relay carrier first. This is what keeps the bootstrap as a last resort.
+        bool awaitingPeer = false;
+        for (auto& [id, p] : state_.peers) {
+            if (id == peerId || id == identity_.idHex() || !p.listed) continue;
+            if (!routes_.count(id)) { awaitingPeer = true; break; }
+        }
+        if (awaitingPeer) {
+            uint64_t& waitStart = relayWaitStart_[peerId];
+            if (waitStart == 0) waitStart = now;
+            if (now - waitStart < 10000) return;
+        }
+        for (auto& [fd, c] : conns_) {
+            if (c->kind == Conn::Bootstrap && c->registered && !c->closing) {
+                if (!tried.count(fd)) {
+                    carrier = fd;
+                    viaBootstrap = true;
+                }
+                break;
+            }
+        }
+    }
+    if (carrier == 0) return;
+
+    uint64_t cid = randomU64();
+    PendingOpen po;
+    po.targetId = peerId;
+    po.viaBootstrap = viaBootstrap;
+    po.carrierFd = carrier;
+    po.cid = cid;
+    po.created = now;
+    pendingOpens_[{carrier, cid}] = po;
+    relayAttempt_[peerId] = {carrier, cid};
+    tried.insert(carrier);
+
+    Writer w = message(Msg::RelayOpen);
+    writeKey32(w, keyFromHex(peerId));
+    w.u64(cid);
+    sendCarrierPayload(carrier, w.take());
+    {
+        std::lock_guard<std::mutex> lk(stateMu_);
+        auto pit = state_.peers.find(peerId);
+        if (pit != state_.peers.end() && !routes_.count(peerId)) {
+            pit->second.route = RouteKind::Connecting;
+        }
+    }
+}
+
+void NetworkClient::handleRelayOk(int carrier, Reader& r) {
+    uint64_t cid = r.u64();
+    if (!r.ok()) return;
+    auto it = pendingOpens_.find({carrier, cid});
+    if (it == pendingOpens_.end()) return;
+    PendingOpen po = it->second;
+    pendingOpens_.erase(it);
+    relayAttempt_.erase(po.targetId);
+    makeCircuitChannel(carrier, cid, true, po.targetId, po.viaBootstrap);
+}
+
+void NetworkClient::handleRelayFail(int carrier, Reader& r) {
+    uint64_t cid = r.u64();
+    std::string reason = r.str();
+    auto it = pendingOpens_.find({carrier, cid});
+    if (it == pendingOpens_.end()) return;
+    std::string target = it->second.targetId;
+    pendingOpens_.erase(it);
+    relayAttempt_.erase(target);
+    relayTried_[target].insert(carrier); // do not retry this carrier immediately
+    relayFailTime_[target] = nowMs();
+    relayFailCount_[target]++;
+    relayForcePeerUntil_[target] = nowMs() + 8000;
+    wanted_.insert(target);
+    logInfo("relay via %d to %s failed: %s", carrier, shortId(target, 4, 4).c_str(),
+            reason.c_str());
+}
+
+void NetworkClient::handleRelayIncoming(int carrier, Reader& r) {
+    uint64_t cid = r.u64();
+    Key32 origin = readKey32(r);
+    bool viaBootstrap = r.b();
+    if (!r.ok()) return;
+    std::string originId = idHexOf(origin);
+    if (circuitIndex_.count({carrier, cid})) return;
+    makeCircuitChannel(carrier, cid, false, originId, viaBootstrap);
+    logInfo("incoming relay circuit from %s via %s", shortId(originId, 4, 4).c_str(),
+            viaBootstrap ? "bootstrap" : "peer");
+}
+
+void NetworkClient::handleRelayData(int carrier, Reader& r) {
+    uint64_t cid = r.u64();
+    auto inner = r.bytes();
+    if (!r.ok()) return;
+
+    // If we are acting as a relay for this circuit, forward it blindly.
+    auto rl = relayMap_.find({carrier, cid});
+    if (rl != relayMap_.end()) {
+        Writer w = message(Msg::RelayData);
+        w.u64(cid);
+        w.bytes(inner);
+        sendCarrierPayload(rl->second, w.take());
+        return;
+    }
+
+    auto it = circuitIndex_.find({carrier, cid});
+    if (it == circuitIndex_.end()) return;
+    Channel* ch = channelById(it->second);
+    if (!ch) return;
+    channelFeed(*ch, inner);
+}
+
+void NetworkClient::handleRelayClose(int carrier, Reader& r) {
+    uint64_t cid = r.u64();
+
+    // Relay role: tear down the mapping and notify the other side.
+    auto rl = relayMap_.find({carrier, cid});
+    if (rl != relayMap_.end()) {
+        int other = rl->second;
+        relayMap_.erase(rl);
+        relayMap_.erase({other, cid});
+        Writer w = message(Msg::RelayClose);
+        w.u64(cid);
+        sendCarrierPayload(other, w.take());
+        return;
+    }
+
+    auto it = circuitIndex_.find({carrier, cid});
+    if (it != circuitIndex_.end()) {
+        uint64_t chId = it->second;
+        closeChannel(chId, false, "relay closed");
+    }
+}
+
+void NetworkClient::sendRelayClosed(int carrier, uint64_t cid) {
+    Writer w = message(Msg::RelayClose);
+    w.u64(cid);
+    sendCarrierPayload(carrier, w.take());
+}
+
+void NetworkClient::handleRelayOpen(int carrier, Reader& r) {
+    // We are being asked to act as a relay between the sender and a target we
+    // must have a direct link to.
+    Key32 target = readKey32(r);
+    uint64_t cid = r.u64();
+    if (!r.ok()) return;
+    std::string targetId = idHexOf(target);
+
+    auto fail = [&](const std::string& why) {
+        Writer w = message(Msg::RelayOpenFail);
+        w.u64(cid);
+        w.str(why);
+        sendCarrierPayload(carrier, w.take());
+    };
+
+    uint64_t selfChId = channelOnCarrier(carrier);
+    if (!selfChId) { fail("not authenticated"); return; }
+    Channel* self = channelById(selfChId);
+    if (!self || !self->secure) { fail("not authenticated"); return; }
+
+    auto rit = routes_.find(targetId);
+    if (rit == routes_.end() || !rit->second.ready) { fail("no direct link to target"); return; }
+    Channel* tch = channelById(rit->second.channelId);
+    if (!tch || !tch->direct || !tch->secure) { fail("target not direct"); return; }
+
+    int targetCarrier = tch->carrierFd;
+    if (relayMap_.count({carrier, cid}) || relayMap_.count({targetCarrier, cid})) {
+        fail("circuit id collision");
+        return;
+    }
+    relayMap_[{carrier, cid}] = targetCarrier;
+    relayMap_[{targetCarrier, cid}] = carrier;
+
+    Writer inc = message(Msg::RelayIncoming);
+    inc.u64(cid);
+    writeKey32(inc, keyFromHex(self->peerId));
+    inc.b(false);
+    sendCarrierPayload(targetCarrier, inc.take());
+
+    Writer ok = message(Msg::RelayOpenOk);
+    ok.u64(cid);
+    sendCarrierPayload(carrier, ok.take());
+}
+
+// ---------------------------------------------------------------------------
+// Application messages
+// ---------------------------------------------------------------------------
+
+void NetworkClient::handleApp(Channel& ch, const std::vector<uint8_t>& plain) {
+    Reader r(plain);
+    uint16_t type = r.u16();
+    if (!r.ok()) return;
+    switch (Msg(type)) {
+    case Msg::ChannelChat: handleChannelChat(ch, r); break;
+    case Msg::ChannelPresence: handleChannelPresence(ch, r); break;
+    case Msg::ChannelMembers: handleChannelMembers(ch, r); break;
+    case Msg::ChannelRoster: handleChannelRoster(ch, r); break;
+    case Msg::ChannelInvite: handleChannelInvite(ch, r); break;
+    case Msg::ChannelJoinRequest: handleChannelJoinRequest(ch, r); break;
+    case Msg::ChannelJoinReject: handleChannelJoinReject(ch, r); break;
+    case Msg::ChannelAnnounce: handleChannelAnnounce(ch, r); break;
+    case Msg::ChannelLeave: handleChannelLeave(ch, r); break;
+    case Msg::ChannelRemoved: handleChannelRemoved(ch, r); break;
+    case Msg::FileIndexBegin: handleFileIndexBegin(ch); break;
+    case Msg::FileIndex: handleFileIndex(ch, r); break;
+    case Msg::FileIndexEnd: handleFileIndexEnd(ch, r); break;
+    case Msg::FileRequest: handleFileRequest(ch, r); break;
+    case Msg::FileBegin: handleFileBegin(ch, r); break;
+    case Msg::FileChunk: handleFileChunk(ch, r); break;
+    case Msg::FileEnd: handleFileEnd(ch, r); break;
+    case Msg::FileError: handleFileError(ch, r); break;
+    case Msg::Presence: handlePresence(ch, r); break;
+    case Msg::PingSec: {
+        uint64_t ts = r.u64();
+        Writer w = message(Msg::PongSec);
+        w.u64(ts);
+        sendOnChannel(ch, w.take());
+        break;
+    }
+    case Msg::PongSec: {
+        uint64_t ts = r.u64();
+        int rtt = int(nowMs() > ts ? nowMs() - ts : 0);
+        std::lock_guard<std::mutex> lk(stateMu_);
+        auto pit = state_.peers.find(ch.peerId);
+        if (pit != state_.peers.end()) pit->second.pingMs = rtt;
+        break;
+    }
+    default: break;
+    }
+}
+
+
+void NetworkClient::handlePresence(Channel& ch, Reader& r) {
+    std::string nick = r.str();
+    if (!r.ok()) return;
+    std::lock_guard<std::mutex> lk(stateMu_);
+    NetPeer& p = ensurePeerLocked(ch.peerId);
+    if (!nick.empty()) p.nickname = nick.substr(0, 40);
+    p.online = true;
+}
+
+void NetworkClient::handleFileIndexBegin(Channel& ch) {
+    std::lock_guard<std::mutex> lk(stateMu_);
+    NetPeer& p = ensurePeerLocked(ch.peerId);
+    p.files.clear();
+    p.haveIndex = false;
+}
+
+void NetworkClient::handleFileIndex(Channel& ch, Reader& r) {
+    uint16_t count = r.u16();
+    std::vector<FileEntry> add;
+    add.reserve(count);
+    for (uint16_t i = 0; i < count; ++i) {
+        FileEntry f;
+        if (!readFileEntry(r, f)) break;
+        add.push_back(std::move(f));
+    }
+    std::lock_guard<std::mutex> lk(stateMu_);
+    NetPeer& p = ensurePeerLocked(ch.peerId);
+    for (auto& f : add) {
+        if (p.files.size() >= 200000) break;
+        p.files.push_back(std::move(f));
+    }
+    p.note = std::to_string(p.files.size()) + " files";
+}
+
+void NetworkClient::handleFileIndexEnd(Channel& ch, Reader& r) {
+    uint32_t total = r.u32();
+    std::lock_guard<std::mutex> lk(stateMu_);
+    NetPeer& p = ensurePeerLocked(ch.peerId);
+    p.haveIndex = true;
+    p.note = std::to_string(p.files.size()) + " files";
+    (void)total;
+}
+
+void NetworkClient::sendPresence(const std::string& peerId) {
+    Writer w = message(Msg::Presence);
+    w.str(cfg_.nickname);
+    sendToPeer(peerId, w.take());
+}
+
+void NetworkClient::sendFileIndex(const std::string& peerId) {
+    Channel* ch = nullptr;
+    if (!channelForPeer(peerId, ch)) return;
+    const std::vector<FileEntry>& entries = shared_.files;
+
+    Writer begin = message(Msg::FileIndexBegin);
+    begin.u32(uint32_t(entries.size()));
+    sendOnChannel(*ch, begin.take());
+
+    size_t offset = 0;
+    constexpr size_t kBatch = 300;
+    while (offset < entries.size()) {
+        size_t n = std::min(kBatch, entries.size() - offset);
+        Writer batch = message(Msg::FileIndex);
+        batch.u16(uint16_t(n));
+        for (size_t i = 0; i < n; ++i) writeFileEntry(batch, entries[offset + i]);
+        sendOnChannel(*ch, batch.take());
+        offset += n;
+    }
+
+    Writer end = message(Msg::FileIndexEnd);
+    end.u32(uint32_t(entries.size()));
+    sendOnChannel(*ch, end.take());
+}
+
+void NetworkClient::handleFileRequest(Channel& ch, Reader& r) {
+    uint64_t wireId = r.u64();
+    Key32 fileId = readKey32(r);
+    if (!r.ok()) return;
+    std::string idHex = idHexOf(fileId);
+    const FileEntry* entry = shared_.find(idHex);
+    if (!entry) {
+        Writer w = message(Msg::FileError);
+        w.u64(wireId);
+        w.str("file not found in shared index");
+        sendOnChannel(ch, w.take());
+        return;
+    }
+    Upload up;
+    up.peerId = ch.peerId;
+    up.channelId = ch.id;
+    up.wireId = wireId;
+    up.uiId = nextTransferId_++;
+    up.path = shared_.pathOf(*entry).string();
+    up.size = entry->size;
+    up.hashing = true;
+    crypto_generichash_init(&up.hash, nullptr, 0, crypto_generichash_BYTES);
+    uploads_[{ch.peerId, wireId}] = up;
+
+    {
+        std::lock_guard<std::mutex> lk(stateMu_);
+        NetTransfer t;
+        t.id = up.uiId;
+        t.wireId = wireId;
+        t.fileName = entry->name;
+        t.folder = entry->folder;
+        t.peerId = ch.peerId;
+        auto pit = state_.peers.find(ch.peerId);
+        t.peerName = pit != state_.peers.end() ? pit->second.nickname : shortId(ch.peerId);
+        t.size = entry->size;
+        t.outgoing = true;
+        t.active = true;
+        t.startedMs = nowMs();
+        t.lastUpdateMs = t.startedMs;
+        auto rit = routes_.find(ch.peerId);
+        t.route = rit != routes_.end() ? routeLabel(pit != state_.peers.end()
+                                                        ? pit->second.route
+                                                        : RouteKind::Offline)
+                                        : "link";
+        state_.transfers.insert(state_.transfers.begin(), t);
+    }
+
+    Writer w = message(Msg::FileBegin);
+    w.u64(wireId);
+    writeKey32(w, entry->id);
+    w.u64(entry->size);
+    w.str(entry->folder);
+    w.str(entry->name);
+    if (!sendOnChannel(ch, w.take())) {
+        uploads_.erase({ch.peerId, wireId});
+        failTransfer(up.uiId, "link lost during upload");
+        return;
+    }
+}
+
+void NetworkClient::pumpUploads(uint64_t now) {
+    uint64_t budget = 8ull * 1024 * 1024; // bytes per tick, shared across uploads
+    std::vector<std::pair<std::string, uint64_t>> finished;
+
+    for (auto& [key, up] : uploads_) {
+        if (budget == 0) break;
+        Channel* ch = channelById(up.channelId);
+        if (!ch || !ch->secure || ch->closing || ch->peerId != up.peerId) {
+            finished.push_back(key);
+            failTransfer(up.uiId, "link lost during upload");
+            continue;
+        }
+        while (budget > 0 && up.offset < up.size) {
+            if (!carrierWritable(ch->carrierFd, kChunkSize + 512)) break;
+            size_t want = size_t(std::min<uint64_t>(uint64_t(kChunkSize), up.size - up.offset));
+            std::vector<uint8_t> data;
+            std::string err;
+            if (!readFileChunk(up.path, up.offset, want, data, err)) {
+                Writer w = message(Msg::FileError);
+                w.u64(up.wireId);
+                w.str(err);
+                sendOnChannel(*ch, w.take());
+                failTransfer(up.uiId, err);
+                finished.push_back(key);
+                break;
+            }
+            if (data.empty()) {
+                failTransfer(up.uiId, "short read");
+                finished.push_back(key);
+                break;
+            }
+            auto chunkHash = hashBlob(data);
+            Writer w = message(Msg::FileChunk);
+            w.u64(up.wireId);
+            w.u64(up.offset);
+            w.raw(chunkHash.data(), chunkHash.size());
+            w.bytes(data);
+            if (!sendOnChannel(*ch, w.take())) break;
+            if (up.hashing)
+                crypto_generichash_update(&up.hash, data.data(), data.size());
+            up.offset += data.size();
+            budget -= std::min<uint64_t>(budget, data.size());
+            updateTransferProgress(up.uiId, up.offset, up.size);
+        }
+        if (up.offset >= up.size) {
+            std::vector<uint8_t> total(crypto_generichash_BYTES);
+            crypto_generichash_final(&up.hash, total.data(), total.size());
+            Writer w = message(Msg::FileEnd);
+            w.u64(up.wireId);
+            w.raw(total.data(), total.size());
+            if (!sendOnChannel(*ch, w.take())) break;
+            completeTransfer(up.uiId);
+            finished.push_back(key);
+        }
+    }
+    for (auto& k : finished) uploads_.erase(k);
+}
+
+void NetworkClient::handleFileBegin(Channel& ch, Reader& r) {
+    uint64_t wireId = r.u64();
+    Key32 fileId = readKey32(r);
+    uint64_t size = r.u64();
+    std::string folder = r.str();
+    std::string name = r.str();
+    if (!r.ok()) return;
+    auto it = downloads_.find(wireId);
+    if (it == downloads_.end()) {
+        Writer w = message(Msg::FileError);
+        w.u64(wireId);
+        w.str("unsolicited transfer");
+        sendOnChannel(ch, w.take());
+        return;
+    }
+    Download& d = it->second;
+    if (ch.peerId != d.peerId || std::memcmp(fileId.data(), d.fileId.data(), 32) != 0) {
+        Writer w = message(Msg::FileError);
+        w.u64(wireId);
+        w.str("transfer does not match request");
+        sendOnChannel(ch, w.take());
+        failTransfer(d.transferId, "transfer does not match request");
+        downloads_.erase(it);
+        return;
+    }
+    d.size = size;
+    d.received = 0;
+    d.channelId = ch.id;
+    d.hashing = true;
+    crypto_generichash_init(&d.hash, nullptr, 0, crypto_generichash_BYTES);
+    ensureDirectory(fs::path(d.path).parent_path());
+    {
+        std::ofstream out(d.path, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            failTransfer(d.transferId, "cannot create download file");
+            Writer w = message(Msg::FileError);
+            w.u64(wireId);
+            w.str("cannot create download file");
+            sendOnChannel(ch, w.take());
+            downloads_.erase(it);
+            return;
+        }
+    }
+    std::lock_guard<std::mutex> lk(stateMu_);
+    for (auto& t : state_.transfers) {
+        if (t.id == d.transferId) {
+            t.size = size;
+            t.fileName = name.empty() ? t.fileName : name;
+            t.folder = folder;
+            t.received = 0;
+            t.active = true;
+            t.route = routeLabel(ch.direct ? RouteKind::Direct
+                                           : (ch.viaBootstrap ? RouteKind::BootstrapRelay
+                                                              : RouteKind::PeerRelay));
+        }
+    }
+    (void)fileId;
+}
+
+void NetworkClient::handleFileChunk(Channel& ch, Reader& r) {
+    uint64_t wireId = r.u64();
+    uint64_t offset = r.u64();
+    const uint8_t* hashPtr = r.takePtr(32);
+    auto data = r.bytes();
+    if (!r.ok() || !hashPtr) return;
+    Key32 expected{};
+    std::memcpy(expected.data(), hashPtr, 32);
+
+    auto it = downloads_.find(wireId);
+    if (it == downloads_.end()) return;
+    Download& d = it->second;
+    if (ch.peerId != d.peerId) return;
+    // A transfer is pinned to the link that carried FileBegin. Frames from a
+    // previous/upgraded route may still arrive; ignore them rather than
+    // treating them as a gap.
+    if (ch.id != d.channelId) return;
+
+    if (offset != d.received) {
+        logWarn("out-of-order chunk for %s: got offset %llu, expected %llu (chunk %zu)",
+                shortId(ch.peerId, 4, 4).c_str(),
+                (unsigned long long)offset, (unsigned long long)d.received, data.size());
+        Writer w = message(Msg::FileError);
+        w.u64(wireId);
+        w.str("out-of-order chunk (got " + std::to_string(offset) +
+              ", expected " + std::to_string(d.received) + ")");
+        sendOnChannel(ch, w.take());
+        failTransfer(d.transferId, "out-of-order chunk");
+        downloads_.erase(it);
+        return;
+    }
+    auto actual = hashBlob(data);
+    if (actual.size() != 32 || std::memcmp(actual.data(), expected.data(), 32) != 0) {
+        Writer w = message(Msg::FileError);
+        w.u64(wireId);
+        w.str("chunk hash mismatch");
+        sendOnChannel(ch, w.take());
+        failTransfer(d.transferId, "chunk verification failed");
+        downloads_.erase(it);
+        return;
+    }
+    std::string err;
+    if (!writeFileChunk(d.path, offset, data, err)) {
+        failTransfer(d.transferId, err);
+        downloads_.erase(it);
+        return;
+    }
+    if (d.hashing) crypto_generichash_update(&d.hash, data.data(), data.size());
+    d.received += data.size();
+    updateTransferProgress(d.transferId, d.received, d.size);
+}
+
+void NetworkClient::handleFileEnd(Channel& ch, Reader& r) {
+    uint64_t wireId = r.u64();
+    const uint8_t* hashPtr = r.takePtr(32);
+    if (!r.ok() || !hashPtr) return;
+    Key32 expected{};
+    std::memcpy(expected.data(), hashPtr, 32);
+
+    auto it = downloads_.find(wireId);
+    if (it == downloads_.end()) return;
+    if (ch.peerId != it->second.peerId) return;
+    if (ch.id != it->second.channelId) return;
+    Download d = it->second;
+    downloads_.erase(it);
+
+    std::vector<uint8_t> total(crypto_generichash_BYTES);
+    crypto_generichash_final(&d.hash, total.data(), total.size());
+    bool ok = d.received == d.size && std::memcmp(total.data(), expected.data(), 32) == 0;
+    if (!ok) {
+        std::error_code ec;
+        fs::remove(d.path, ec);
+        failTransfer(d.transferId, "whole-file hash mismatch");
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(stateMu_);
+        for (auto& t : state_.transfers) {
+            if (t.id == d.transferId) {
+                t.received = t.size;
+                t.active = false;
+                t.completed = true;
+                t.failed = false;
+                t.speed = 0;
+                t.route = routeLabel(ch.direct ? RouteKind::Direct
+                                               : (ch.viaBootstrap ? RouteKind::BootstrapRelay
+                                                                  : RouteKind::PeerRelay));
+            }
+        }
+    }
+    pushToast("Downloaded " + fs::path(d.path).filename().string());
+}
+
+void NetworkClient::handleFileError(Channel& ch, Reader& r) {
+    uint64_t wireId = r.u64();
+    std::string reason = r.str();
+    auto dit = downloads_.find(wireId);
+    if (dit != downloads_.end() && dit->second.peerId == ch.peerId) {
+        failTransfer(dit->second.transferId, reason);
+        downloads_.erase(dit);
+        return;
+    }
+    for (auto uit = uploads_.begin(); uit != uploads_.end();) {
+        if (uit->second.peerId == ch.peerId && uit->second.wireId == wireId) {
+            failTransfer(uit->second.uiId, reason);
+            uit = uploads_.erase(uit);
+        } else {
+            ++uit;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// State helpers
+// ---------------------------------------------------------------------------
+
+void NetworkClient::updateTransferProgress(uint64_t uiId, uint64_t got, uint64_t total) {
+    std::lock_guard<std::mutex> lk(stateMu_);
+    uint64_t now = nowMs();
+    for (auto& t : state_.transfers) {
+        if (t.id != uiId) continue;
+        t.received = got;
+        if (total) t.size = total;
+        if (now - t.lastUpdateMs >= 250) {
+            double dt = double(now - t.lastUpdateMs) / 1000.0;
+            if (dt > 0) t.speed = double(got - t.lastBytes) / dt;
+            t.lastBytes = got;
+            t.lastUpdateMs = now;
+        }
+        t.active = !t.completed && !t.failed;
+    }
+}
+
+void NetworkClient::completeTransfer(uint64_t uiId) {
+    std::lock_guard<std::mutex> lk(stateMu_);
+    for (auto& t : state_.transfers) {
+        if (t.id != uiId) continue;
+        t.received = t.size;
+        t.active = false;
+        t.completed = true;
+        t.failed = false;
+        t.speed = 0;
+    }
+}
+
+void NetworkClient::failTransfer(uint64_t uiId, const std::string& why) {
+    std::lock_guard<std::mutex> lk(stateMu_);
+    for (auto& t : state_.transfers) {
+        if (t.id != uiId) continue;
+        t.active = false;
+        t.failed = true;
+        t.completed = false;
+        t.speed = 0;
+        t.error = why;
+    }
+}
+
+void NetworkClient::updatePeerRoute(const std::string& peerId) {
+    std::lock_guard<std::mutex> lk(stateMu_);
+    NetPeer& p = ensurePeerLocked(peerId);
+    p.route = RouteKind::Offline;
+    p.webrtc = false;
+    auto it = routes_.find(peerId);
+    if (it != routes_.end() && it->second.ready) {
+        Channel* ch = channelById(it->second.channelId);
+        if (ch) {
+            p.route = ch->direct ? RouteKind::Direct
+                                 : (ch->viaBootstrap ? RouteKind::BootstrapRelay
+                                                     : RouteKind::PeerRelay);
+            p.webrtc = ch->webrtc;
+            p.online = true;
+        }
+    }
+    if (p.route == RouteKind::Offline) {
+        auto dit = discovery_.find(peerId);
+        bool opening = false;
+        for (auto& [k, po] : pendingOpens_)
+            if (po.targetId == peerId) opening = true;
+        if ((dit != discovery_.end() && dit->second.connecting) || opening)
+            p.route = RouteKind::Connecting;
+    }
+    p.online = p.online || p.listed || p.route != RouteKind::Offline;
+    if (p.noDirect) p.noDirect = true;
+    if (p.haveIndex) p.note = std::to_string(p.files.size()) + " files";
+    if (p.color.empty()) p.color = peerColor(peerId);
+}
+
+NetPeer& NetworkClient::ensurePeerLocked(const std::string& id) {
+    auto it = state_.peers.find(id);
+    if (it != state_.peers.end()) return it->second;
+    NetPeer p;
+    p.id = id;
+    p.color = peerColor(id);
+    p.nickname = shortId(id, 4, 4);
+    auto [ins, _] = state_.peers.emplace(id, std::move(p));
+    (void)_;
+    return ins->second;
+}
+
+void NetworkClient::pushToast(const std::string& text) {
+    std::lock_guard<std::mutex> lk(stateMu_);
+    state_.toasts.push_back(text);
+    while (state_.toasts.size() > 8) state_.toasts.pop_front();
+}
+
+void NetworkClient::recomputeCounts() {
+    std::lock_guard<std::mutex> lk(stateMu_);
+    int d = 0, pr = 0, br = 0;
+    for (auto& [id, p] : state_.peers) {
+        if (p.route == RouteKind::Direct) ++d;
+        else if (p.route == RouteKind::PeerRelay) ++pr;
+        else if (p.route == RouteKind::BootstrapRelay) ++br;
+    }
+    state_.directCount = d;
+    state_.peerRelayCount = pr;
+    state_.bootstrapRelayCount = br;
+    state_.sharedCount = shared_.files.size();
+    state_.sharedBytes = shared_.totalBytes;
+}
+
+} // namespace rw

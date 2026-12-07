@@ -1,0 +1,1043 @@
+#include "client/app.h"
+#include "client/theme.h"
+#include "core/util.h"
+
+#include <imgui.h>
+#include <imgui_internal.h>
+
+#include <GLFW/glfw3.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <map>
+#include <set>
+
+namespace rw {
+namespace {
+
+bool containsCI(const std::string& hay, const std::string& needle) {
+    if (needle.empty()) return true;
+    auto it = std::search(hay.begin(), hay.end(), needle.begin(), needle.end(),
+                          [](char a, char b) {
+                              return std::tolower(static_cast<unsigned char>(a)) ==
+                                     std::tolower(static_cast<unsigned char>(b));
+                          });
+    return it != hay.end();
+}
+
+std::string timeOf(uint64_t ms) {
+    time_t t = time_t(ms / 1000);
+    struct tm tmv;
+    localtime_r(&t, &tmv);
+    char buf[8];
+    std::strftime(buf, sizeof buf, "%H:%M", &tmv);
+    return buf;
+}
+
+ImVec4 routeColor(RouteKind r) {
+    switch (r) {
+    case RouteKind::Direct: return hexColor("#4ade80");
+    case RouteKind::PeerRelay: return hexColor("#fbbf24");
+    case RouteKind::BootstrapRelay: return hexColor("#fb923c");
+    case RouteKind::Connecting: return hexColor("#e05a7a");
+    case RouteKind::Offline: return hexColor("#8b8496");
+    }
+    return hexColor("#8b8496");
+}
+
+const char* routeTag(RouteKind r) {
+    switch (r) {
+    case RouteKind::Direct: return "P2P";
+    case RouteKind::PeerRelay: return "RELAY";
+    case RouteKind::BootstrapRelay: return "BOOT";
+    case RouteKind::Connecting: return "...";
+    case RouteKind::Offline: return "OFF";
+    }
+    return "OFF";
+}
+
+std::string truncate(const std::string& s, size_t n) {
+    if (s.size() <= n) return s;
+    return s.substr(0, n - 1) + "~";
+}
+
+std::string notifyText(const NetTransfer& t) {
+    if (t.failed) return t.error.empty() ? "failed" : t.error;
+    if (t.completed) return "done";
+    return humanRate(t.speed);
+}
+
+std::string channelPrefix(const ChannelState& ch) { return ch.manifest.isPrivate ? "* " : "# "; }
+
+} // namespace
+
+App::App(NetworkClient& net, GLFWwindow* window) : net_(net), window_(window) {}
+
+ChannelState* App::selectedChannel(NetState& st) {
+    for (auto& ch : st.channels)
+        if (channelIdHex(ch.manifest.id) == selectedChannel_) {
+            ch.unread = 0;
+            return &ch;
+        }
+    for (auto& ch : st.channels) {
+        if (ch.joined) {
+            selectedChannel_ = channelIdHex(ch.manifest.id);
+            ch.unread = 0;
+            return &ch;
+        }
+    }
+    if (!st.channels.empty()) {
+        selectedChannel_ = channelIdHex(st.channels.front().manifest.id);
+        st.channels.front().unread = 0;
+        return &st.channels.front();
+    }
+    return nullptr;
+}
+
+bool App::amIAdmin(const ChannelState& ch, NetState& st) {
+    return isChannelAdmin(ch.manifest, channelKeyFromHex(st.localId));
+}
+
+std::string App::peerLabel(NetState& st, const std::string& peerId) {
+    auto it = st.peers.find(peerId);
+    if (it != st.peers.end() && !it->second.nickname.empty()) return "@" + it->second.nickname;
+    return "@" + shortId(peerId, 4, 4);
+}
+
+void App::appToast(NetState& /*st*/, const std::string& text) {
+    toasts_.push_back({text, nowMs() + 3400});
+    if (toasts_.size() > 6) toasts_.pop_front();
+}
+
+void App::draw() {
+    std::lock_guard<std::mutex> lk(net_.mutex());
+    NetState& st = net_.state();
+    collectToasts(st);
+
+    if (ImGui::IsKeyPressed(ImGuiKey_F2, false) && !editingNick_) {
+        editingNick_ = true;
+        std::snprintf(nickBuf_, sizeof nickBuf_, "%s", st.nickname.c_str());
+    }
+
+    drawMenuBar(st);
+
+    ImGuiID dockId = ImGui::DockSpaceOverViewport(0, ImGui::GetMainViewport(), 0);
+    ImVec2 work = ImGui::GetMainViewport()->WorkSize;
+    bool needLayout = false;
+    if (!layoutBuilt_) {
+        layoutBuilt_ = true;
+        builtSize_ = work;
+        needLayout = needsInitialLayout_;
+    } else if (resetLayout_) {
+        resetLayout_ = false;
+        needLayout = true;
+    } else if (resizeRebuilds_ < 4 && builtSize_.x > 0.0f &&
+               (std::abs(work.x - builtSize_.x) > builtSize_.x * 0.25f ||
+                std::abs(work.y - builtSize_.y) > builtSize_.y * 0.25f)) {
+        needLayout = true;
+        ++resizeRebuilds_;
+    }
+    if (needLayout) {
+        buildLayout(dockId);
+        builtSize_ = work;
+    }
+
+    drawLeftPanel(st);
+    drawCenterPanel(st);
+    drawPeerBrowser(st);
+    drawTransfers(st);
+
+    drawCreateChannelDialog(st);
+    drawBrowseChannelsDialog(st);
+    drawChannelManagerDialog(st);
+    drawImportInviteDialog(st);
+    if (showMetrics_) drawMetrics(st);
+    if (editingNick_) drawNickBar(st);
+    drawToasts();
+}
+
+void App::buildLayout(ImGuiID dockId) {
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::DockBuilderRemoveNode(dockId);
+    ImGui::DockBuilderAddNode(dockId, ImGuiDockNodeFlags_DockSpace);
+    ImGui::DockBuilderSetNodeSize(dockId, vp->WorkSize);
+
+    ImGuiID main = dockId;
+    ImGuiID bottom = 0, left = 0, right = 0;
+    bottom = ImGui::DockBuilderSplitNode(main, ImGuiDir_Down, 0.185f, nullptr, &main);
+    left = ImGui::DockBuilderSplitNode(main, ImGuiDir_Left, 0.19f, nullptr, &main);
+    right = ImGui::DockBuilderSplitNode(main, ImGuiDir_Right, 0.24f, nullptr, &main);
+
+    ImGui::DockBuilderDockWindow("Channels & Peers", left);
+    ImGui::DockBuilderDockWindow("Peer Browser", right);
+    ImGui::DockBuilderDockWindow("Transfers", bottom);
+    ImGui::DockBuilderDockWindow("Channel", main);
+    ImGui::DockBuilderFinish(dockId);
+}
+
+void App::drawMenuBar(NetState& st) {
+    if (!ImGui::BeginMainMenuBar()) return;
+
+    ImGui::TextColored(hexColor("#f06e8d"), "RoseWire");
+
+    if (ImGui::BeginMenu("File")) {
+        if (ImGui::MenuItem("Set Local Nickname...", "F2")) {
+            editingNick_ = true;
+            std::snprintf(nickBuf_, sizeof nickBuf_, "%s", st.nickname.c_str());
+        }
+        if (ImGui::MenuItem("Rescan Shared Directory")) net_.rescan();
+        ImGui::TextDisabled("%zu files • %s", st.sharedCount, humanBytes(st.sharedBytes).c_str());
+        ImGui::Separator();
+        if (ImGui::MenuItem("Clear Completed Transfers")) net_.clearCompletedTransfers();
+        ImGui::Separator();
+        if (ImGui::MenuItem("Quit")) glfwSetWindowShouldClose(window_, 1);
+        ImGui::EndMenu();
+    }
+    if (ImGui::BeginMenu("Channels")) {
+        if (ImGui::MenuItem("Create Channel...")) {
+            showCreateChannel_ = true;
+            channelName_[0] = channelTopic_[0] = 0;
+            createPrivate_ = false;
+        }
+        if (ImGui::MenuItem("Browse Public Channels...")) {
+            showBrowseChannels_ = true;
+            net_.requestChannelDirectory();
+        }
+        if (ImGui::MenuItem("Channel Settings...", nullptr, false,
+                            !selectedChannel_.empty())) {
+            showChannelManager_ = true;
+        }
+        if (ImGui::MenuItem("Import Invite Code...")) showImportInvite_ = true;
+        ImGui::Separator();
+        if (ImGui::MenuItem("Refresh Public Directory")) net_.requestChannelDirectory();
+        ImGui::EndMenu();
+    }
+    if (ImGui::BeginMenu("View")) {
+        if (ImGui::MenuItem("Theme: RoseWire Dark", nullptr, !classic_)) {
+            classic_ = false;
+            applyRoseTheme();
+        }
+        if (ImGui::MenuItem("Theme: ImGui Classic Blue", nullptr, classic_)) {
+            classic_ = true;
+            applyClassicTheme();
+        }
+        ImGui::Separator();
+        ImGui::MenuItem("Metrics / FPS Overlay", nullptr, &showMetrics_);
+        ImGui::MenuItem("Show Offline Peers", nullptr, &showOffline_);
+        if (ImGui::MenuItem("Reset Docking Layout")) resetLayout_ = true;
+        ImGui::EndMenu();
+    }
+    if (ImGui::BeginMenu("Network")) {
+        ImGui::TextDisabled("Bootstrap: %s:%u", st.bootstrapHost.c_str(), unsigned(st.bootstrapPort));
+        ImGui::TextDisabled("Identity: ed25519:%s", shortId(st.localId, 4, 4).c_str());
+        ImGui::TextDisabled("Listening: %s",
+                            st.listenEndpoint.empty()
+                                ? ("0.0.0.0:" + std::to_string(st.listenPort)).c_str()
+                                : st.listenEndpoint.c_str());
+        ImGui::TextDisabled("Transport: TCP + WebRTC/ICE + libsodium");
+        ImGui::Separator();
+        bool relayOnly = st.forceRelay;
+        if (ImGui::MenuItem("Relay-only mode", nullptr, &relayOnly)) net_.setForceRelay(relayOnly);
+        if (ImGui::MenuItem("Reconnect to bootstrap")) net_.reconnectBootstrap();
+        if (ImGui::MenuItem("Request Channel Directory")) net_.requestChannelDirectory();
+        ImGui::EndMenu();
+    }
+
+    float winW = ImGui::GetWindowWidth();
+    if (winW > 860.0f) {
+        ImGui::SameLine(winW - 540.0f);
+        ImGui::TextColored(st.bootstrapOnline ? hexColor("#34d399") : hexColor("#f87171"), "%s",
+                           st.bootstrapOnline ? "[ONLINE]" : "[OFFLINE]");
+        ImGui::SameLine();
+        std::string handle = "@" + st.nickname;
+        if (ImGui::SmallButton(handle.c_str())) {
+            editingNick_ = true;
+            std::snprintf(nickBuf_, sizeof nickBuf_, "%s", st.nickname.c_str());
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled("| Sharing: %zu files", st.sharedCount);
+        ImGui::SameLine();
+        ImGui::TextColored(hexColor("#e05a7a"), "| Mesh: %d P2P / %d relay", st.directCount,
+                           st.peerRelayCount + st.bootstrapRelayCount);
+    } else {
+        ImGui::SameLine();
+        ImGui::TextColored(st.bootstrapOnline ? hexColor("#34d399") : hexColor("#f87171"), "%s",
+                           st.bootstrapOnline ? "[ONLINE]" : "[OFFLINE]");
+        ImGui::SameLine();
+        ImGui::TextColored(hexColor("#e05a7a"), "@%s", st.nickname.c_str());
+    }
+
+    ImGui::EndMainMenuBar();
+}
+
+void App::drawNickBar(NetState& /*st*/) {
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x * 0.5f, vp->WorkPos.y + 34.0f),
+                            ImGuiCond_Always, ImVec2(0.5f, 0.0f));
+    ImGui::SetNextWindowBgAlpha(0.98f);
+    ImGui::PushStyleColor(ImGuiCol_Border, hexColor("#e05a7a"));
+    ImGui::Begin("##nickbar", nullptr,
+                 ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize |
+                     ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
+                     ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_AlwaysAutoResize |
+                     ImGuiWindowFlags_NoFocusOnAppearing);
+    ImGui::TextColored(hexColor("#f06e8d"), "Nickname:");
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(220.0f);
+    if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+    bool enter = ImGui::InputText("##nickname", nickBuf_, sizeof nickBuf_,
+                                  ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::SameLine();
+    bool ok = ImGui::Button("OK") || enter;
+    ImGui::SameLine();
+    bool cancel = ImGui::Button("Cancel");
+    ImGui::SameLine();
+    ImGui::TextDisabled("(keypair unchanged)");
+    ImGui::End();
+    ImGui::PopStyleColor();
+    if (ok) {
+        std::string nick = nickBuf_;
+        if (!nick.empty()) net_.setNickname(nick);
+        editingNick_ = false;
+    } else if (cancel) {
+        editingNick_ = false;
+    }
+    if (ImGui::IsKeyPressed(ImGuiKey_Escape, false)) editingNick_ = false;
+}
+
+void App::drawLeftPanel(NetState& st) {
+    ImGui::Begin("Channels & Peers");
+
+    if (ImGui::Button("+ Create")) {
+        showCreateChannel_ = true;
+        channelName_[0] = channelTopic_[0] = 0;
+        createPrivate_ = false;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Browse")) {
+        showBrowseChannels_ = true;
+        net_.requestChannelDirectory();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Code")) showImportInvite_ = true;
+
+    if (!selectedChannel_.empty()) {
+        ImGui::SameLine(ImGui::GetWindowWidth() - 86.0f);
+        if (ImGui::SmallButton("Settings")) showChannelManager_ = true;
+    }
+
+    ImGui::Spacing();
+    if (ImGui::CollapsingHeader("CHANNELS", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (st.channels.empty())
+            ImGui::TextDisabled("No channels yet. Create or browse public channels.");
+        for (auto& ch : st.channels) {
+            std::string id = channelIdHex(ch.manifest.id);
+            ImGui::PushID(id.c_str());
+            std::string label = channelPrefix(ch) + ch.manifest.name;
+            if (isBuiltinChannel(ch.manifest.id)) label += "  [pinned]";
+            if (!ch.joined) label += " (pending)";
+            bool sel = id == selectedChannel_;
+            if (ImGui::Selectable(label.c_str(), sel)) {
+                selectedChannel_ = id;
+                ch.unread = 0;
+            }
+            if (ImGui::IsItemHovered()) {
+                ImGui::SetTooltip("%s\nid: %s\nmembers: %zu%s", ch.manifest.topic.c_str(),
+                                  id.c_str(), ch.roster.members.size(),
+                                  isBuiltinChannel(ch.manifest.id)
+                                      ? "\nBuilt-in public channel (pinned)"
+                                      : "");
+            }
+            if (ch.unread > 0) {
+                ImGui::SameLine(ImGui::GetWindowWidth() - 38.0f);
+                ImGui::TextColored(hexColor("#e05a7a"), "%u", ch.unread);
+            }
+            if (!ch.joined)
+                ImGui::TextDisabled("   waiting for admin approval");
+            ImGui::PopID();
+        }
+    }
+
+    ImGui::Spacing();
+    if (ImGui::CollapsingHeader("PEERS IN MESH", ImGuiTreeNodeFlags_DefaultOpen)) {
+        std::vector<std::string> ids;
+        ids.reserve(st.peers.size());
+        for (auto& [id, p] : st.peers) {
+            if (!showOffline_ && !p.online && p.route == RouteKind::Offline) continue;
+            ids.push_back(id);
+        }
+        std::sort(ids.begin(), ids.end(), [&](const std::string& a, const std::string& b) {
+            const NetPeer& pa = st.peers[a];
+            const NetPeer& pb = st.peers[b];
+            bool oa = pa.route != RouteKind::Offline;
+            bool ob = pb.route != RouteKind::Offline;
+            if (oa != ob) return oa;
+            return pa.nickname < pb.nickname;
+        });
+        if (ids.empty()) ImGui::TextDisabled("No peers yet — waiting for the mesh.");
+        for (auto& id : ids) {
+            NetPeer& p = st.peers[id];
+            ImGui::PushID(id.c_str());
+            bool sel = selectedPeer_ == id;
+            ImGui::PushStyleColor(ImGuiCol_Text, hexColor(p.color));
+            std::string label = "● @" + truncate(p.nickname, 18);
+            if (ImGui::Selectable(label.c_str(), sel)) selectedPeer_ = id;
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("@%s", p.nickname.c_str());
+            ImGui::PopStyleColor();
+            ImGui::SameLine(ImGui::GetWindowWidth() - 84.0f);
+            ImGui::TextColored(routeColor(p.route), "[%s]", routeTag(p.route));
+            std::string note = p.haveIndex ? (std::to_string(p.files.size()) + " files")
+                                           : "waiting for index";
+            if (p.webrtc) note += " • RTC";
+            if (p.route == RouteKind::Direct && p.pingMs > 0)
+                note += " • " + std::to_string(p.pingMs) + "ms";
+            ImGui::TextDisabled("   %s", note.c_str());
+            ImGui::PopID();
+        }
+    }
+
+    ImGui::End();
+}
+
+void App::drawCenterPanel(NetState& st) {
+    ImGui::Begin("Channel");
+    ChannelState* channel = selectedChannel(st);
+    if (!channel) {
+        ImGui::TextDisabled("No channel selected.");
+        if (ImGui::Button("Create a channel")) {
+            showCreateChannel_ = true;
+            channelName_[0] = channelTopic_[0] = 0;
+            createPrivate_ = false;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Browse public channels")) {
+            showBrowseChannels_ = true;
+            net_.requestChannelDirectory();
+        }
+        ImGui::End();
+        return;
+    }
+    channel->unread = 0;
+    std::string id = channelIdHex(channel->manifest.id);
+    ImGui::TextColored(hexColor("#f06e8d"), "%s%s", channel->manifest.isPrivate ? "* " : "# ",
+                       channel->manifest.name.c_str());
+    ImGui::SameLine();
+    ImGui::TextDisabled("%s", channel->manifest.topic.empty() ? "(no topic)"
+                                                              : channel->manifest.topic.c_str());
+    ImGui::SameLine(ImGui::GetWindowWidth() - 210.0f);
+    ImGui::TextDisabled("%zu members", channel->roster.members.size());
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Manage")) showChannelManager_ = true;
+
+    if (!channel->joined) {
+        ImGui::Separator();
+        ImGui::TextColored(hexColor("#fbbf24"),
+                           "Private channel pending: waiting for an admin to approve your request.");
+        if (ImGui::Button("Cancel request")) {
+            net_.leaveChannel(id);
+            showChannelManager_ = false;
+        }
+        ImGui::End();
+        return;
+    }
+
+    size_t totalFiles = 0;
+    for (auto& [pid, p] : st.peers)
+        if (p.haveIndex) totalFiles += p.files.size();
+
+    if (ImGui::BeginTabBar("CenterTabs")) {
+        if (ImGui::BeginTabItem("Live Channel Chat")) {
+            drawChat(st, *channel);
+            ImGui::EndTabItem();
+        }
+        char searchLabel[96];
+        std::snprintf(searchLabel, sizeof searchLabel, "Search Files (%zu)", totalFiles);
+        if (ImGui::BeginTabItem(searchLabel)) {
+            drawSearch(st);
+            ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
+    }
+    ImGui::End();
+}
+
+void App::drawChat(NetState& st, ChannelState& channel) {
+    float footer = ImGui::GetFrameHeightWithSpacing() + 6.0f;
+    ImGui::BeginChild("##chatscroll", ImVec2(0, -footer), false,
+                      ImGuiWindowFlags_HorizontalScrollbar);
+
+    float maxY = ImGui::GetScrollMaxY();
+    bool stick = maxY <= 0.0f || ImGui::GetScrollY() >= maxY - 12.0f;
+
+    for (auto& m : channel.messages) {
+        std::string ts = timeOf(m.ts);
+        if (m.system) {
+            ImGui::TextDisabled("[%s] * %s", ts.c_str(), m.text.c_str());
+            continue;
+        }
+        ImGui::TextDisabled("[%s]", ts.c_str());
+        ImGui::SameLine();
+        ImGui::TextColored(hexColor(m.color), "<@%s>", m.senderName.c_str());
+        ImGui::SameLine();
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextWrapped("%s", m.text.c_str());
+        ImGui::PopTextWrapPos();
+
+        if (!m.fileName.empty()) {
+            ImGui::Indent(64.0f);
+            std::string chip = "[Get: " + m.fileName + "]";
+            if (ImGui::SmallButton(chip.c_str())) {
+                std::string owner = m.fileOwnerId.empty() ? m.senderId : m.fileOwnerId;
+                auto pit = st.peers.find(owner);
+                if (pit != st.peers.end()) {
+                    for (auto& f : pit->second.files) {
+                        if (f.name == m.fileName && f.folder == m.fileFolder) {
+                            net_.requestFile(owner, hexEncode(f.id.data(), 32));
+                            break;
+                        }
+                    }
+                } else {
+                    appToast(st, "File owner is not currently known");
+                }
+            }
+            ImGui::Unindent(64.0f);
+        }
+    }
+
+    if (stick) ImGui::SetScrollHereY(1.0f);
+    ImGui::EndChild();
+
+    ImGui::Separator();
+    if (refocusChat_) {
+        ImGui::SetKeyboardFocusHere();
+        refocusChat_ = false;
+    }
+    ImGui::SetNextItemWidth(-84.0f);
+    bool submit = ImGui::InputTextWithHint("##chatinput", "Message channel (Enter to broadcast P2P)...",
+                                           chatBuf_, sizeof chatBuf_,
+                                           ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::SameLine();
+    submit = ImGui::Button("Send") || submit;
+    if (submit && chatBuf_[0] != '\0') {
+        net_.sendChannelChat(channelIdHex(channel.manifest.id), chatBuf_);
+        chatBuf_[0] = '\0';
+        refocusChat_ = true;
+    }
+}
+
+void App::drawSearch(NetState& st) {
+    ImGui::SetNextItemWidth(-1.0f);
+    ImGui::InputTextWithHint("##roomsearch", "Filter across online peer files (flac, juno, amen...)",
+                             searchBuf_, sizeof searchBuf_);
+    ImGui::Spacing();
+
+    const ImGuiTableFlags flags = ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_BordersInnerV |
+                                  ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
+                                  ImGuiTableFlags_SizingStretchProp;
+    if (ImGui::BeginTable("##searchtable", 4, flags,
+                          ImVec2(0.0f, ImGui::GetContentRegionAvail().y))) {
+        ImGui::TableSetupColumn("File Name", ImGuiTableColumnFlags_WidthStretch, 3.0f);
+        ImGui::TableSetupColumn("Peer", ImGuiTableColumnFlags_WidthFixed, 150.0f);
+        ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, 80.0f);
+        ImGui::TableSetupColumn("Get", ImGuiTableColumnFlags_WidthFixed, 56.0f);
+        ImGui::TableSetupScrollFreeze(0, 1);
+        ImGui::TableHeadersRow();
+
+        std::string q = searchBuf_;
+        int shown = 0;
+        for (auto& [pid, p] : st.peers) {
+            if (!p.haveIndex) continue;
+            if (shown >= 1000) break;
+            for (auto& f : p.files) {
+                std::string hay = f.name + " " + f.folder + " " + p.nickname;
+                if (!containsCI(hay, q)) continue;
+                if (shown++ >= 1000) break;
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::PushID((pid + hexEncode(f.id.data(), 8)).c_str());
+                ImGui::TextUnformatted(f.name.c_str());
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("/%s/%s", p.nickname.c_str(), f.relPath().c_str());
+                ImGui::TableSetColumnIndex(1);
+                ImGui::TextColored(hexColor(p.color), "@%s", p.nickname.c_str());
+                ImGui::TableSetColumnIndex(2);
+                ImGui::TextDisabled("%s", humanBytes(f.size).c_str());
+                ImGui::TableSetColumnIndex(3);
+                if (ImGui::SmallButton("Get")) net_.requestFile(pid, hexEncode(f.id.data(), 32));
+                ImGui::PopID();
+            }
+        }
+        if (shown == 0) {
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TextDisabled("No matching files across online peers.");
+        }
+        ImGui::EndTable();
+    }
+}
+
+void App::drawPeerBrowser(NetState& st) {
+    ImGui::Begin("Peer Browser");
+    auto it = st.peers.find(selectedPeer_);
+    if (it == st.peers.end()) {
+        for (auto& [id, p] : st.peers) {
+            if (p.route != RouteKind::Offline || p.online) {
+                selectedPeer_ = id;
+                break;
+            }
+        }
+        if (!selectedPeer_.empty()) it = st.peers.find(selectedPeer_);
+    }
+    if (it == st.peers.end()) {
+        ImGui::TextDisabled("No peer selected yet.");
+        ImGui::End();
+        return;
+    }
+    NetPeer& peer = it->second;
+
+    uint64_t total = 0;
+    for (auto& f : peer.files) total += f.size;
+    ImGui::TextColored(hexColor(peer.color), "@%s", peer.nickname.c_str());
+    ImGui::SameLine();
+    ImGui::TextColored(routeColor(peer.route), "[%s%s] %s", routeLabel(peer.route),
+                       peer.webrtc ? " · RTC" : "",
+                       peer.pingMs > 0 ? ("• " + std::to_string(peer.pingMs) + "ms").c_str()
+                                        : "");
+    ImGui::TextDisabled("%zu files • %s", peer.files.size(), humanBytes(total).c_str());
+    ImGui::SetNextItemWidth(-1.0f);
+    ImGui::InputTextWithHint("##peerfilter", "Filter peer folder...", peerFilter_,
+                             sizeof peerFilter_);
+    ImGui::Separator();
+
+    std::string shareChannel;
+    if (ChannelState* sc = selectedChannel(st); sc && sc->joined)
+        shareChannel = channelIdHex(sc->manifest.id);
+
+    ImGui::BeginChild("##peertree", ImVec2(0, -1), false);
+    if (!peer.haveIndex) {
+        ImGui::TextDisabled("Waiting for @%s to share its file index...", peer.nickname.c_str());
+        ImGui::EndChild();
+        ImGui::End();
+        return;
+    }
+
+    std::map<std::string, std::vector<const FileEntry*>> folders;
+    for (auto& f : peer.files) {
+        std::string hay = f.name + " " + f.folder;
+        if (!containsCI(hay, peerFilter_)) continue;
+        folders[f.folder.empty() ? "(root)" : f.folder].push_back(&f);
+    }
+    if (folders.empty()) ImGui::TextDisabled("No files match filter.");
+
+    for (auto& [folder, entries] : folders) {
+        ImGui::PushID(folder.c_str());
+        ImGuiTreeNodeFlags tflags = ImGuiTreeNodeFlags_DefaultOpen |
+                                    ImGuiTreeNodeFlags_SpanAvailWidth |
+                                    ImGuiTreeNodeFlags_Framed;
+        bool open = ImGui::TreeNodeEx("##folder", tflags, "%s (%zu)", folder.c_str(),
+                                      entries.size());
+        if (open) {
+            for (const FileEntry* f : entries) {
+                ImGui::PushID(static_cast<const void*>(f->id.data()));
+                std::string label = truncate(f->name, 46);
+                ImGui::TextUnformatted(label.c_str());
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", f->name.c_str());
+                ImGui::SameLine();
+                ImGui::TextDisabled("(%s)", humanBytes(f->size).c_str());
+                ImGui::SameLine(ImGui::GetWindowWidth() - 116.0f);
+                if (ImGui::SmallButton("Get"))
+                    net_.requestFile(peer.id, hexEncode(f->id.data(), 32));
+                ImGui::SameLine();
+                ImGui::BeginDisabled(shareChannel.empty());
+                if (ImGui::SmallButton("Share")) {
+                    net_.sendChannelChat(shareChannel, "sharing a file from the swarm", f->folder,
+                                         f->name, peer.id, peer.nickname);
+                }
+                ImGui::EndDisabled();
+                ImGui::PopID();
+            }
+            ImGui::TreePop();
+        }
+        ImGui::PopID();
+    }
+
+    ImGui::EndChild();
+    ImGui::End();
+}
+
+void App::drawTransfers(NetState& st) {
+    ImGui::Begin("Transfers");
+    ImGui::TextDisabled("BLAKE2b chunk verification active");
+    int active = 0;
+    for (auto& t : st.transfers) if (t.active) ++active;
+    ImGui::SameLine();
+    ImGui::TextDisabled("| %d active", active);
+    ImGui::SameLine(ImGui::GetWindowWidth() - 110.0f);
+    if (ImGui::SmallButton("Clear Done")) net_.clearCompletedTransfers();
+
+    const ImGuiTableFlags flags = ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_BordersInnerV |
+                                  ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp;
+    if (ImGui::BeginTable("##transfers", 5, flags)) {
+        ImGui::TableSetupColumn("File", ImGuiTableColumnFlags_WidthStretch, 2.4f);
+        ImGui::TableSetupColumn("Peer", ImGuiTableColumnFlags_WidthFixed, 150.0f);
+        ImGui::TableSetupColumn("Route", ImGuiTableColumnFlags_WidthFixed, 130.0f);
+        ImGui::TableSetupColumn("Speed", ImGuiTableColumnFlags_WidthFixed, 110.0f);
+        ImGui::TableSetupColumn("Progress", ImGuiTableColumnFlags_WidthFixed, 220.0f);
+        ImGui::TableHeadersRow();
+
+        if (st.transfers.empty()) {
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::TextDisabled("No transfers. Click [Get] on any peer file.");
+        }
+        for (auto& t : st.transfers) {
+            ImGui::TableNextRow();
+            ImGui::TableSetColumnIndex(0);
+            ImGui::PushID(int(t.id & 0x7fffffff));
+            ImGui::TextUnformatted(truncate(t.fileName, 48).c_str());
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s\n%s", t.fileName.c_str(), t.path.c_str());
+            ImGui::TableSetColumnIndex(1);
+            ImGui::TextUnformatted(("@" + t.peerName).c_str());
+            ImGui::TableSetColumnIndex(2);
+            ImGui::TextDisabled("%s", t.route.c_str());
+            ImGui::TableSetColumnIndex(3);
+            ImVec4 sc = t.failed ? hexColor("#f87171")
+                                 : (t.completed ? hexColor("#4ade80") : hexColor("#ddd6e6"));
+            ImGui::TextColored(sc, "%s", notifyText(t).c_str());
+            ImGui::TableSetColumnIndex(4);
+            float frac = t.size > 0 ? float(double(t.received) / double(t.size)) : 0.0f;
+            if (frac > 1.0f) frac = 1.0f;
+            char overlay[96];
+            int pct = int(frac * 100.0f + 0.5f);
+            if (t.failed)
+                std::snprintf(overlay, sizeof overlay, "FAILED %d%%", pct);
+            else if (t.completed)
+                std::snprintf(overlay, sizeof overlay, "100%%  %s", humanBytes(t.size).c_str());
+            else
+                std::snprintf(overlay, sizeof overlay, "%d%%  %s / %s", pct,
+                              humanBytes(t.received).c_str(), humanBytes(t.size).c_str());
+            ImVec4 pc = t.failed ? hexColor("#bf4360")
+                                 : (t.completed ? hexColor("#2f8f5b") : hexColor("#e05a7a"));
+            ImGui::PushStyleColor(ImGuiCol_PlotHistogram, pc);
+            ImGui::ProgressBar(frac, ImVec2(-1.0f, 0.0f), overlay);
+            ImGui::PopStyleColor();
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
+    }
+    ImGui::End();
+}
+
+void App::drawCreateChannelDialog(NetState& st) {
+    if (!showCreateChannel_) return;
+    ImGui::SetNextWindowSize(ImVec2(460.0f, 300.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(420.0f, 240.0f),
+                                        ImVec2(FLT_MAX, FLT_MAX));
+    ImGui::Begin("Create Channel", &showCreateChannel_,
+                 ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::TextDisabled("Channels are end-to-end encrypted by default.");
+    ImGui::Spacing();
+    ImGui::SetNextItemWidth(-1.0f);
+    ImGui::InputTextWithHint("##cname", "channel name (without #)", channelName_,
+                             sizeof channelName_);
+    ImGui::SetNextItemWidth(-1.0f);
+    ImGui::InputTextWithHint("##ctopic", "topic (optional)", channelTopic_,
+                             sizeof channelTopic_);
+    ImGui::Spacing();
+    if (ImGui::RadioButton("Public (discoverable)", !createPrivate_)) createPrivate_ = false;
+    ImGui::SameLine();
+    if (ImGui::RadioButton("Private (invite only)", createPrivate_)) createPrivate_ = true;
+    ImGui::Spacing();
+    if (createPrivate_)
+        ImGui::TextDisabled("Private channels are never published. Invite members after creation.");
+    else
+        ImGui::TextDisabled("Public names must be unique in the bootstrap directory.");
+    ImGui::Spacing();
+    bool reserved = !createPrivate_ &&
+                    normalizeChannelName(channelName_) ==
+                        normalizeChannelName(builtinChannelName());
+    bool valid = validChannelName(channelName_) && !reserved;
+    ImGui::BeginDisabled(!valid);
+    if (ImGui::Button("Create")) {
+        net_.createChannel(channelName_, channelTopic_, createPrivate_);
+        showCreateChannel_ = false;
+        channelName_[0] = channelTopic_[0] = 0;
+        createPrivate_ = false;
+    }
+    ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel")) showCreateChannel_ = false;
+    if (reserved) {
+        ImGui::SameLine();
+        ImGui::TextColored(hexColor("#f87171"), "reserved for the built-in channel");
+    } else if (!valid && channelName_[0] != '\0') {
+        ImGui::SameLine();
+        ImGui::TextColored(hexColor("#f87171"), "invalid name");
+    }
+    ImGui::End();
+    (void)st;
+}
+
+void App::drawBrowseChannelsDialog(NetState& st) {
+    if (!showBrowseChannels_) return;
+    ImGui::SetNextWindowSize(ImVec2(620.0f, 440.0f), ImGuiCond_FirstUseEver);
+    ImGui::Begin("Public Channels", &showBrowseChannels_,
+                 ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoSavedSettings);
+    if (ImGui::IsWindowAppearing()) net_.requestChannelDirectory();
+    if (ImGui::Button("Refresh")) net_.requestChannelDirectory();
+    ImGui::SameLine();
+    ImGui::SetNextItemWidth(-1.0f);
+    ImGui::InputTextWithHint("##dirfilter", "Filter public channels...", directoryFilter_,
+                             sizeof directoryFilter_);
+    ImGui::Separator();
+
+    std::set<std::string> joined;
+    for (auto& ch : st.channels)
+        if (ch.joined) joined.insert(channelIdHex(ch.manifest.id));
+
+    int shown = 0;
+    for (auto& m : st.directory) {
+        std::string id = channelIdHex(m.id);
+        std::string hay = m.name + " " + m.topic;
+        if (!containsCI(hay, directoryFilter_)) continue;
+        ++shown;
+        ImGui::PushID(id.c_str());
+        ImGui::TextColored(hexColor("#f06e8d"), "#%s", m.name.c_str());
+        ImGui::SameLine();
+        bool isJoined = joined.count(id) > 0;
+        if (isJoined) {
+            ImGui::TextDisabled("joined");
+        } else if (ImGui::SmallButton("Join")) {
+            net_.joinPublicChannel(id);
+        }
+        ImGui::SameLine(ImGui::GetWindowWidth() - 200.0f);
+        ImGui::TextDisabled("creator @%s", shortId(channelIdHex(m.creator), 4, 4).c_str());
+        ImGui::TextDisabled("   %s", m.topic.empty() ? "(no topic)" : m.topic.c_str());
+        ImGui::TextDisabled("   id %s", shortId(id, 6, 6).c_str());
+        ImGui::Separator();
+        ImGui::PopID();
+    }
+    if (shown == 0) {
+        ImGui::TextDisabled("No public channels match. Try Refresh or create one.");
+    }
+    ImGui::End();
+}
+
+void App::drawChannelManagerDialog(NetState& st) {
+    if (!showChannelManager_) return;
+    ChannelState* ch = selectedChannel(st);
+    if (!ch) {
+        showChannelManager_ = false;
+        return;
+    }
+    std::string id = channelIdHex(ch->manifest.id);
+    std::string title = "Channel: " + channelPrefix(*ch) + ch->manifest.name;
+    ImGui::SetNextWindowSize(ImVec2(560.0f, 520.0f), ImGuiCond_FirstUseEver);
+    ImGui::Begin(title.c_str(), &showChannelManager_,
+                 ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoSavedSettings);
+    bool admin = amIAdmin(*ch, st);
+    ImGui::TextDisabled("id: %s", id.c_str());
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Copy id")) ImGui::SetClipboardText(id.c_str());
+    ImGui::Text("Visibility: %s", ch->manifest.isPrivate ? "private (invite only)" : "public");
+    ImGui::Text("Topic: %s", ch->manifest.topic.empty() ? "(none)" : ch->manifest.topic.c_str());
+    if (!ch->joined)
+        ImGui::TextColored(hexColor("#fbbf24"), "Pending admin approval");
+    ImGui::Separator();
+
+    ImGui::Text("Members (%zu)", ch->roster.members.size());
+    ImGui::BeginChild("##members", ImVec2(0, 180), true);
+    for (auto& key : ch->roster.members) {
+        std::string pid = channelIdHex(key);
+        bool self = pid == st.localId;
+        bool isAdmin = isChannelAdmin(ch->manifest, key);
+        auto pit = st.peers.find(pid);
+        bool online = pit != st.peers.end() && (pit->second.online || pit->second.route != RouteKind::Offline);
+        ImGui::PushID(pid.c_str());
+        ImGui::TextColored(hexColor(pit != st.peers.end() ? pit->second.color : "#ebe7f0"), "%s%s",
+                           peerLabel(st, pid).c_str(), self ? " (you)" : "");
+        if (isAdmin) {
+            ImGui::SameLine();
+            ImGui::TextColored(hexColor("#f06e8d"), "admin");
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled(online ? "online" : "offline");
+        if (admin && ch->manifest.isPrivate && !self) {
+            ImGui::SameLine(ImGui::GetWindowWidth() - 78.0f);
+            if (ImGui::SmallButton("Remove")) net_.removeChannelMember(id, pid);
+        }
+        ImGui::PopID();
+    }
+    ImGui::EndChild();
+
+    if (admin && ch->manifest.isPrivate) {
+        ImGui::Separator();
+        ImGui::TextDisabled("Invite an online peer");
+        ImGui::SetNextItemWidth(-1.0f);
+        ImGui::InputTextWithHint("##invitefilter", "filter peers...", invitePeerFilter_,
+                                 sizeof invitePeerFilter_);
+        std::set<std::string> members;
+        for (auto& key : ch->roster.members) members.insert(channelIdHex(key));
+        int invitedShown = 0;
+        for (auto& [pid, p] : st.peers) {
+            if (pid == st.localId || members.count(pid)) continue;
+            if (!(p.online || p.route != RouteKind::Offline)) continue;
+            if (!containsCI(p.nickname, invitePeerFilter_)) continue;
+            ++invitedShown;
+            ImGui::PushID(pid.c_str());
+            ImGui::TextColored(hexColor(p.color), "@%s", p.nickname.c_str());
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Invite")) net_.inviteToChannel(id, pid);
+            ImGui::PopID();
+        }
+        if (invitedShown == 0) ImGui::TextDisabled("No eligible online peers right now.");
+
+        ImGui::Separator();
+        if (ImGui::Button("Generate Invite Code")) net_.generateInviteCode(id);
+        if (st.lastInviteChannel == id && !st.lastInviteCode.empty()) {
+            if (ImGui::Button("Copy Invite Code")) ImGui::SetClipboardText(st.lastInviteCode.c_str());
+            std::vector<char> code(st.lastInviteCode.begin(), st.lastInviteCode.end());
+            code.push_back('\0');
+            ImGui::InputTextMultiline("##invitecode", code.data(), code.size(),
+                                      ImVec2(-1.0f, 70.0f), ImGuiInputTextFlags_ReadOnly);
+        }
+    }
+
+    ImGui::Separator();
+    ImGui::TextDisabled("Import a private invite code");
+    ImGui::SetNextItemWidth(-90.0f);
+    ImGui::InputTextWithHint("##importcode", "RWINV1:...", inviteCodeInput_,
+                             sizeof inviteCodeInput_);
+    ImGui::SameLine();
+    if (ImGui::Button("Import")) {
+        net_.importInviteCode(inviteCodeInput_);
+        inviteCodeInput_[0] = '\0';
+    }
+
+    if (admin) {
+        bool any = false;
+        for (auto& req : st.joinRequests) {
+            if (req.channelId != id) continue;
+            any = true;
+            ImGui::Separator();
+            ImGui::Text("%s requests to join", peerLabel(st, req.requesterId).c_str());
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Approve")) net_.approveJoin(id, req.requesterId);
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Reject")) net_.rejectJoin(id, req.requesterId);
+        }
+        (void)any;
+    }
+
+    ImGui::Separator();
+    if (isBuiltinChannel(ch->manifest.id)) {
+        ImGui::TextDisabled("Built-in public channel — pinned and always joined.");
+    } else {
+        if (ImGui::Button("Leave Channel")) {
+            net_.leaveChannel(id);
+            showChannelManager_ = false;
+        }
+        if (ch->manifest.isPrivate && admin) {
+            ImGui::SameLine();
+            ImGui::TextDisabled("Removing members rotates the roster version.");
+        }
+    }
+    ImGui::End();
+}
+
+void App::drawImportInviteDialog(NetState& /*st*/) {
+    if (!showImportInvite_) return;
+    ImGui::SetNextWindowSize(ImVec2(560.0f, 320.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(480.0f, 260.0f),
+                                        ImVec2(FLT_MAX, FLT_MAX));
+    ImGui::Begin("Import Private Invite", &showImportInvite_,
+                 ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::TextDisabled("Paste an invite code from a private channel admin.");
+    ImGui::SetNextItemWidth(-1.0f);
+    ImGui::InputTextMultiline("##importinvite", inviteCodeInput_, sizeof inviteCodeInput_,
+                              ImVec2(-1.0f, 90.0f));
+    if (ImGui::Button("Import")) {
+        net_.importInviteCode(inviteCodeInput_);
+        inviteCodeInput_[0] = '\0';
+        showImportInvite_ = false;
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel")) showImportInvite_ = false;
+    ImGui::End();
+}
+
+void App::drawMetrics(NetState& st) {
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x + vp->WorkSize.x - 340.0f, vp->WorkPos.y + 30.0f),
+                            ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(340.0f, 0.0f), ImGuiCond_FirstUseEver);
+    ImGui::Begin("Dear ImGui Metrics", &showMetrics_,
+                 ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoSavedSettings |
+                     ImGuiWindowFlags_AlwaysAutoResize);
+    ImGuiIO& io = ImGui::GetIO();
+    ImDrawData* dd = ImGui::GetDrawData();
+    ImGui::Text("Dear ImGui %s [docking]", ImGui::GetVersion());
+    ImGui::TextDisabled("Backend: GLFW + OpenGL3");
+    float fps = io.Framerate;
+    ImGui::Text("Application average %.2f ms/frame (%.1f FPS)",
+                fps > 0.0f ? 1000.0f / fps : 0.0f, fps);
+    if (dd)
+        ImGui::Text("Vertices: %d | Indices: %d | Draw calls: %d", dd->TotalVtxCount,
+                    dd->TotalIdxCount, dd->CmdListsCount);
+    ImGui::Separator();
+    ImGui::TextDisabled("Transport: TCP + WebRTC/ICE + libsodium");
+    ImGui::Text("Routes: %d direct, %d peer relay, %d bootstrap relay", st.directCount,
+                st.peerRelayCount, st.bootstrapRelayCount);
+    int rtcCount = 0;
+    for (auto& [id, p] : st.peers) if (p.webrtc) ++rtcCount;
+    ImGui::Text("WebRTC direct links: %d", rtcCount);
+    int activeTransfers = 0;
+    for (auto& t : st.transfers) if (t.active) ++activeTransfers;
+    ImGui::Text("Active transfers: %d", activeTransfers);
+    ImGui::Text("Peers known: %zu", st.peers.size());
+    ImGui::Text("Channels: %zu | Directory: %zu | Join requests: %zu", st.channels.size(),
+                st.directory.size(), st.joinRequests.size());
+    ImGui::TextDisabled("ed25519:%s", shortId(st.localId, 6, 6).c_str());
+    ImGui::End();
+}
+
+void App::collectToasts(NetState& st) {
+    uint64_t now = nowMs();
+    while (!st.toasts.empty()) {
+        Toast t;
+        t.text = st.toasts.front();
+        t.expires = now + 3400;
+        st.toasts.pop_front();
+        toasts_.push_back(std::move(t));
+        if (toasts_.size() > 6) toasts_.pop_front();
+    }
+    while (!toasts_.empty() && toasts_.front().expires < now) toasts_.pop_front();
+}
+
+void App::drawToasts() {
+    if (toasts_.empty()) return;
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    for (size_t i = 0; i < toasts_.size(); ++i) {
+        ImGui::SetNextWindowPos(
+            ImVec2(vp->WorkPos.x + 12.0f, vp->WorkPos.y + vp->WorkSize.y - 46.0f - 30.0f * i));
+        ImGui::SetNextWindowBgAlpha(0.94f);
+        ImGui::PushStyleColor(ImGuiCol_Border, hexColor("#e05a7a"));
+        ImGui::Begin(("##toast" + std::to_string(i)).c_str(), nullptr,
+                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs |
+                         ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
+                         ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav |
+                         ImGuiWindowFlags_NoDocking);
+        ImGui::TextColored(hexColor("#f06e8d"), "RoseWire");
+        ImGui::SameLine();
+        ImGui::TextUnformatted(toasts_[i].text.c_str());
+        ImGui::End();
+        ImGui::PopStyleColor();
+    }
+}
+
+} // namespace rw

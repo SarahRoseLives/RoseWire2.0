@@ -1,0 +1,329 @@
+#include "client/network.h"
+#include "core/crypto.h"
+#include "core/net.h"
+#include "core/util.h"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <set>
+#include <string>
+#include <thread>
+
+namespace fs = std::filesystem;
+using namespace rw;
+
+namespace {
+
+void usage(const char* argv0) {
+    std::printf(
+        "RoseWire headless peer (no GUI)\n"
+        "Usage: %s --bootstrap host:port --nick NAME [options]\n"
+        "  --share <dir>          shared directory\n"
+        "  --downloads <dir>      download directory\n"
+        "  --config <dir>         identity/config directory\n"
+        "  --stun <url|none>      STUN server (default stun:stun.l.google.com:19302)\n"
+        "  --rtc-ports <a-b>      WebRTC UDP port range (for firewalled hosts)\n"
+        "  --webrtc-only          disable TCP direct links (test ICE only)\n"
+        "  --relay-only           disable all direct links\n"
+        "  --no-direct <handle>   never link directly to this handle (repeatable)\n"
+        "  --seconds <n>          run time (default 30; 60 with --get)\n"
+        "  --say <text>           send a chat message to the first joined channel\n"
+        "  --create-public <name> create and join a public channel\n"
+        "  --create-private <name> create a private channel\n"
+        "  --join-public <id>     join a public channel by id\n"
+        "  --import-code <code>   import a private invite code\n"
+        "  --invite <peer>        invite a peer (nickname) to the private channel\n"
+        "  --get-peer <handle>    peer to download from\n"
+        "  --get-file <name>      file name to download\n"
+        "  --json                 print a final JSON summary\n",
+        argv0);
+}
+
+std::string defaultConfigDir() {
+    const char* home = getenv("HOME");
+    return std::string(home ? home : ".") + "/.config/rosewire";
+}
+
+uint64_t nowMsLocal() { return nowMs(); }
+
+} // namespace
+
+int main(int argc, char** argv) {
+    ClientConfig cfg;
+    std::string bootstrap;
+    std::string say, getPeer, getFile;
+    std::string createPublic, createPrivate, joinPublic, importCode, invitePeer;
+    int seconds = 0;
+    bool json = false;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        auto next = [&](std::string& out) -> bool {
+            if (i + 1 >= argc) return false;
+            out = argv[++i];
+            return true;
+        };
+        std::string v;
+        if (a == "--bootstrap") { if (!next(bootstrap)) { usage(argv[0]); return 2; } }
+        else if (a == "--nick") { if (!next(cfg.nickname)) { usage(argv[0]); return 2; } }
+        else if (a == "--share") { if (!next(cfg.shareDir)) { usage(argv[0]); return 2; } cfg.shareDir = expandHome(cfg.shareDir); }
+        else if (a == "--downloads") { if (!next(cfg.downloadDir)) { usage(argv[0]); return 2; } cfg.downloadDir = expandHome(cfg.downloadDir); }
+        else if (a == "--config") { if (!next(cfg.configDir)) { usage(argv[0]); return 2; } cfg.configDir = expandHome(cfg.configDir); }
+        else if (a == "--stun") { if (!next(cfg.stunServer)) { usage(argv[0]); return 2; } }
+        else if (a == "--rtc-ports") {
+            if (!next(v)) { usage(argv[0]); return 2; }
+            auto dash = v.find('-');
+            if (dash != std::string::npos) {
+                cfg.rtcPortBegin = uint16_t(atoi(v.substr(0, dash).c_str()));
+                cfg.rtcPortEnd = uint16_t(atoi(v.substr(dash + 1).c_str()));
+            }
+        }
+        else if (a == "--webrtc-only") { cfg.webrtcOnly = true; }
+        else if (a == "--relay-only") { cfg.forceRelay = true; }
+        else if (a == "--no-direct") { if (!next(v)) { usage(argv[0]); return 2; } cfg.noDirectNames.push_back(v); }
+        else if (a == "--seconds") { if (!next(v)) { usage(argv[0]); return 2; } seconds = atoi(v.c_str()); }
+        else if (a == "--say") { if (!next(say)) { usage(argv[0]); return 2; } }
+        else if (a == "--create-public") { if (!next(createPublic)) { usage(argv[0]); return 2; } }
+        else if (a == "--create-private") { if (!next(createPrivate)) { usage(argv[0]); return 2; } }
+        else if (a == "--join-public") { if (!next(joinPublic)) { usage(argv[0]); return 2; } }
+        else if (a == "--import-code") { if (!next(importCode)) { usage(argv[0]); return 2; } }
+        else if (a == "--invite") { if (!next(invitePeer)) { usage(argv[0]); return 2; } }
+        else if (a == "--get-peer") { if (!next(getPeer)) { usage(argv[0]); return 2; } }
+        else if (a == "--get-file") { if (!next(getFile)) { usage(argv[0]); return 2; } }
+        else if (a == "--json") { json = true; }
+        else if (a == "--help" || a == "-h") { usage(argv[0]); return 0; }
+        else { std::fprintf(stderr, "unknown option: %s\n", a.c_str()); usage(argv[0]); return 2; }
+    }
+
+    if (bootstrap.empty()) { usage(argv[0]); return 2; }
+    if (cfg.nickname.empty()) cfg.nickname = "peer";
+    if (cfg.configDir.empty()) cfg.configDir = defaultConfigDir();
+    if (cfg.shareDir.empty()) cfg.shareDir = expandHome("~/RoseWire/shared");
+    if (cfg.downloadDir.empty()) cfg.downloadDir = expandHome("~/RoseWire/downloads");
+
+    std::string host;
+    uint16_t bport = 9447;
+    parseHostPort(bootstrap, host, bport, 9447);
+    cfg.bootstrapHost = host;
+    cfg.bootstrapPort = bport;
+
+    std::error_code ec;
+    fs::create_directories(cfg.configDir, ec);
+    fs::create_directories(cfg.shareDir, ec);
+    fs::create_directories(cfg.downloadDir, ec);
+
+    cryptoInit();
+    Identity identity = Identity::loadOrCreate(cfg.configDir + "/identity.key");
+    identity.nickname = cfg.nickname;
+
+    if (seconds <= 0) seconds = getFile.empty() ? 30 : 90;
+
+    NetworkClient net;
+    std::string err;
+    if (!net.start(cfg, identity, err)) {
+        std::fprintf(stderr, "start failed: %s\n", err.c_str());
+        return 1;
+    }
+    logInfo("headless peer @%s online, bootstrap %s:%u, stun %s", cfg.nickname.c_str(),
+            cfg.bootstrapHost.c_str(), unsigned(cfg.bootstrapPort),
+            cfg.stunServer.empty() ? "none" : cfg.stunServer.c_str());
+    if (!createPublic.empty()) net.createChannel(createPublic, "headless", false);
+    if (!createPrivate.empty()) net.createChannel(createPrivate, "headless", true);
+    if (!importCode.empty()) net.importInviteCode(importCode);
+    if (!joinPublic.empty()) net.requestChannelDirectory();
+
+    uint64_t start = nowMsLocal();
+    uint64_t deadline = start + uint64_t(seconds) * 1000;
+    bool said = false;
+    bool inviteSent = false;
+    bool joinIssued = false;
+    bool requested = false;
+    uint64_t requestAt = 0;
+    bool transferDone = false;
+    bool transferFailed = false;
+    std::string transferPath;
+    std::set<std::string> seenChat;
+    std::string lastStatus;
+    uint64_t lastPrint = 0;
+
+    while (nowMsLocal() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        uint64_t now = nowMsLocal();
+
+        struct RouteInfo { std::string nick; RouteKind route; bool webrtc; };
+        std::vector<RouteInfo> routes;
+        std::vector<std::string> newChats;
+        bool bootstrapOnline = false;
+        bool haveTarget = false;
+        bool dirHasJoin = false;
+        bool alreadyJoined = false;
+        bool sayHasPeer = false;
+        std::string targetId;
+        std::string sayChannel;
+        std::string privateChannel;
+        std::string inviteTarget;
+        std::vector<std::string> channelLabels;
+        {
+            std::lock_guard<std::mutex> lk(net.mutex());
+            NetState& st = net.state();
+            bootstrapOnline = st.bootstrapOnline;
+            for (auto& [id, p] : st.peers) {
+                routes.push_back({p.nickname, p.route, p.webrtc});
+                if (p.nickname == getPeer) {
+                    haveTarget = true;
+                    targetId = id;
+                }
+            }
+            for (auto& ch : st.channels) {
+                if (!joinPublic.empty() && channelIdHex(ch.manifest.id) == joinPublic && ch.joined)
+                    alreadyJoined = true;
+                if (ch.joined && sayChannel.empty()) sayChannel = channelIdHex(ch.manifest.id);
+                if (ch.joined && channelIdHex(ch.manifest.id) == sayChannel) {
+                    for (auto& member : ch.roster.members)
+                        if (channelIdHex(member) != st.localId) sayHasPeer = true;
+                }
+                if (ch.manifest.isPrivate && ch.joined && privateChannel.empty())
+                    privateChannel = channelIdHex(ch.manifest.id);
+                channelLabels.push_back("#" + ch.manifest.name + (ch.joined ? "" : "(pending)"));
+                for (auto& m : ch.messages) {
+                    if (m.system || m.senderName == cfg.nickname) continue;
+                    if (seenChat.insert(m.id).second)
+                        newChats.push_back("@" + m.senderName + ": " + m.text);
+                }
+            }
+            if (!joinPublic.empty()) {
+                for (auto& m : st.directory)
+                    if (channelIdHex(m.id) == joinPublic) dirHasJoin = true;
+            }
+            if (!invitePeer.empty()) {
+                for (auto& [pid, p] : st.peers) {
+                    if (p.nickname == invitePeer) {
+                        inviteTarget = pid;
+                        break;
+                    }
+                }
+            }
+
+            if (requested) {
+                for (auto& t : st.transfers) {
+                    if (getFile.empty() || t.fileName == getFile) {
+                        if (t.completed) { transferDone = true; transferPath = t.path; }
+                        if (t.failed) transferFailed = true;
+                    }
+                }
+            }
+        }
+
+        for (auto& line : newChats) {
+            std::printf("RECV_CHAT %s\n", line.c_str());
+            std::fflush(stdout);
+        }
+
+        if (!joinPublic.empty() && !joinIssued && !alreadyJoined && dirHasJoin) {
+            net.joinPublicChannel(joinPublic);
+            joinIssued = true;
+            std::printf("JOINING %s\n", joinPublic.c_str());
+            std::fflush(stdout);
+        }
+
+        if (!say.empty() && !said && bootstrapOnline && !sayChannel.empty() && sayHasPeer) {
+            net.sendChannelChat(sayChannel, say);
+            said = true;
+            std::printf("SENT_CHAT %s\n", say.c_str());
+            std::fflush(stdout);
+        }
+
+        if (!invitePeer.empty() && !inviteSent && !privateChannel.empty() &&
+            !inviteTarget.empty()) {
+            net.inviteToChannel(privateChannel, inviteTarget);
+            inviteSent = true;
+            std::printf("INVITED @%s\n", invitePeer.c_str());
+            std::fflush(stdout);
+        }
+
+        if (!getPeer.empty() && !getFile.empty() && !requested && haveTarget) {
+            std::string fileId;
+            std::string fileName;
+            {
+                std::lock_guard<std::mutex> lk(net.mutex());
+                auto it = net.state().peers.find(targetId);
+                if (it != net.state().peers.end() && it->second.haveIndex) {
+                    for (auto& f : it->second.files) {
+                        if (f.name == getFile) {
+                            fileId = hexEncode(f.id.data(), 32);
+                            fileName = f.name;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!fileId.empty()) {
+                net.requestFile(targetId, fileId);
+                requested = true;
+                requestAt = now;
+                std::printf("REQUESTED %s from @%s\n", fileName.c_str(), getPeer.c_str());
+                std::fflush(stdout);
+            }
+        }
+
+        if (now - lastPrint > 2000) {
+            lastPrint = now;
+            std::string line = "STATUS bootstrap=" + std::string(bootstrapOnline ? "up" : "down");
+            for (auto& ri : routes)
+                line += " " + ri.nick + "=" + routeLabel(ri.route) + (ri.webrtc ? "/RTC" : "");
+            if (!channelLabels.empty()) {
+                line += " channels=";
+                for (auto& label : channelLabels) line += label + ",";
+            }
+            std::printf("%s\n", line.c_str());
+            std::fflush(stdout);
+            lastStatus = line;
+        }
+
+        if (transferDone) break;
+        if (transferFailed) break;
+        if (requested && now - requestAt > 60000) break;
+    }
+
+    bool ok = transferDone || (getFile.empty() && !transferFailed);
+    if (getFile.empty()) ok = true;
+    if (!getFile.empty() && !requested) ok = false;
+
+    if (json) {
+        std::lock_guard<std::mutex> lk(net.mutex());
+        NetState& st = net.state();
+        std::printf("{\"nickname\":\"%s\",\"bootstrap\":%s,\"peers\":[", cfg.nickname.c_str(),
+                    st.bootstrapOnline ? "true" : "false");
+        bool first = true;
+        for (auto& [id, p] : st.peers) {
+            if (!first) std::printf(",");
+            first = false;
+            std::printf("{\"name\":\"%s\",\"route\":\"%s\",\"webrtc\":%s,\"files\":%zu}",
+                        p.nickname.c_str(), routeLabel(p.route), p.webrtc ? "true" : "false",
+                        p.files.size());
+        }
+        std::printf("],\"requested\":%s,\"completed\":%s,\"failed\":%s",
+                    requested ? "true" : "false", transferDone ? "true" : "false",
+                    transferFailed ? "true" : "false");
+        if (!transferPath.empty()) std::printf(",\"path\":\"%s\"", transferPath.c_str());
+        std::printf("}\n");
+    } else {
+        {
+            std::lock_guard<std::mutex> lk(net.mutex());
+            NetState& st = net.state();
+            std::string line = "FINAL bootstrap=" + std::string(st.bootstrapOnline ? "up" : "down");
+            for (auto& [id, p] : st.peers)
+                line += " " + p.nickname + "=" + routeLabel(p.route) + (p.webrtc ? "/RTC" : "");
+            std::printf("%s\n", line.c_str());
+        }
+        std::printf("RESULT ok=%d requested=%d completed=%d failed=%d path=%s\n", ok ? 1 : 0,
+                    requested ? 1 : 0, transferDone ? 1 : 0, transferFailed ? 1 : 0,
+                    transferPath.c_str());
+    }
+    std::fflush(stdout);
+    net.stop();
+    return ok ? 0 : 1;
+}

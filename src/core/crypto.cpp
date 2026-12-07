@@ -1,0 +1,244 @@
+#include "core/crypto.h"
+#include "core/archive.h"
+#include "core/util.h"
+
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <sodium.h>
+
+namespace rw {
+
+void cryptoInit() {
+    static bool done = false;
+    if (!done) {
+        if (sodium_init() < 0) {
+            logError("libsodium initialisation failed");
+        }
+        done = true;
+    }
+}
+
+static std::vector<uint8_t> signMessage(const Key32& /*id*/, const Key32& ephPk,
+                                        const std::string& nickname) {
+    static const char* domain = "RoseWire-handshake-v1";
+    std::vector<uint8_t> msg(domain, domain + std::strlen(domain));
+    msg.insert(msg.end(), ephPk.begin(), ephPk.end());
+    msg.insert(msg.end(), nickname.begin(), nickname.end());
+    return msg;
+}
+
+Identity Identity::generate() {
+    cryptoInit();
+    Identity id;
+    crypto_sign_keypair(id.pk.data(), id.sk.data());
+    return id;
+}
+
+Identity Identity::fromSeed(const uint8_t seed[32]) {
+    cryptoInit();
+    Identity id;
+    crypto_sign_seed_keypair(id.pk.data(), id.sk.data(), seed);
+    return id;
+}
+
+Identity Identity::loadOrCreate(const std::string& path) {
+    cryptoInit();
+    std::ifstream in(path, std::ios::binary);
+    if (in) {
+        std::string hex((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        while (!hex.empty() && (hex.back() == '\n' || hex.back() == '\r' || hex.back() == ' '))
+            hex.pop_back();
+        auto seed = hexDecode(hex);
+        if (seed.size() >= 32) {
+            return fromSeed(seed.data());
+        }
+        logWarn("identity file %s is malformed, generating new identity", path.c_str());
+    }
+
+    Identity id = generate();
+    id.save(path);
+    return id;
+}
+
+bool Identity::save(const std::string& path) const {
+    try {
+        std::filesystem::path p(path);
+        if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path());
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        // We store the 32-byte seed (first half of the secret key) so the
+        // identity can be reconstructed deterministically.
+        out << hexEncode(sk.data(), 32) << "\n";
+        out.close();
+        std::filesystem::permissions(p,
+            std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
+            std::filesystem::perm_options::replace);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+std::string Identity::idHex() const { return hexEncode(pk.data(), pk.size()); }
+
+std::vector<uint8_t> Identity::sign(const std::vector<uint8_t>& msg) const {
+    std::vector<uint8_t> sig(crypto_sign_BYTES);
+    unsigned long long siglen = 0;
+    crypto_sign_detached(sig.data(), &siglen, msg.data(), msg.size(), sk.data());
+    sig.resize(size_t(siglen));
+    return sig;
+}
+
+bool Identity::verify(const Key32& pk, const std::vector<uint8_t>& msg,
+                      const std::vector<uint8_t>& sig) {
+    if (sig.size() != crypto_sign_BYTES) return false;
+    return crypto_sign_verify_detached(sig.data(), msg.data(), msg.size(), pk.data()) == 0;
+}
+
+std::vector<uint8_t> randomBytes(size_t n) {
+    cryptoInit();
+    std::vector<uint8_t> v(n);
+    randombytes_buf(v.data(), n);
+    return v;
+}
+
+std::vector<uint8_t> hashBlob(const void* data, size_t n) {
+    cryptoInit();
+    std::vector<uint8_t> out(crypto_generichash_BYTES);
+    crypto_generichash(out.data(), out.size(),
+                       static_cast<const unsigned char*>(data), n, nullptr, 0);
+    return out;
+}
+
+std::vector<uint8_t> hashBlob(const std::vector<uint8_t>& data) {
+    return hashBlob(data.data(), data.size());
+}
+
+// ---------------------------------------------------------------------------
+// HandshakeHello
+// ---------------------------------------------------------------------------
+
+std::vector<uint8_t> HandshakeHello::encode() const {
+    Writer w;
+    w.raw(idPk.data(), idPk.size());
+    w.raw(ephPk.data(), ephPk.size());
+    w.bytes(sig);
+    w.str(nickname);
+    return w.take();
+}
+
+std::optional<HandshakeHello> HandshakeHello::decode(const std::vector<uint8_t>& data) {
+    Reader r(data);
+    HandshakeHello h;
+    const uint8_t* p1 = r.takePtr(32);
+    const uint8_t* p2 = r.takePtr(32);
+    if (!p1 || !p2) return std::nullopt;
+    std::memcpy(h.idPk.data(), p1, 32);
+    std::memcpy(h.ephPk.data(), p2, 32);
+    h.sig = r.bytes();
+    h.nickname = r.str();
+    if (!r.ok() || h.sig.size() != crypto_sign_BYTES) return std::nullopt;
+    if (h.nickname.size() > 64) h.nickname.resize(64);
+    return h;
+}
+
+// ---------------------------------------------------------------------------
+// SecureSession
+// ---------------------------------------------------------------------------
+
+static Key32 kdf(const Key32& base, const char* label) {
+    std::vector<uint8_t> input(base.begin(), base.end());
+    input.insert(input.end(), label, label + std::strlen(label));
+    auto h = hashBlob(input.data(), input.size());
+    Key32 out{};
+    std::memcpy(out.data(), h.data(), out.size());
+    return out;
+}
+
+HandshakeHello SecureSession::makeHello(const Identity& id) {
+    cryptoInit();
+    localId_ = id.pk;
+    crypto_box_keypair(localEphPk_.data(), localEphSk_.data());
+    haveLocal_ = true;
+
+    HandshakeHello h;
+    h.idPk = id.pk;
+    h.ephPk = localEphPk_;
+    h.nickname = id.nickname;
+    h.sig = id.sign(signMessage(id.pk, localEphPk_, h.nickname));
+    return h;
+}
+
+bool SecureSession::acceptHello(const HandshakeHello& hello) {
+    if (!haveLocal_) {
+        logWarn("acceptHello called before makeHello");
+        return false;
+    }
+    if (!Identity::verify(hello.idPk, signMessage(hello.idPk, hello.ephPk, hello.nickname),
+                          hello.sig)) {
+        logWarn("peer handshake signature verification failed");
+        return false;
+    }
+
+    std::array<uint8_t, 32> shared{};
+    if (crypto_scalarmult(shared.data(), localEphSk_.data(), hello.ephPk.data()) != 0) {
+        logWarn("peer sent a low-order handshake key");
+        return false;
+    }
+
+    peerId_ = hello.idPk;
+    peerEphPk_ = hello.ephPk;
+
+    const bool localIsLow = std::memcmp(localId_.data(), peerId_.data(), 32) < 0;
+    const Key32& lowId = localIsLow ? localId_ : peerId_;
+    const Key32& highId = localIsLow ? peerId_ : localId_;
+    const Key32& lowEph = localIsLow ? localEphPk_ : peerEphPk_;
+    const Key32& highEph = localIsLow ? peerEphPk_ : localEphPk_;
+
+    std::vector<uint8_t> material;
+    material.insert(material.end(), shared.begin(), shared.end());
+    material.insert(material.end(), lowId.begin(), lowId.end());
+    material.insert(material.end(), highId.begin(), highId.end());
+    material.insert(material.end(), lowEph.begin(), lowEph.end());
+    material.insert(material.end(), highEph.begin(), highEph.end());
+
+    auto sessionHash = hashBlob(material.data(), material.size());
+    Key32 session{};
+    std::memcpy(session.data(), sessionHash.data(), 32);
+
+    sendKey_ = kdf(session, localIsLow ? "rw-ab-v1" : "rw-ba-v1");
+    recvKey_ = kdf(session, localIsLow ? "rw-ba-v1" : "rw-ab-v1");
+    ready_ = true;
+    return true;
+}
+
+std::string SecureSession::peerIdHex() const { return hexEncode(peerId_.data(), peerId_.size()); }
+
+std::vector<uint8_t> SecureSession::seal(const std::vector<uint8_t>& plaintext) {
+    if (!ready_) return {};
+    std::array<uint8_t, crypto_secretbox_NONCEBYTES> nonce{};
+    randombytes_buf(nonce.data(), nonce.size());
+    std::vector<uint8_t> cipher(plaintext.size() + crypto_secretbox_MACBYTES);
+    crypto_secretbox_easy(cipher.data(), plaintext.data(), plaintext.size(),
+                          nonce.data(), sendKey_.data());
+    std::vector<uint8_t> out(nonce.size() + cipher.size());
+    std::memcpy(out.data(), nonce.data(), nonce.size());
+    std::memcpy(out.data() + nonce.size(), cipher.data(), cipher.size());
+    return out;
+}
+
+std::optional<std::vector<uint8_t>> SecureSession::open(const std::vector<uint8_t>& blob) {
+    if (!ready_) return std::nullopt;
+    if (blob.size() < crypto_secretbox_NONCEBYTES + crypto_secretbox_MACBYTES) return std::nullopt;
+    const uint8_t* nonce = blob.data();
+    const uint8_t* cipher = blob.data() + crypto_secretbox_NONCEBYTES;
+    size_t cipherLen = blob.size() - crypto_secretbox_NONCEBYTES;
+    std::vector<uint8_t> plain(cipherLen - crypto_secretbox_MACBYTES);
+    if (crypto_secretbox_open_easy(plain.data(), cipher, cipherLen, nonce, recvKey_.data()) != 0)
+        return std::nullopt;
+    return plain;
+}
+
+} // namespace rw

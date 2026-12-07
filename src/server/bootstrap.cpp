@@ -1,0 +1,633 @@
+#include "server/bootstrap.h"
+#include "core/channel.h"
+#include "core/net.h"
+#include "core/protocol.h"
+#include "core/util.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <csignal>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include <poll.h>
+#include <signal.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+namespace rw {
+namespace {
+
+volatile std::sig_atomic_t gStop = 0;
+void onSignal(int) { gStop = 1; }
+
+struct Client {
+    int fd = -1;
+    std::string ip;
+    uint16_t remotePort = 0;
+    FrameParser parser;
+    std::vector<uint8_t> out;
+    bool registered = false;
+    bool closing = false;
+    std::string id;
+    std::string nickname;
+    uint16_t listenPort = 0;
+    bool relayCapable = false;
+    uint64_t lastHeard = 0;
+};
+
+using Circuit = std::pair<int, uint64_t>;
+
+class BootstrapServer {
+public:
+    explicit BootstrapServer(BootstrapOptions opts) : opts_(std::move(opts)) {}
+
+    int run() {
+        cryptoInit();
+        loadChannels();
+        seedBuiltinChannel();
+        std::string err;
+        listenFd_ = createListener(opts_.host, opts_.port, err);
+        if (listenFd_ < 0) {
+            logError("failed to listen on %s:%u: %s", opts_.host.empty() ? "*" : opts_.host.c_str(),
+                     unsigned(opts_.port), err.c_str());
+            return 1;
+        }
+        logInfo("RoseWire bootstrap listening on %s:%u (relay %s)",
+                opts_.host.empty() ? "0.0.0.0" : opts_.host.c_str(), unsigned(opts_.port),
+                opts_.relayEnabled ? "on" : "off");
+
+        uint64_t lastPeerList = 0;
+        uint64_t lastPing = 0;
+        uint64_t lastSweep = 0;
+
+        while (!gStop) {
+            std::vector<struct pollfd> pfds;
+            std::vector<int> who;
+            pfds.push_back({listenFd_, POLLIN, 0});
+            who.push_back(-1);
+            for (auto& [fd, c] : clients_) {
+                short ev = POLLIN;
+                if (!c->out.empty()) ev |= POLLOUT;
+                pfds.push_back({fd, ev, 0});
+                who.push_back(fd);
+            }
+
+            int pr = poll(pfds.data(), pfds.size(), 200);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                logError("poll: %s", std::strerror(errno));
+                break;
+            }
+
+            uint64_t now = nowMs();
+            for (size_t i = 0; i < pfds.size(); ++i) {
+                if (who[i] == -1) {
+                    if (pfds[i].revents & POLLIN) acceptClients();
+                    continue;
+                }
+                int fd = who[i];
+                auto it = clients_.find(fd);
+                if (it == clients_.end()) continue;
+                Client& c = *it->second;
+                if (pfds[i].revents & POLLIN) readClient(c);
+                if (!c.closing && (pfds[i].revents & (POLLOUT | POLLERR | POLLHUP))) flush(c);
+                if (!c.closing && (pfds[i].revents & (POLLERR | POLLHUP))) c.closing = true;
+            }
+
+            // Broadcast a fresh directory regularly and keep links warm.
+            if (now - lastPeerList > 3000) {
+                lastPeerList = now;
+                broadcastPeerList();
+            }
+            if (now - lastPing > 12000) {
+                lastPing = now;
+                Writer p = message(Msg::Ping);
+                p.u64(now);
+                auto frame = makeFrame(p.data());
+                for (auto& [fd, c] : clients_) {
+                    if (c->registered) append(c.get(), frame);
+                }
+            }
+            if (now - lastSweep > 10000) {
+                lastSweep = now;
+                for (auto& [fd, c] : clients_) {
+                    if (now - c->lastHeard > 90000) {
+                        logWarn("peer %s timed out", c->id.empty() ? c->ip.c_str() : shortId(c->id).c_str());
+                        c->closing = true;
+                    }
+                }
+            }
+
+            reapClosed();
+        }
+
+        for (auto& [fd, c] : clients_) {
+            if (fd >= 0) close(fd);
+        }
+        clients_.clear();
+        if (listenFd_ >= 0) close(listenFd_);
+        logInfo("bootstrap stopped");
+        return 0;
+    }
+
+private:
+    void acceptClients() {
+        for (;;) {
+            std::string ip;
+            uint16_t port = 0;
+            int fd = acceptConn(listenFd_, ip, port);
+            if (fd < 0) break;
+            auto c = std::make_unique<Client>();
+            c->fd = fd;
+            c->ip = ip;
+            c->remotePort = port;
+            c->lastHeard = nowMs();
+            logInfo("connection from %s:%u", ip.c_str(), unsigned(port));
+            clients_[fd] = std::move(c);
+        }
+    }
+
+    void readClient(Client& c) {
+        uint8_t buf[65536];
+        for (;;) {
+            ssize_t n = recv(c.fd, buf, sizeof buf, 0);
+            if (n > 0) {
+                c.lastHeard = nowMs();
+                c.parser.append(buf, size_t(n));
+                while (auto payload = c.parser.next()) {
+                    handleMessage(c, *payload);
+                    if (c.closing) return;
+                }
+                if (c.parser.error()) {
+                    logWarn("frame error from %s", c.ip.c_str());
+                    c.closing = true;
+                    return;
+                }
+                continue;
+            }
+            if (n == 0) {
+                c.closing = true;
+                return;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+            c.closing = true;
+            return;
+        }
+    }
+
+    void flush(Client& c) {
+        while (!c.out.empty()) {
+            ssize_t n = send(c.fd, c.out.data(), c.out.size(), MSG_NOSIGNAL);
+            if (n > 0) {
+                c.out.erase(c.out.begin(), c.out.begin() + n);
+                continue;
+            }
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+            c.closing = true;
+            return;
+        }
+    }
+
+    void append(Client* c, const std::vector<uint8_t>& frame) {
+        if (!c || c->closing) return;
+        if (c->out.size() + frame.size() > 256ull * 1024 * 1024) {
+            logWarn("outbound queue overflow for %s", c->ip.c_str());
+            c->closing = true;
+            return;
+        }
+        c->out.insert(c->out.end(), frame.begin(), frame.end());
+    }
+
+    void sendPayload(Client& c, const std::vector<uint8_t>& payload) {
+        append(&c, makeFrame(payload));
+    }
+
+    void sendError(Client& c, const std::string& reason) {
+        Writer w = message(Msg::Error);
+        w.str(reason);
+        sendPayload(c, w.data());
+    }
+
+    void handleMessage(Client& c, const std::vector<uint8_t>& payload) {
+        Reader r(payload);
+        uint16_t type = r.u16();
+        if (!r.ok()) return;
+        switch (Msg(type)) {
+        case Msg::Register: return handleRegister(c, r);
+        case Msg::Pong: c.lastHeard = nowMs(); return;
+        case Msg::Ping: {
+            Writer p = message(Msg::Pong);
+            p.u64(nowMs());
+            sendPayload(c, p.data());
+            return;
+        }
+        case Msg::RelayOpen: return handleRelayOpen(c, r);
+        case Msg::RelayData: return handleRelayData(c, r);
+        case Msg::RelayClose: return handleRelayClose(c, r);
+        case Msg::RtcSignal: return handleRtcSignal(c, r);
+        case Msg::ChannelPublish: return handleChannelPublish(c, r);
+        case Msg::ChannelDirectoryRequest: return handleChannelDirectory(c, r);
+        default:
+            if (!c.registered) sendError(c, "register first");
+            return;
+        }
+    }
+
+    void handleRegister(Client& c, Reader& r) {
+        Key32 key = readKey32(r);
+        std::string nickname = r.str();
+        uint16_t listenPort = r.u16();
+        bool relayCapable = r.b();
+        if (!r.ok() || nickname.size() > 64) {
+            sendError(c, "malformed register");
+            c.closing = true;
+            return;
+        }
+        bool allZero = true;
+        for (auto b : key) if (b) { allZero = false; break; }
+        if (allZero) {
+            sendError(c, "invalid identity");
+            c.closing = true;
+            return;
+        }
+
+        std::string id = hexEncode(key.data(), key.size());
+        auto prior = byId_.find(id);
+        if (prior != byId_.end() && prior->second != c.fd) {
+            auto old = clients_.find(prior->second);
+            if (old != clients_.end()) {
+                logInfo("peer %s reconnected, closing old link", shortId(id).c_str());
+                old->second->closing = true;
+            }
+        }
+
+        c.registered = true;
+        c.id = id;
+        c.nickname = nickname.empty() ? shortId(id) : nickname;
+        c.listenPort = listenPort;
+        c.relayCapable = relayCapable;
+        byId_[id] = c.fd;
+
+        Writer ok = message(Msg::RegisterOk);
+        ok.u16(kProtocolVersion);
+        ok.u64(nowMs());
+        sendPayload(c, ok.data());
+        logInfo("peer %s registered as @%s (port %u%s)", shortId(id).c_str(), c.nickname.c_str(),
+                unsigned(c.listenPort), c.relayCapable ? ", relay" : "");
+        broadcastPeerList();
+    }
+
+    Client* findClient(const std::string& id) {
+        auto it = byId_.find(id);
+        if (it == byId_.end()) return nullptr;
+        auto cit = clients_.find(it->second);
+        if (cit == clients_.end()) return nullptr;
+        return cit->second.get();
+    }
+
+    void handleRelayOpen(Client& c, Reader& r) {
+        Key32 targetKey = readKey32(r);
+        uint64_t cid = r.u64();
+        if (!r.ok() || !c.registered) {
+            sendRelayFail(c, cid, "not registered");
+            return;
+        }
+        if (!opts_.relayEnabled) {
+            sendRelayFail(c, cid, "relay disabled");
+            return;
+        }
+        std::string targetId = hexEncode(targetKey.data(), targetKey.size());
+        if (targetId == c.id) {
+            sendRelayFail(c, cid, "cannot relay to self");
+            return;
+        }
+        Client* target = findClient(targetId);
+        if (!target) {
+            sendRelayFail(c, cid, "peer offline");
+            return;
+        }
+        Circuit a{c.fd, cid}, b{target->fd, cid};
+        if (relays_.count(a) || relays_.count(b)) {
+            sendRelayFail(c, cid, "circuit id in use");
+            return;
+        }
+        relays_[a] = target->fd;
+        relays_[b] = c.fd;
+
+        Writer inc = message(Msg::RelayIncoming);
+        inc.u64(cid);
+        writeKey32(inc, hexToKey(c.id));
+        inc.b(true);
+        sendPayload(*target, inc.data());
+
+        Writer ok = message(Msg::RelayOpenOk);
+        ok.u64(cid);
+        sendPayload(c, ok.data());
+        return;
+    }
+
+    void handleRelayData(Client& c, Reader& r) {
+        uint64_t cid = r.u64();
+        std::vector<uint8_t> blob = r.bytes();
+        if (!r.ok()) return;
+        auto it = relays_.find({c.fd, cid});
+        if (it == relays_.end()) return;
+        auto targetIt = clients_.find(it->second);
+        if (targetIt == clients_.end()) {
+            sendRelayClose(c, cid);
+            return;
+        }
+        Writer w = message(Msg::RelayData);
+        w.u64(cid);
+        w.bytes(blob);
+        sendPayload(*targetIt->second, w.data());
+    }
+
+    void handleRelayClose(Client& c, Reader& r) {
+        uint64_t cid = r.u64();
+        closeCircuit(c.fd, cid, true);
+    }
+
+    void loadChannels() {
+        namespace fs = std::filesystem;
+        channelsPath_ = opts_.dataDir.empty() ? "channels.bin" : opts_.dataDir + "/channels.bin";
+        std::error_code ec;
+        if (!opts_.dataDir.empty()) fs::create_directories(opts_.dataDir, ec);
+        std::ifstream in(channelsPath_, std::ios::binary);
+        if (!in) return;
+        std::vector<uint8_t> data((std::istreambuf_iterator<char>(in)),
+                                  std::istreambuf_iterator<char>());
+        Reader r(data);
+        uint32_t magic = r.u32();
+        uint16_t version = r.u16();
+        uint32_t count = r.u32();
+        if (!r.ok() || magic != 0x48435752u || version != 1) {
+            logWarn("channel directory %s is unreadable", channelsPath_.c_str());
+            return;
+        }
+        size_t loaded = 0;
+        for (uint32_t i = 0; i < count && r.ok(); ++i) {
+            auto bytes = r.bytes();
+            auto m = decodeChannelManifest(bytes);
+            if (!m || m->isPrivate || !verifyChannelManifest(*m) || !validChannelName(m->name))
+                continue;
+            std::string id = channelIdHex(m->id);
+            std::string norm = normalizeChannelName(m->name);
+            auto nameIt = channelNames_.find(norm);
+            if (nameIt != channelNames_.end() && nameIt->second != id) continue;
+            auto it = channels_.find(id);
+            if (it != channels_.end() && m->version <= it->second.version) continue;
+            channels_[id] = *m;
+            channelNames_[norm] = id;
+            ++loaded;
+        }
+        logInfo("loaded %zu public channel(s) from %s", loaded, channelsPath_.c_str());
+    }
+
+    void seedBuiltinChannel() {
+        const ChannelManifest& m = builtinChannelManifest();
+        std::string id = channelIdHex(m.id);
+        std::string norm = normalizeChannelName(m.name);
+        bool changed = false;
+        for (auto it = channelNames_.begin(); it != channelNames_.end();) {
+            if (it->second == id && it->first != norm)
+                it = channelNames_.erase(it);
+            else
+                ++it;
+        }
+        auto it = channels_.find(id);
+        if (it == channels_.end() ||
+            encodeChannelManifest(it->second) != encodeChannelManifest(m)) {
+            channels_[id] = m;
+            changed = true;
+        }
+        if (channelNames_[norm] != id) {
+            channelNames_[norm] = id;
+            changed = true;
+        }
+        if (changed) saveChannels();
+        logInfo("built-in channel #%s ready", m.name.c_str());
+    }
+
+    void saveChannels() {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        if (!opts_.dataDir.empty()) fs::create_directories(opts_.dataDir, ec);
+        Writer w;
+        w.u32(0x48435752u);
+        w.u16(1);
+        w.u32(uint32_t(channels_.size()));
+        for (auto& [id, m] : channels_) w.bytes(encodeChannelManifest(m));
+        std::string tmp = channelsPath_ + ".tmp";
+        {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            if (!out) {
+                logWarn("cannot write channel directory %s", tmp.c_str());
+                return;
+            }
+            const auto& d = w.data();
+            out.write(reinterpret_cast<const char*>(d.data()), std::streamsize(d.size()));
+        }
+        fs::rename(tmp, channelsPath_, ec);
+        fs::permissions(channelsPath_,
+                        fs::perms::owner_read | fs::perms::owner_write,
+                        fs::perm_options::replace, ec);
+    }
+
+    void channelFail(Client& c, const std::string& reason, const Key32& id = Key32{}) {
+        Writer w = message(Msg::ChannelPublishFail);
+        writeKey32(w, id);
+        w.str(reason);
+        sendPayload(c, w.data());
+    }
+
+    void handleChannelPublish(Client& c, Reader& r) {
+        auto bytes = r.bytes();
+        if (!r.ok() || bytes.size() > 64 * 1024) { channelFail(c, "malformed channel"); return; }
+        auto m = decodeChannelManifest(bytes);
+        if (!m) { channelFail(c, "malformed channel"); return; }
+        if (m->isPrivate) { channelFail(c, "private channels are not published"); return; }
+        if (!verifyChannelManifest(*m)) { channelFail(c, "invalid channel signature", m->id); return; }
+        if (isBuiltinChannel(m->id)) {
+            channelFail(c, "built-in channel is immutable", m->id);
+            return;
+        }
+        if (!validChannelName(m->name)) { channelFail(c, "invalid channel name", m->id); return; }
+        if (channels_.size() >= 2000) { channelFail(c, "channel directory is full", m->id); return; }
+
+        std::string id = channelIdHex(m->id);
+        std::string norm = normalizeChannelName(m->name);
+        auto nameIt = channelNames_.find(norm);
+        if (nameIt != channelNames_.end() && nameIt->second != id) {
+            channelFail(c, "channel name is already taken", m->id);
+            return;
+        }
+        auto existing = channels_.find(id);
+        if (existing != channels_.end()) {
+            if (std::memcmp(existing->second.creator.data(), m->creator.data(), 32) != 0) {
+                channelFail(c, "creator mismatch", m->id);
+                return;
+            }
+            if (m->version <= existing->second.version) {
+                channelFail(c, "channel version is not newer", m->id);
+                return;
+            }
+            std::string oldNorm = normalizeChannelName(existing->second.name);
+            if (oldNorm != norm) channelNames_.erase(oldNorm);
+        }
+        channelNames_[norm] = id;
+        channels_[id] = *m;
+        saveChannels();
+
+        Writer ok = message(Msg::ChannelPublishOk);
+        ok.bytes(encodeChannelManifest(*m));
+        sendPayload(c, ok.data());
+        logInfo("public channel #%s (%s) published by %s", m->name.c_str(), id.c_str(),
+                c.nickname.c_str());
+    }
+
+    void handleChannelDirectory(Client& c, Reader& /*r*/) {
+        Writer w = message(Msg::ChannelDirectory);
+        uint16_t count = uint16_t(std::min<size_t>(channels_.size(), 65535));
+        w.u16(count);
+        uint16_t sent = 0;
+        for (auto& [id, m] : channels_) {
+            if (sent >= count) break;
+            w.bytes(encodeChannelManifest(m));
+            ++sent;
+        }
+        sendPayload(c, w.data());
+    }
+
+    void handleRtcSignal(Client& c, Reader& r) {
+        Key32 from = readKey32(r);
+        Key32 to = readKey32(r);
+        uint8_t kind = r.u8();
+        std::string mid = r.str();
+        std::string payload = r.str();
+        if (!r.ok() || !c.registered) return;
+        std::string fromId = hexEncode(from.data(), from.size());
+        if (fromId != c.id) return; // never trust a spoofed sender field
+        std::string toId = hexEncode(to.data(), to.size());
+        if (toId == c.id) return;
+        Client* target = findClient(toId);
+        if (!target) return;
+        Writer w = message(Msg::RtcSignal);
+        writeKey32(w, hexToKey(c.id));
+        writeKey32(w, to);
+        w.u8(kind);
+        w.str(mid);
+        w.str(payload);
+        sendPayload(*target, w.data());
+    }
+
+    void sendRelayFail(Client& c, uint64_t cid, const std::string& reason) {
+        Writer w = message(Msg::RelayOpenFail);
+        w.u64(cid);
+        w.str(reason);
+        sendPayload(c, w.data());
+    }
+
+    void sendRelayClose(Client& c, uint64_t cid) {
+        Writer w = message(Msg::RelayClose);
+        w.u64(cid);
+        sendPayload(c, w.data());
+    }
+
+    void closeCircuit(int fromFd, uint64_t cid, bool notify) {
+        auto it = relays_.find({fromFd, cid});
+        if (it == relays_.end()) return;
+        int otherFd = it->second;
+        relays_.erase(it);
+        relays_.erase({otherFd, cid});
+        if (notify) {
+            auto other = clients_.find(otherFd);
+            if (other != clients_.end()) sendRelayClose(*other->second, cid);
+        }
+    }
+
+    void broadcastPeerList() {
+        Writer w = message(Msg::PeerList);
+        uint16_t count = 0;
+        for (auto& [fd, c] : clients_) {
+            if (c->registered && !c->closing && count < 65535) ++count;
+        }
+        w.u16(count);
+        for (auto& [fd, c] : clients_) {
+            if (!c->registered || c->closing) continue;
+            PeerInfo p;
+            p.id = c->id;
+            p.nickname = c->nickname;
+            p.host = c->ip;
+            p.port = c->listenPort;
+            p.relayCapable = c->relayCapable;
+            p.online = true;
+            p.lastSeen = c->lastHeard;
+            writePeer(w, p);
+        }
+        auto frame = makeFrame(w.data());
+        for (auto& [fd, c] : clients_) {
+            if (c->registered) append(c.get(), frame);
+        }
+    }
+
+    static Key32 hexToKey(const std::string& hex) {
+        Key32 k{};
+        auto v = hexDecode(hex);
+        std::memcpy(k.data(), v.data(), std::min<size_t>(v.size(), 32));
+        return k;
+    }
+
+    void reapClosed() {
+        bool changed = false;
+        for (auto it = clients_.begin(); it != clients_.end();) {
+            Client& c = *it->second;
+            if (!c.closing) { ++it; continue; }
+            changed = true;
+            // Tear down any relay circuits involving this connection.
+            std::vector<uint64_t> cids;
+            for (auto& [circ, other] : relays_) {
+                if (circ.first == c.fd) cids.push_back(circ.second);
+            }
+            for (uint64_t cid : cids) closeCircuit(c.fd, cid, true);
+
+            if (c.registered) {
+                auto bi = byId_.find(c.id);
+                if (bi != byId_.end() && bi->second == c.fd) byId_.erase(bi);
+                logInfo("peer %s disconnected", shortId(c.id).c_str());
+            }
+            close(c.fd);
+            it = clients_.erase(it);
+        }
+        if (changed) broadcastPeerList();
+    }
+
+    BootstrapOptions opts_;
+    int listenFd_ = -1;
+    std::unordered_map<int, std::unique_ptr<Client>> clients_;
+    std::unordered_map<std::string, int> byId_;
+    std::map<Circuit, int> relays_;
+    std::map<std::string, ChannelManifest> channels_;
+    std::unordered_map<std::string, std::string> channelNames_;
+    std::string channelsPath_;
+};
+
+} // namespace
+
+int runBootstrap(const BootstrapOptions& opts) {
+    signal(SIGPIPE, SIG_IGN);
+    signal(SIGINT, onSignal);
+    signal(SIGTERM, onSignal);
+    BootstrapServer server(opts);
+    return server.run();
+}
+
+} // namespace rw

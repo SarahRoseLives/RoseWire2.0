@@ -1,0 +1,549 @@
+#pragma once
+#include "core/fileshare.h"
+#include "core/crypto.h"
+#include "core/channel.h"
+#include "core/protocol.h"
+
+#include <sodium.h>
+
+#include <atomic>
+#include <deque>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace rtc {
+class PeerConnection;
+class DataChannel;
+} // namespace rtc
+
+namespace rw {
+
+struct ClientConfig {
+    std::string bootstrapHost = "127.0.0.1";
+    uint16_t bootstrapPort = 9447;
+    std::string shareDir;
+    std::string downloadDir;
+    std::string configDir;
+    std::string nickname = "anonymous";
+    uint16_t listenPort = 0;
+    bool forceRelay = false;
+    bool webrtcOnly = false;  // disable TCP direct links (useful for NAT tests)
+    std::string stunServer = "stun:stun.l.google.com:19302";
+    uint16_t rtcPortBegin = 0; // 0 = libdatachannel default
+    uint16_t rtcPortEnd = 0;
+    std::vector<std::string> noDirectNames; // disable direct links to these handles
+};
+
+enum class RouteKind { Offline, Connecting, Direct, PeerRelay, BootstrapRelay };
+
+const char* routeLabel(RouteKind k);
+
+struct NetPeer {
+    std::string id;
+    std::string nickname;
+    std::string host;
+    uint16_t port = 0;
+    bool online = false;
+    bool listed = false;
+    bool relayCapable = true;
+    bool noDirect = false;
+    bool webrtc = false;
+    RouteKind route = RouteKind::Offline;
+    int pingMs = 0;
+    std::vector<FileEntry> files;
+    bool haveIndex = false;
+    uint64_t lastSeen = 0;
+    std::string color;
+    std::string note;
+    std::string signaling;
+};
+
+struct ChatMessage {
+    std::string id;
+    std::string channelId;
+    std::string senderId;
+    std::string senderName;
+    std::string text;
+    std::string fileFolder;
+    std::string fileName;
+    std::string fileOwnerId;
+    std::string fileOwnerName;
+    std::string color;
+    uint64_t ts = 0;
+    bool system = false;
+};
+
+struct ChannelState {
+    ChannelManifest manifest;
+    ChannelRoster roster;       // private: signed; public: best-effort members
+    bool joined = false;
+    bool pending = false;       // private invite awaiting admin approval
+    std::vector<uint8_t> joinToken; // code-based pending join token
+    uint32_t unread = 0;
+    uint64_t lastRead = 0;
+    std::vector<ChatMessage> messages;
+};
+
+struct ChannelJoinRequestInfo {
+    std::string channelId;
+    std::string requesterId;
+    std::vector<uint8_t> tokenHash;
+    uint64_t receivedMs = 0;
+};
+
+struct NetTransfer {
+    uint64_t id = 0;
+    uint64_t wireId = 0;
+    std::string fileName;
+    std::string folder;
+    std::string peerId;
+    std::string peerName;
+    std::string path;
+    uint64_t size = 0;
+    uint64_t received = 0;
+    double speed = 0;
+    bool outgoing = false;
+    bool active = false;
+    bool completed = false;
+    bool failed = false;
+    std::string error;
+    std::string route;
+    uint64_t startedMs = 0;
+    uint64_t lastUpdateMs = 0;
+    uint64_t lastBytes = 0;
+};
+
+struct NetState {
+    std::string localId;
+    std::string nickname;
+    std::string shareDir;
+    std::string downloadDir;
+    std::string bootstrapHost;
+    uint16_t bootstrapPort = 0;
+    std::string listenEndpoint;
+    uint16_t listenPort = 0;
+    bool bootstrapOnline = false;
+    bool forceRelay = false;
+    uint64_t startedMs = 0;
+    size_t sharedCount = 0;
+    uint64_t sharedBytes = 0;
+    std::map<std::string, NetPeer> peers;
+    std::vector<ChannelState> channels;
+    std::vector<ChannelManifest> directory;
+    std::vector<ChannelJoinRequestInfo> joinRequests;
+    std::string lastInviteCode;
+    std::string lastInviteChannel;
+    std::vector<NetTransfer> transfers;
+    std::deque<std::string> toasts;
+    std::string lastError;
+    int directCount = 0;
+    int peerRelayCount = 0;
+    int bootstrapRelayCount = 0;
+};
+
+class NetworkClient {
+public:
+    NetworkClient();
+    ~NetworkClient();
+
+    bool start(const ClientConfig& cfg, const Identity& identity, std::string& err);
+    void stop();
+
+    std::mutex& mutex() { return stateMu_; }
+    const NetState& state() const { return state_; }
+    NetState& state() { return state_; }
+
+    // Channel operations
+    void createChannel(const std::string& name, const std::string& topic, bool isPrivate);
+    void joinPublicChannel(const std::string& channelIdHex);
+    void leaveChannel(const std::string& channelIdHex);
+    void sendChannelChat(const std::string& channelIdHex, const std::string& text,
+                         const std::string& fileFolder = {}, const std::string& fileName = {},
+                         const std::string& fileOwnerId = {},
+                         const std::string& fileOwnerName = {});
+    void inviteToChannel(const std::string& channelIdHex, const std::string& peerIdHex);
+    void removeChannelMember(const std::string& channelIdHex, const std::string& peerIdHex);
+    void generateInviteCode(const std::string& channelIdHex);
+    void importInviteCode(const std::string& code);
+    void approveJoin(const std::string& channelIdHex, const std::string& requesterIdHex);
+    void rejectJoin(const std::string& channelIdHex, const std::string& requesterIdHex);
+    void requestChannelDirectory();
+
+    void requestFile(const std::string& peerId, const std::string& fileIdHex);
+    void setNickname(const std::string& nickname);
+    void rescan();
+    void setForceRelay(bool enabled);
+    void reconnectBootstrap();
+    void clearCompletedTransfers();
+    void dismissPeer(const std::string& peerId);
+
+    bool running() const { return running_.load(); }
+
+private:
+    // ---- transport structures -------------------------------------------
+    struct Conn {
+        int fd = -1;
+        enum Kind { Bootstrap, DirectIn, DirectOut, PendingBootstrap, PendingDirect } kind = PendingDirect;
+        FrameParser parser;
+        std::vector<uint8_t> out;
+        bool closing = false;
+        uint64_t lastRecv = 0;
+        uint64_t connectStart = 0;
+        std::string host;
+        uint16_t port = 0;
+        std::string expectedPeer;
+        uint64_t channelId = 0;
+        bool registered = false;
+        int attempts = 0;
+    };
+
+    struct Channel {
+        uint64_t id = 0;
+        bool direct = true;
+        int carrierFd = -1;
+        uint64_t circuit = 0;
+        bool viaBootstrap = false;
+        bool initiator = false;
+        bool secure = false;
+        bool haveLocal = false;
+        bool isRoute = false;
+        bool closing = false;
+        bool webrtc = false;
+        std::shared_ptr<SecureSession> sec;
+        std::vector<uint8_t> localHello;
+        std::string peerId;         // known once authenticated
+        std::string expectedPeer;   // for relay targets
+        std::string nickname;
+        int rank = 0;
+        uint64_t created = 0;
+        std::deque<std::vector<uint8_t>> pending;
+    };
+
+    struct Route {
+        uint64_t channelId = 0;
+        int rank = 0;
+        bool ready = false;
+    };
+
+    struct PendingOpen {
+        std::string targetId;
+        bool viaBootstrap = false;
+        int carrierFd = -1;
+        uint64_t cid = 0;
+        uint64_t created = 0;
+    };
+
+    struct Upload {
+        std::string peerId;
+        uint64_t channelId = 0;
+        uint64_t wireId = 0;
+        uint64_t uiId = 0;
+        std::string path;
+        uint64_t size = 0;
+        uint64_t offset = 0;
+        bool hashing = false;
+        crypto_generichash_state hash{};
+        uint64_t lastUpdate = 0;
+        uint64_t lastBytes = 0;
+    };
+
+    struct WebRtcLink {
+        int id = 0;              // carrier id is -id
+        std::string peerId;
+        bool offerer = false;
+        bool open = false;
+        bool closed = false;
+        bool remoteDescSet = false;
+        uint64_t channelId = 0;
+        uint64_t created = 0;
+        std::shared_ptr<rtc::PeerConnection> pc;
+        std::shared_ptr<rtc::DataChannel> dc;
+        FrameParser parser;             // reassembles the framed WebRTC stream
+        std::vector<uint8_t> out;       // framed bytes waiting to be sent
+        size_t outBytes = 0;
+    };
+
+    struct RtcEvent {
+        enum Type { LocalDesc, LocalCand, StateChanged, DataChannelReady, Opened, Message, Closed } type = LocalDesc;
+        int linkId = 0;
+        std::string sdp;
+        std::string mid;
+        std::string candidate;
+        bool isOffer = false;
+        int state = 0;
+        std::shared_ptr<rtc::DataChannel> dc;
+        std::vector<uint8_t> data;
+    };
+
+    struct Download {
+        std::string peerId;
+        uint64_t channelId = 0;
+        uint64_t transferId = 0;
+        std::string path;
+        Key32 fileId{};
+        uint64_t size = 0;
+        uint64_t received = 0;
+        bool hashing = false;
+        crypto_generichash_state hash{};
+        uint64_t lastUpdate = 0;
+        uint64_t lastBytes = 0;
+    };
+
+    // ---- thread ----------------------------------------------------------
+    void run();
+    void drainCommands();
+    void tick(uint64_t now);
+
+    // ---- socket plumbing -------------------------------------------------
+    Conn* addConn(int fd, Conn::Kind kind);
+    void requestCloseConn(int fd);
+    void flushConn(Conn& c);
+    void appendConn(Conn& c, const std::vector<uint8_t>& frame);
+    bool sendPayload(Conn& c, const std::vector<uint8_t>& payload);
+    void closeAll();
+    void reapClosed();
+    void dispatchCarrierPayload(int carrier, const std::vector<uint8_t>& payload);
+    bool sendCarrierPayload(int carrier, const std::vector<uint8_t>& inner);
+    uint64_t channelOnCarrier(int carrier);
+
+    // ---- bootstrap -------------------------------------------------------
+    void connectBootstrap(uint64_t now);
+    void sendRegister();
+    void handleBootstrap(Conn& c, const std::vector<uint8_t>& payload);
+    void handlePeerList(Reader& r);
+
+    // ---- direct peers ----------------------------------------------------
+    void startDirectConnect(const std::string& peerId, const PeerInfo& info, uint64_t now);
+    void finishPending(Conn& c);
+    void handleDirect(Conn& c, const std::vector<uint8_t>& payload);
+    void directSecured(uint64_t channelId);
+
+    // ---- channels / handshake -------------------------------------------
+    uint64_t makeDirectChannel(int fd, bool initiator, std::string expectedPeer);
+    uint64_t makeWebRtcChannel(int linkId, bool initiator, std::string expectedPeer);
+    uint64_t makeCircuitChannel(int carrierFd, uint64_t cid, bool initiator,
+                                std::string peer, bool viaBootstrap);
+    bool channelSendRaw(Channel& ch, const std::vector<uint8_t>& inner);
+    void channelHandleHandshake(Channel& ch, uint16_t type, Reader& r);
+    void channelSecured(Channel& ch);
+    void channelFeed(Channel& ch, const std::vector<uint8_t>& inner);
+    void sendToPeer(const std::string& peerId, const std::vector<uint8_t>& inner);
+    bool sendOnChannel(Channel& ch, const std::vector<uint8_t>& inner);
+    void installRoute(Channel& ch);
+    void closeChannel(uint64_t id, bool notifyCarrier, const std::string& reason);
+    Channel* channelById(uint64_t id);
+    Conn* connByFd(int fd);
+    bool channelForPeer(const std::string& peerId, Channel*& out);
+    bool peerChannelActive(const std::string& peerId);
+
+    // ---- relay -----------------------------------------------------------
+    void openRelay(const std::string& peerId, uint64_t now);
+    void handleRelayOpen(int carrier, Reader& r);
+    void handleRelayData(int carrier, Reader& r);
+    void handleRelayClose(int carrier, Reader& r);
+    void handleRelayIncoming(int carrier, Reader& r);
+    void handleRelayOk(int carrier, Reader& r);
+    void handleRelayFail(int carrier, Reader& r);
+    void sendRelayClosed(int carrier, uint64_t cid);
+
+    // ---- application -----------------------------------------------------
+    void handleApp(Channel& ch, const std::vector<uint8_t>& inner);
+    void handleFileIndexBegin(Channel& ch);
+    void handleFileIndex(Channel& ch, Reader& r);
+    void handleFileIndexEnd(Channel& ch, Reader& r);
+    void handleFileRequest(Channel& ch, Reader& r);
+    void handleFileBegin(Channel& ch, Reader& r);
+    void handleFileChunk(Channel& ch, Reader& r);
+    void handleFileEnd(Channel& ch, Reader& r);
+    void handleFileError(Channel& ch, Reader& r);
+    void handlePresence(Channel& ch, Reader& r);
+    void sendFileIndex(const std::string& peerId);
+    void sendPresence(const std::string& peerId);
+    void pumpUploads(uint64_t now);
+    void pumpPings(uint64_t now);
+
+    // ---- channels --------------------------------------------------------
+    void loadChannelStore();
+    void saveChannelStore();
+    void ensureBuiltinChannel();
+    ChannelState* findChannelLocked(const std::string& idHex);
+    bool isChannelAdminLocked(const ChannelState& ch) const;
+    std::string selfIdHex() const;
+    std::vector<std::string> channelMemberIdsLocked(const ChannelState& ch) const;
+    void sendChannelMembers(const std::string& channelId, const std::string& peerId);
+    void sendChannelPresence(const std::string& channelId, const std::string& peerId);
+    void sendChannelRoster(const std::string& channelId, const std::string& peerId);
+    void sendChannelSync(const std::string& peerId);
+    void broadcastChannelRoster(const std::string& channelId);
+    void maybeRetryPendingPublicCreates(uint64_t now);
+    void handleChannelPublishOk(Reader& r);
+    void handleChannelPublishFail(Reader& r);
+    void handleChannelDirectory(Reader& r);
+    void handleChannelAnnounce(Channel& conn, Reader& r);
+    void handleChannelPresence(Channel& conn, Reader& r);
+    void handleChannelMembers(Channel& conn, Reader& r);
+    void handleChannelRoster(Channel& conn, Reader& r);
+    void handleChannelInvite(Channel& conn, Reader& r);
+    void handleChannelJoinRequest(Channel& conn, Reader& r);
+    void handleChannelJoinReject(Channel& conn, Reader& r);
+    void handleChannelChat(Channel& conn, Reader& r);
+    void handleChannelLeave(Channel& conn, Reader& r);
+    void handleChannelRemoved(Channel& conn, Reader& r);
+    void doCreateChannel(const std::string& name, const std::string& topic, bool isPrivate);
+    void doJoinPublic(const std::string& channelId);
+    void doLeaveChannel(const std::string& channelId);
+    void doSendChannelChat(const std::string& channelId, const std::string& text,
+                           const std::string& fileFolder, const std::string& fileName,
+                           const std::string& fileOwnerId, const std::string& fileOwnerName);
+    void doInviteMember(const std::string& channelId, const std::string& peerId);
+    void doRemoveMember(const std::string& channelId, const std::string& peerId);
+    void doGenerateInvite(const std::string& channelId);
+    void doImportInvite(const std::string& code);
+    void doApproveJoin(const std::string& channelId, const std::string& requesterId);
+    void doRejectJoin(const std::string& channelId, const std::string& requesterId);
+    void doDirectoryRequest();
+    Conn* bootstrapConn();
+    bool publishChannelManifest(const ChannelManifest& manifest);
+    void broadcastChannelJoinRequest(const Key32& channelId, const std::vector<uint8_t>& token);
+    void broadcastChannelPresence(const Key32& channelId);
+    void retryPendingChannelJoins(uint64_t now);
+
+    // ---- WebRTC direct links (webrtc.cpp) --------------------------------
+    void initWebRtc();
+    void enqueueRtc(RtcEvent&& e);
+    void drainRtcEvents();
+    void handleRtcEvent(RtcEvent& e);
+    void startRtcOffer(const std::string& peerId, uint64_t now);
+    void maybeStartRtcOffer(const std::string& peerId, uint64_t now);
+    void handleRtcSignal(const std::string& fromId, uint8_t kind, const std::string& mid,
+                         const std::string& payload);
+    void sendRtcSignal(const std::string& toId, uint8_t kind, const std::string& mid,
+                       const std::string& payload);
+    void attachRtcCallbacks(int linkId, std::shared_ptr<rtc::DataChannel> dc);
+    int createWebRtcLink(const std::string& peerId, bool offerer);
+    WebRtcLink* webrtcLink(int linkId);
+    WebRtcLink* webrtcLinkForPeer(const std::string& peerId);
+    void closeWebRtcLink(int linkId, const std::string& reason);
+    void closeWebRtcForPeer(const std::string& peerId, const std::string& reason);
+    void destroyWebRtcLink(int linkId);
+    void closeAllWebRtc();
+    void sweepWebRtc(uint64_t now);
+    void flushWebRtc();
+    bool carrierWritable(int carrier, size_t bytes);
+
+    // ---- helpers ---------------------------------------------------------
+    NetPeer& ensurePeerLocked(const std::string& id);
+    void pushToast(const std::string& text);
+    void updatePeerRoute(const std::string& peerId);
+    void recomputeCounts();
+    void updateTransferProgress(uint64_t uiId, uint64_t got, uint64_t total);
+    void completeTransfer(uint64_t uiId);
+    void failTransfer(uint64_t uiId, const std::string& why);
+
+    // ---- data ------------------------------------------------------------
+    ClientConfig cfg_;
+    Identity identity_;
+    SharedIndex shared_;
+    NetState state_;
+    std::mutex stateMu_;
+
+    std::thread thread_;
+    std::atomic<bool> running_{false};
+    int wakePipe_[2] = {-1, -1};
+    int listenFd_ = -1;
+
+    std::unordered_map<int, std::unique_ptr<Conn>> conns_;
+    std::unordered_map<uint64_t, std::unique_ptr<Channel>> channels_;
+    std::map<std::pair<int, uint64_t>, uint64_t> circuitIndex_; // (carrier,cid) -> channel
+    std::map<std::pair<int, uint64_t>, PendingOpen> pendingOpens_;
+    std::map<std::pair<int, uint64_t>, int> relayMap_;          // acting as relay
+    std::unordered_map<std::string, Route> routes_;
+    std::unordered_map<std::string, std::deque<std::vector<uint8_t>>> peerQueue_;
+    std::unordered_set<std::string> wanted_;
+    std::unordered_map<std::string, std::unordered_set<int>> relayTried_;
+    std::unordered_map<std::string, uint64_t> relayWaitStart_;
+    std::unordered_map<std::string, uint64_t> relayFailTime_;
+    std::unordered_map<std::string, uint64_t> relayForcePeerUntil_;
+    std::unordered_map<std::string, int> relayFailCount_;
+    std::unordered_set<std::string> seenChat_;
+    std::unordered_set<std::string> noDirectIds_;
+    struct PendingInviteToken {
+        std::string channelId;
+        Key32 tokenHash{};
+        uint64_t expires = 0;
+    };
+    struct PendingPublicCreate {
+        ChannelManifest manifest;
+        uint64_t lastAttempt = 0;
+    };
+    std::vector<PendingInviteToken> pendingInviteTokens_;
+    std::map<std::string, PendingPublicCreate> pendingPublicCreates_;
+    std::unordered_map<std::string, uint64_t> channelJoinRetryAt_;
+    std::string channelsPath_;
+
+    std::map<std::pair<std::string, uint64_t>, Upload> uploads_;
+    std::unordered_map<uint64_t, Download> downloads_;
+
+    std::unordered_map<int, std::unique_ptr<WebRtcLink>> rtcLinks_;
+    int nextRtcLinkId_ = 1;
+    std::mutex rtcMu_;
+    std::deque<RtcEvent> rtcEvents_;
+    std::unordered_map<std::string, uint64_t> rtcNextAttempt_;
+    std::unordered_map<std::string, std::vector<std::pair<std::string, std::string>>>
+        rtcPendingCandidates_;
+    std::unordered_set<int> rtcSendFailed_;
+    uint64_t rtcRateWindowStart_ = 0;
+    size_t rtcRateBytes_ = 0;
+
+    std::mutex cmdMu_;
+    struct Command {
+        enum Type {
+            ChannelChat,
+            CreateChannel,
+            JoinPublic,
+            LeaveChannel,
+            InviteMember,
+            RemoveMember,
+            GenerateInvite,
+            ImportInvite,
+            ApproveJoin,
+            RejectJoin,
+            Directory,
+            RequestFile,
+            Nick,
+            Rescan,
+            ForceRelay,
+            Reconnect,
+            ClearDone,
+            DismissPeer
+        } type;
+        std::string a, b, c, d, e, f;
+        bool flag = false;
+    };
+    std::deque<Command> commands_;
+
+    uint64_t nextTransferId_ = 1;
+    uint64_t nextChannelId_ = 1;
+    uint64_t bootstrapRetryAt_ = 0;
+    int bootstrapAttempts_ = 0;
+    uint64_t lastPeerListRefresh_ = 0;
+    uint64_t lastPing_ = 0;
+    uint64_t lastStatePublish_ = 0;
+
+    struct DiscoverState {
+        uint64_t nextAttempt = 0;
+        int attempts = 0;
+        bool connecting = false;
+        std::string lastFail;
+    };
+    std::unordered_map<std::string, DiscoverState> discovery_;
+    std::map<std::string, std::pair<int, uint64_t>> relayAttempt_; // peer -> (carrier, cid)
+};
+
+} // namespace rw

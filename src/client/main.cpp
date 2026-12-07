@@ -1,0 +1,234 @@
+#include "client/app.h"
+#include "client/network.h"
+#include "client/theme.h"
+#include "core/crypto.h"
+#include "core/net.h"
+#include "core/util.h"
+
+#include <imgui.h>
+#include <imgui_impl_glfw.h>
+#include <imgui_impl_opengl3.h>
+
+#include <GLFW/glfw3.h>
+#include <GL/gl.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+
+namespace fs = std::filesystem;
+using namespace rw;
+
+namespace {
+
+void usage(const char* argv0) {
+    std::printf(
+        "RoseWire v0.1 — encrypted P2P chat & file sharing\n"
+        "Usage: %s [options]\n"
+        "  --bootstrap <host:port>  Bootstrap/rendezvous server (default 127.0.0.1:9447)\n"
+        "  --port <port>            Listening port for direct P2P (default: random)\n"
+        "  --share <dir>            Shared directory (default ~/RoseWire/shared)\n"
+        "  --downloads <dir>        Download directory (default ~/RoseWire/downloads)\n"
+        "  --config <dir>           Config/identity directory (default ~/.config/rosewire)\n"
+        "  --nick <name>            Local nickname\n"
+        "  --relay-only             Disable direct links; route through relays\n"
+        "  --webrtc-only            Disable TCP direct links; use ICE/STUN direct links\n"
+        "  --stun <url|none>        STUN server for WebRTC (default public STUN)\n"
+        "  --rtc-ports <a-b>        WebRTC UDP port range (for firewalled hosts)\n"
+        "  --no-direct <handle>     Never link directly to this handle (repeatable)\n"
+        "  --windowed               Do not start maximized\n"
+        "  --classic                Start with the classic ImGui blue theme\n"
+        "  --reset-layout           Rebuild the docking layout\n"
+        "  --help                   Show this help\n",
+        argv0);
+}
+
+std::string defaultConfigDir() {
+    const char* xdg = getenv("XDG_CONFIG_HOME");
+    if (xdg && *xdg) return std::string(xdg) + "/rosewire";
+    const char* home = getenv("HOME");
+    return std::string(home ? home : ".") + "/.config/rosewire";
+}
+
+std::string readNickname(const std::string& dir) {
+    std::ifstream in(dir + "/nickname");
+    std::string nick;
+    if (in) std::getline(in, nick);
+    while (!nick.empty() && (nick.back() == '\r' || nick.back() == ' ')) nick.pop_back();
+    return nick;
+}
+
+const char* pickFont() {
+    static const char* candidates[] = {
+        "/home/rose/.local/share/fonts/jbm-nerd/JetBrainsMonoNerdFontMono-Regular.ttf",
+        "/usr/share/fonts/truetype/jetbrains-mono/JetBrainsMono-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+    };
+    for (const char* p : candidates) {
+        std::error_code ec;
+        if (fs::exists(p, ec)) return p;
+    }
+    return nullptr;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    ClientConfig cfg;
+    std::string bootstrap = "127.0.0.1:9447";
+    cfg.configDir = defaultConfigDir();
+    cfg.shareDir = expandHome("~/RoseWire/shared");
+    cfg.downloadDir = expandHome("~/RoseWire/downloads");
+    bool resetLayout = false;
+    bool classic = false;
+    bool maximized = true;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        auto next = [&](std::string& out) -> bool {
+            if (i + 1 >= argc) return false;
+            out = argv[++i];
+            return true;
+        };
+        std::string v;
+        if (a == "--bootstrap") { if (!next(bootstrap)) { usage(argv[0]); return 2; } }
+        else if (a == "--port") { if (!next(v)) { usage(argv[0]); return 2; } cfg.listenPort = uint16_t(atoi(v.c_str())); }
+        else if (a == "--share") { if (!next(cfg.shareDir)) { usage(argv[0]); return 2; } cfg.shareDir = expandHome(cfg.shareDir); }
+        else if (a == "--downloads") { if (!next(cfg.downloadDir)) { usage(argv[0]); return 2; } cfg.downloadDir = expandHome(cfg.downloadDir); }
+        else if (a == "--config") { if (!next(cfg.configDir)) { usage(argv[0]); return 2; } cfg.configDir = expandHome(cfg.configDir); }
+        else if (a == "--nick") { if (!next(cfg.nickname)) { usage(argv[0]); return 2; } }
+        else if (a == "--relay-only") { cfg.forceRelay = true; }
+        else if (a == "--webrtc-only") { cfg.webrtcOnly = true; }
+        else if (a == "--stun") { if (!next(cfg.stunServer)) { usage(argv[0]); return 2; } }
+        else if (a == "--rtc-ports") {
+            if (!next(v)) { usage(argv[0]); return 2; }
+            auto dash = v.find('-');
+            if (dash != std::string::npos) {
+                cfg.rtcPortBegin = uint16_t(atoi(v.substr(0, dash).c_str()));
+                cfg.rtcPortEnd = uint16_t(atoi(v.substr(dash + 1).c_str()));
+            }
+        }
+        else if (a == "--no-direct") { if (!next(v)) { usage(argv[0]); return 2; } cfg.noDirectNames.push_back(v); }
+        else if (a == "--classic") { classic = true; }
+        else if (a == "--windowed") { maximized = false; }
+        else if (a == "--reset-layout") { resetLayout = true; }
+        else if (a == "--help" || a == "-h") { usage(argv[0]); return 0; }
+        else { std::fprintf(stderr, "unknown option: %s\n", a.c_str()); usage(argv[0]); return 2; }
+    }
+
+    std::string host;
+    uint16_t bport = 9447;
+    parseHostPort(bootstrap, host, bport, 9447);
+    cfg.bootstrapHost = host;
+    cfg.bootstrapPort = bport;
+
+    std::error_code ec;
+    fs::create_directories(cfg.configDir, ec);
+    fs::create_directories(cfg.shareDir, ec);
+    fs::create_directories(cfg.downloadDir, ec);
+
+    cryptoInit();
+    Identity identity = Identity::loadOrCreate(cfg.configDir + "/identity.key");
+    if (cfg.nickname.empty()) cfg.nickname = readNickname(cfg.configDir);
+    if (cfg.nickname.empty()) cfg.nickname = "rose_" + identity.idHex().substr(0, 4);
+    identity.nickname = cfg.nickname;
+
+    if (!glfwInit()) {
+        std::fprintf(stderr, "failed to initialise GLFW\n");
+        return 1;
+    }
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 3);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 3);
+    glfwWindowHint(GLFW_OPENGL_PROFILE, GLFW_OPENGL_CORE_PROFILE);
+    if (maximized) glfwWindowHint(GLFW_MAXIMIZED, GLFW_TRUE);
+    GLFWwindow* window = glfwCreateWindow(1440, 900, "RoseWire v0.1 — P2P chat & file sharing",
+                                          nullptr, nullptr);
+    if (!window) {
+        std::fprintf(stderr, "failed to create window\n");
+        glfwTerminate();
+        return 1;
+    }
+    glfwSetWindowSizeLimits(window, 1000, 640, GLFW_DONT_CARE, GLFW_DONT_CARE);
+    if (maximized) glfwMaximizeWindow(window);
+    glfwMakeContextCurrent(window);
+    glfwSwapInterval(1);
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+    io.ConfigFlags |= ImGuiConfigFlags_DockingEnable;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+    io.ConfigWindowsMoveFromTitleBarOnly = true;
+
+    std::string iniPath = cfg.configDir + "/imgui.ini";
+    bool needInitialLayout = !fs::exists(iniPath);
+    if (resetLayout) {
+        std::error_code rmec;
+        fs::remove(iniPath, rmec);
+        needInitialLayout = true;
+    }
+    io.IniFilename = iniPath.c_str();
+
+    applyRoseTheme();
+    if (classic) applyClassicTheme();
+
+    ImGui_ImplGlfw_InitForOpenGL(window, true);
+    ImGui_ImplOpenGL3_Init("#version 330");
+
+    const char* fontPath = pickFont();
+    if (fontPath) {
+        ImFont* font = io.Fonts->AddFontFromFileTTF(fontPath, 14.0f);
+        if (!font) io.Fonts->AddFontDefault();
+    } else {
+        io.Fonts->AddFontDefault();
+    }
+    io.Fonts->Build();
+
+    NetworkClient net;
+    std::string err;
+    if (!net.start(cfg, identity, err)) {
+        std::fprintf(stderr, "failed to start RoseWire: %s\n", err.c_str());
+        ImGui_ImplOpenGL3_Shutdown();
+        ImGui_ImplGlfw_Shutdown();
+        ImGui::DestroyContext();
+        glfwDestroyWindow(window);
+        glfwTerminate();
+        return 1;
+    }
+
+    logInfo("sharing %s, downloads %s, bootstrap %s:%u", cfg.shareDir.c_str(),
+            cfg.downloadDir.c_str(), cfg.bootstrapHost.c_str(), unsigned(cfg.bootstrapPort));
+
+    App app(net, window);
+    app.setResetLayout(resetLayout);
+    app.setNeedsInitialLayout(needInitialLayout);
+
+    while (!glfwWindowShouldClose(window)) {
+        glfwPollEvents();
+        ImGui_ImplOpenGL3_NewFrame();
+        ImGui_ImplGlfw_NewFrame();
+        ImGui::NewFrame();
+        app.draw();
+        ImGui::Render();
+
+        int fbw = 0, fbh = 0;
+        glfwGetFramebufferSize(window, &fbw, &fbh);
+        glViewport(0, 0, fbw, fbh);
+        glClearColor(0.086f, 0.078f, 0.106f, 1.0f);
+        glClear(GL_COLOR_BUFFER_BIT);
+        ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+        glfwSwapBuffers(window);
+    }
+
+    net.stop();
+    ImGui_ImplOpenGL3_Shutdown();
+    ImGui_ImplGlfw_Shutdown();
+    ImGui::DestroyContext();
+    glfwDestroyWindow(window);
+    glfwTerminate();
+    return 0;
+}

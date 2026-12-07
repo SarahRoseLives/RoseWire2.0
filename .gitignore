@@ -1,0 +1,23 @@
+build/
+compile_commands.json
+.cache/
+*.o
+*.a
+*.so
+*.swp
+*~
+
+# local secrets / credentials
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+id_rsa
+id_ed25519
+.env
+.env.*
+*.secret
+*.log
+.DS_Store

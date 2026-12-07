@@ -1,0 +1,123 @@
+cmake_minimum_required(VERSION 3.20)
+project(RoseWire VERSION 0.1.0 LANGUAGES CXX C)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "" FORCE)
+endif()
+
+add_compile_options(-Wall -Wextra -Wno-unused-parameter)
+
+option(ROSEWIRE_BUILD_GUI "Build the Dear ImGui desktop client" ON)
+
+find_package(Threads REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(SODIUM REQUIRED IMPORTED_TARGET libsodium)
+find_package(LibDataChannel REQUIRED)
+
+# ---------------------------------------------------------------------------
+# Dear ImGui (docking branch, vendored) — only needed for the desktop client
+# ---------------------------------------------------------------------------
+if(ROSEWIRE_BUILD_GUI)
+  pkg_check_modules(GLFW REQUIRED IMPORTED_TARGET glfw3)
+  find_package(OpenGL REQUIRED)
+
+  set(IMGUI_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui)
+  add_library(imgui STATIC
+    ${IMGUI_DIR}/imgui.cpp
+    ${IMGUI_DIR}/imgui_draw.cpp
+    ${IMGUI_DIR}/imgui_tables.cpp
+    ${IMGUI_DIR}/imgui_widgets.cpp
+    ${IMGUI_DIR}/imgui_demo.cpp
+    ${IMGUI_DIR}/backends/imgui_impl_glfw.cpp
+    ${IMGUI_DIR}/backends/imgui_impl_opengl3.cpp
+  )
+  target_include_directories(imgui PUBLIC ${IMGUI_DIR} ${IMGUI_DIR}/backends)
+  target_link_libraries(imgui PUBLIC PkgConfig::GLFW OpenGL::GL)
+  target_compile_definitions(imgui PUBLIC IMGUI_DEFINE_MATH_OPERATORS)
+endif()
+
+# ---------------------------------------------------------------------------
+# Shared core (protocol, crypto, transport, file index)
+# ---------------------------------------------------------------------------
+add_library(rosewire_core STATIC
+  src/core/crypto.cpp
+  src/core/channel.cpp
+  src/core/protocol.cpp
+  src/core/util.cpp
+  src/core/net.cpp
+  src/core/fileshare.cpp
+)
+target_include_directories(rosewire_core PUBLIC src)
+target_link_libraries(rosewire_core PUBLIC PkgConfig::SODIUM Threads::Threads)
+
+# ---------------------------------------------------------------------------
+# Client engine (headless-capable: no ImGui/GLFW here)
+# ---------------------------------------------------------------------------
+add_library(rosewire_client_core STATIC
+  src/client/network.cpp
+  src/client/webrtc.cpp
+  src/client/channel_manager.cpp
+)
+target_include_directories(rosewire_client_core PUBLIC src)
+target_link_libraries(rosewire_client_core PUBLIC rosewire_core LibDataChannel::LibDataChannel)
+
+# ---------------------------------------------------------------------------
+# Bootstrap server
+# ---------------------------------------------------------------------------
+add_executable(rosewire-bootstrap src/server/main.cpp src/server/bootstrap.cpp)
+target_link_libraries(rosewire-bootstrap PRIVATE rosewire_core)
+
+# ---------------------------------------------------------------------------
+# Headless peer (for servers/VPS NAT testing)
+# ---------------------------------------------------------------------------
+add_executable(rosewire-headless src/headless/main.cpp)
+target_link_libraries(rosewire-headless PRIVATE rosewire_client_core)
+
+# ---------------------------------------------------------------------------
+# Desktop client (Dear ImGui)
+# ---------------------------------------------------------------------------
+if(ROSEWIRE_BUILD_GUI)
+  add_executable(rosewire
+    src/client/main.cpp
+    src/client/app.cpp
+    src/client/theme.cpp
+  )
+  target_link_libraries(rosewire PRIVATE rosewire_client_core imgui PkgConfig::GLFW OpenGL::GL)
+  install(TARGETS rosewire RUNTIME DESTINATION bin)
+endif()
+
+install(TARGETS rosewire-bootstrap rosewire-headless RUNTIME DESTINATION bin)
+
+# ---------------------------------------------------------------------------
+# Tests / smoke harness
+# ---------------------------------------------------------------------------
+add_executable(rosewire-selftest tests/selftest.cpp)
+target_link_libraries(rosewire-selftest PRIVATE rosewire_core)
+
+add_executable(rosewire-nettest tests/nettest.cpp)
+target_link_libraries(rosewire-nettest PRIVATE rosewire_client_core)
+
+add_executable(rosewire-relaytest tests/relaytest.cpp)
+target_link_libraries(rosewire-relaytest PRIVATE rosewire_client_core)
+
+add_executable(rosewire-channeltest tests/channeltest.cpp)
+target_link_libraries(rosewire-channeltest PRIVATE rosewire_client_core)
+
+add_executable(rosewire-bigfiletest tests/bigfiletest.cpp)
+target_link_libraries(rosewire-bigfiletest PRIVATE rosewire_client_core)
+
+enable_testing()
+add_test(NAME selftest COMMAND rosewire-selftest)
+add_test(NAME nettest COMMAND rosewire-nettest)
+add_test(NAME relaytest COMMAND rosewire-relaytest)
+add_test(NAME channeltest COMMAND rosewire-channeltest)
+add_test(NAME bigfiletest COMMAND rosewire-bigfiletest)
+set_tests_properties(nettest PROPERTIES TIMEOUT 120)
+set_tests_properties(relaytest PROPERTIES TIMEOUT 150)
+set_tests_properties(channeltest PROPERTIES TIMEOUT 150)
+set_tests_properties(bigfiletest PROPERTIES TIMEOUT 120)
