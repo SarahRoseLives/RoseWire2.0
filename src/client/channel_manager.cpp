@@ -257,6 +257,48 @@ void NetworkClient::saveChannelStore() {
     }
 }
 
+void NetworkClient::loadChannelShares() {
+    if (channelSharesPath_.empty()) return;
+    std::ifstream in(channelSharesPath_);
+    if (!in) return;
+    std::string line;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        auto eq = line.find('=');
+        if (eq == std::string::npos) continue;
+        std::string id = line.substr(0, eq);
+        std::string root = line.substr(eq + 1);
+        if (id.empty() || root.empty()) continue;
+        ChannelShare cs;
+        cs.root = root;
+        cs.index.scan(root);
+        channelShares_[id] = std::move(cs);
+    }
+    std::lock_guard<std::mutex> lk(stateMu_);
+    for (auto& [id, cs] : channelShares_) state_.channelShareRoots[id] = cs.root;
+    logInfo("loaded %zu channel share(s)", channelShares_.size());
+}
+
+void NetworkClient::saveChannelShares() {
+    if (channelSharesPath_.empty()) return;
+    try {
+        fs::path path(channelSharesPath_);
+        if (path.has_parent_path()) fs::create_directories(path.parent_path());
+        std::string tmp = channelSharesPath_ + ".tmp";
+        {
+            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+            if (!out) return;
+            for (auto& [id, cs] : channelShares_) out << id << "=" << cs.root << "\n";
+        }
+        fs::rename(tmp, path);
+        fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write,
+                        fs::perm_options::replace);
+    } catch (const std::exception& e) {
+        logWarn("channel share write failed: %s", e.what());
+    }
+}
+
 void NetworkClient::ensureBuiltinChannel() {
     const ChannelManifest& manifest = builtinChannelManifest();
     std::string id = channelIdHex(manifest.id);
@@ -1115,10 +1157,13 @@ void NetworkClient::handleChannelPresence(Channel& conn, Reader& r) {
             changed = true;
         }
     }
-    if (changed) saveChannelStore();
+    if (changed) {
+        saveChannelStore();
+        sendChannelFileSummaries(conn.peerId);
+    }
 }
 
-void NetworkClient::handleChannelMembers(Channel& /*conn*/, Reader& r) {
+void NetworkClient::handleChannelMembers(Channel& conn, Reader& r) {
     Key32 id = readKey32(r);
     auto keys = readIdList(r);
     if (!r.ok()) return;
@@ -1134,10 +1179,13 @@ void NetworkClient::handleChannelMembers(Channel& /*conn*/, Reader& r) {
             }
         }
     }
-    if (changed) saveChannelStore();
+    if (changed) {
+        saveChannelStore();
+        sendChannelFileSummaries(conn.peerId);
+    }
 }
 
-void NetworkClient::handleChannelRoster(Channel& /*conn*/, Reader& r) {
+void NetworkClient::handleChannelRoster(Channel& conn, Reader& r) {
     auto bytes = r.bytes();
     if (!r.ok()) return;
     auto roster = decodeChannelRoster(bytes);
@@ -1164,7 +1212,10 @@ void NetworkClient::handleChannelRoster(Channel& /*conn*/, Reader& r) {
         name = ch->manifest.name;
         changed = true;
     }
-    if (changed) saveChannelStore();
+    if (changed) {
+        saveChannelStore();
+        if (!removed) sendChannelFileSummaries(conn.peerId);
+    }
     if (removed) pushToast("Removed from #" + name);
 }
 

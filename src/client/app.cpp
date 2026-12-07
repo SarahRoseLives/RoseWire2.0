@@ -73,6 +73,12 @@ std::string notifyText(const NetTransfer& t) {
 
 std::string channelPrefix(const ChannelState& ch) { return ch.manifest.isPrivate ? "* " : "# "; }
 
+bool peerInChannel(const ChannelState& ch, const std::string& peerId) {
+    return rosterHasMember(ch.roster, channelKeyFromHex(peerId));
+}
+
+bool peerOnline(const NetPeer& p) { return p.online || p.route != RouteKind::Offline; }
+
 } // namespace
 
 App::App(NetworkClient& net, GLFWwindow* window) : net_(net), window_(window) {}
@@ -311,6 +317,9 @@ void App::drawNickBar(NetState& /*st*/) {
 
 void App::drawLeftPanel(NetState& st) {
     ImGui::Begin("Channels & Peers");
+    ChannelState* currentChannel = selectedChannel(st);
+    std::string currentChannelId =
+        currentChannel ? channelIdHex(currentChannel->manifest.id) : std::string();
 
     if (ImGui::Button("+ Create")) {
         showCreateChannel_ = true;
@@ -344,6 +353,7 @@ void App::drawLeftPanel(NetState& st) {
             if (ImGui::Selectable(label.c_str(), sel)) {
                 selectedChannel_ = id;
                 ch.unread = 0;
+                searchBuf_[0] = 0;
             }
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("%s\nid: %s\nmembers: %zu%s", ch.manifest.topic.c_str(),
@@ -390,8 +400,22 @@ void App::drawLeftPanel(NetState& st) {
             ImGui::PopStyleColor();
             ImGui::SameLine(ImGui::GetWindowWidth() - 84.0f);
             ImGui::TextColored(routeColor(p.route), "[%s]", routeTag(p.route));
-            std::string note = p.haveIndex ? (std::to_string(p.files.size()) + " files")
-                                           : "waiting for index";
+            std::string note;
+            if (currentChannel && currentChannel->joined) {
+                if (peerInChannel(*currentChannel, id)) {
+                    auto cit = p.channelFiles.find(currentChannelId);
+                    if (cit != p.channelFiles.end() && cit->second.haveSummary)
+                        note = std::to_string(cit->second.count) + " files in channel";
+                    else if (cit != p.channelFiles.end() && cit->second.haveIndex)
+                        note = std::to_string(cit->second.files.size()) + " files in channel";
+                    else
+                        note = "waiting for channel index";
+                } else {
+                    note = "not in this channel";
+                }
+            } else {
+                note = "select a channel";
+            }
             if (p.webrtc) note += " • RTC";
             if (p.route == RouteKind::Direct && p.pingMs > 0)
                 note += " • " + std::to_string(p.pingMs) + "ms";
@@ -445,19 +469,26 @@ void App::drawCenterPanel(NetState& st) {
         return;
     }
 
+    std::string channelId = channelIdHex(channel->manifest.id);
     size_t totalFiles = 0;
-    for (auto& [pid, p] : st.peers)
-        if (p.haveIndex) totalFiles += p.files.size();
+    for (auto& [pid, p] : st.peers) {
+        if (!peerOnline(p) || !peerInChannel(*channel, pid)) continue;
+        auto cit = p.channelFiles.find(channelId);
+        if (cit == p.channelFiles.end()) continue;
+        if (cit->second.haveSummary) totalFiles += cit->second.count;
+        else if (cit->second.haveIndex) totalFiles += cit->second.files.size();
+    }
 
     if (ImGui::BeginTabBar("CenterTabs")) {
         if (ImGui::BeginTabItem("Live Channel Chat")) {
             drawChat(st, *channel);
             ImGui::EndTabItem();
         }
-        char searchLabel[96];
-        std::snprintf(searchLabel, sizeof searchLabel, "Search Files (%zu)", totalFiles);
+        char searchLabel[128];
+        std::snprintf(searchLabel, sizeof searchLabel, "Search Files in #%s (%zu)",
+                      truncate(channel->manifest.name, 28).c_str(), totalFiles);
         if (ImGui::BeginTabItem(searchLabel)) {
-            drawSearch(st);
+            drawSearch(st, *channel);
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();
@@ -493,11 +524,15 @@ void App::drawChat(NetState& st, ChannelState& channel) {
             if (ImGui::SmallButton(chip.c_str())) {
                 std::string owner = m.fileOwnerId.empty() ? m.senderId : m.fileOwnerId;
                 auto pit = st.peers.find(owner);
+                std::string cid = channelIdHex(channel.manifest.id);
                 if (pit != st.peers.end()) {
-                    for (auto& f : pit->second.files) {
-                        if (f.name == m.fileName && f.folder == m.fileFolder) {
-                            net_.requestFile(owner, hexEncode(f.id.data(), 32));
-                            break;
+                    auto cit = pit->second.channelFiles.find(cid);
+                    if (cit != pit->second.channelFiles.end()) {
+                        for (auto& f : cit->second.files) {
+                            if (f.name == m.fileName && f.folder == m.fileFolder) {
+                                net_.requestChannelFile(owner, cid, hexEncode(f.id.data(), 32));
+                                break;
+                            }
                         }
                     }
                 } else {
@@ -529,11 +564,66 @@ void App::drawChat(NetState& st, ChannelState& channel) {
     }
 }
 
-void App::drawSearch(NetState& st) {
+void App::drawSearch(NetState& st, ChannelState& channel) {
+    std::string cid = channelIdHex(channel.manifest.id);
+    uint64_t now = nowMs();
+    bool needIndexes = requestedFilesChannel_ != cid;
+    for (auto& [pid, p] : st.peers) {
+        if (!peerOnline(p) || !peerInChannel(channel, pid)) continue;
+        auto cit = p.channelFiles.find(cid);
+        if (cit != p.channelFiles.end() && cit->second.haveSummary && !cit->second.haveIndex) {
+            needIndexes = true;
+            break;
+        }
+    }
+    if (needIndexes && (requestedFilesChannel_ != cid || now - requestedFilesAt_ > 5000)) {
+        net_.requestChannelFiles(cid);
+        requestedFilesChannel_ = cid;
+        requestedFilesAt_ = now;
+    }
+
     ImGui::SetNextItemWidth(-1.0f);
-    ImGui::InputTextWithHint("##roomsearch", "Filter across online peer files (flac, juno, amen...)",
-                             searchBuf_, sizeof searchBuf_);
+    std::string hint = "Filter files shared by peers in #" + channel.manifest.name;
+    ImGui::InputTextWithHint("##roomsearch", hint.c_str(), searchBuf_, sizeof searchBuf_);
     ImGui::Spacing();
+
+    struct Hit {
+        std::string peerId;
+        const FileEntry* file = nullptr;
+    };
+    std::vector<Hit> hits;
+    size_t loadedPeers = 0;
+    size_t expectedFiles = 0;
+    std::string q = searchBuf_;
+    for (auto& [pid, p] : st.peers) {
+        if (!peerOnline(p) || !peerInChannel(channel, pid)) continue;
+        auto cit = p.channelFiles.find(cid);
+        if (cit == p.channelFiles.end()) continue;
+        if (!cit->second.haveIndex) {
+            if (cit->second.haveSummary) expectedFiles += cit->second.count;
+            continue;
+        }
+        ++loadedPeers;
+        for (auto& f : cit->second.files) {
+            std::string hay = f.name + " " + f.folder;
+            if (!containsCI(hay, q)) continue;
+            hits.push_back({pid, &f});
+        }
+    }
+
+    if (loadedPeers == 0) {
+        ImGui::TextDisabled("Loading file lists from peers in this channel...");
+        if (expectedFiles > 0)
+            ImGui::TextDisabled("%zu files reported; waiting for indexes.", expectedFiles);
+        return;
+    }
+    ImGui::TextDisabled("%zu matching files from %zu online peer(s) in this channel.", hits.size(),
+                        loadedPeers);
+    if (hits.empty()) {
+        ImGui::TextDisabled(q.empty() ? "No files shared in this channel."
+                                      : "No matching files in this channel.");
+        return;
+    }
 
     const ImGuiTableFlags flags = ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_BordersInnerV |
                                   ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
@@ -547,34 +637,31 @@ void App::drawSearch(NetState& st) {
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableHeadersRow();
 
-        std::string q = searchBuf_;
-        int shown = 0;
-        for (auto& [pid, p] : st.peers) {
-            if (!p.haveIndex) continue;
-            if (shown >= 1000) break;
-            for (auto& f : p.files) {
-                std::string hay = f.name + " " + f.folder + " " + p.nickname;
-                if (!containsCI(hay, q)) continue;
-                if (shown++ >= 1000) break;
+        ImGuiListClipper clipper;
+        clipper.Begin(int(hits.size()));
+        while (clipper.Step()) {
+            for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                const Hit& hit = hits[size_t(i)];
+                const FileEntry& f = *hit.file;
+                auto pit = st.peers.find(hit.peerId);
+                std::string peerName =
+                    pit != st.peers.end() ? pit->second.nickname : shortId(hit.peerId, 4, 4);
                 ImGui::TableNextRow();
                 ImGui::TableSetColumnIndex(0);
-                ImGui::PushID((pid + hexEncode(f.id.data(), 8)).c_str());
+                ImGui::PushID((hit.peerId + hexEncode(f.id.data(), 8)).c_str());
                 ImGui::TextUnformatted(f.name.c_str());
                 if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("/%s/%s", p.nickname.c_str(), f.relPath().c_str());
+                    ImGui::SetTooltip("/%s/%s", peerName.c_str(), f.relPath().c_str());
                 ImGui::TableSetColumnIndex(1);
-                ImGui::TextColored(hexColor(p.color), "@%s", p.nickname.c_str());
+                ImGui::TextColored(hexColor(pit != st.peers.end() ? pit->second.color : "#ebe7f0"),
+                                   "@%s", peerName.c_str());
                 ImGui::TableSetColumnIndex(2);
                 ImGui::TextDisabled("%s", humanBytes(f.size).c_str());
                 ImGui::TableSetColumnIndex(3);
-                if (ImGui::SmallButton("Get")) net_.requestFile(pid, hexEncode(f.id.data(), 32));
+                if (ImGui::SmallButton("Get"))
+                    net_.requestChannelFile(hit.peerId, cid, hexEncode(f.id.data(), 32));
                 ImGui::PopID();
             }
-        }
-        if (shown == 0) {
-            ImGui::TableNextRow();
-            ImGui::TableSetColumnIndex(0);
-            ImGui::TextDisabled("No matching files across online peers.");
         }
         ImGui::EndTable();
     }
@@ -599,15 +686,36 @@ void App::drawPeerBrowser(NetState& st) {
     }
     NetPeer& peer = it->second;
 
+    ChannelState* selected = selectedChannel(st);
+    if (!selected || !selected->joined) {
+        ImGui::TextDisabled("Select a joined channel to browse its peers.");
+        ImGui::End();
+        return;
+    }
+    if (!peerInChannel(*selected, peer.id)) {
+        ImGui::TextColored(hexColor(peer.color), "@%s", peer.nickname.c_str());
+        ImGui::TextDisabled("This peer is not in #%s.", selected->manifest.name.c_str());
+        ImGui::End();
+        return;
+    }
+
+    std::string chId = channelIdHex(selected->manifest.id);
+    auto cfIt = peer.channelFiles.find(chId);
+    const std::vector<FileEntry>* channelEntries = nullptr;
+    if (cfIt != peer.channelFiles.end() && cfIt->second.haveIndex)
+        channelEntries = &cfIt->second.files;
+
     uint64_t total = 0;
-    for (auto& f : peer.files) total += f.size;
+    if (channelEntries) for (auto& f : *channelEntries) total += f.size;
     ImGui::TextColored(hexColor(peer.color), "@%s", peer.nickname.c_str());
     ImGui::SameLine();
     ImGui::TextColored(routeColor(peer.route), "[%s%s] %s", routeLabel(peer.route),
                        peer.webrtc ? " · RTC" : "",
                        peer.pingMs > 0 ? ("• " + std::to_string(peer.pingMs) + "ms").c_str()
                                         : "");
-    ImGui::TextDisabled("%zu files • %s", peer.files.size(), humanBytes(total).c_str());
+    ImGui::TextDisabled("%zu files • %s • shared in #%s",
+                        channelEntries ? channelEntries->size() : 0,
+                        humanBytes(total).c_str(), selected->manifest.name.c_str());
     ImGui::SetNextItemWidth(-1.0f);
     ImGui::InputTextWithHint("##peerfilter", "Filter peer folder...", peerFilter_,
                              sizeof peerFilter_);
@@ -618,15 +726,29 @@ void App::drawPeerBrowser(NetState& st) {
         shareChannel = channelIdHex(sc->manifest.id);
 
     ImGui::BeginChild("##peertree", ImVec2(0, -1), false);
-    if (!peer.haveIndex) {
-        ImGui::TextDisabled("Waiting for @%s to share its file index...", peer.nickname.c_str());
+    if (!channelEntries) {
+        uint32_t expected = 0;
+        if (cfIt != peer.channelFiles.end()) expected = cfIt->second.haveSummary ? cfIt->second.count : 0;
+        if (expected > 0) {
+            uint64_t now = nowMs();
+            if (requestedFilesChannel_ != chId || now - requestedFilesAt_ > 15000) {
+                net_.requestChannelFiles(chId);
+                requestedFilesChannel_ = chId;
+                requestedFilesAt_ = now;
+            }
+            ImGui::TextDisabled("Requesting @%s's %u files for #%s...", peer.nickname.c_str(),
+                                expected, selected->manifest.name.c_str());
+        } else {
+            ImGui::TextDisabled("@%s is not sharing files in #%s.", peer.nickname.c_str(),
+                                selected->manifest.name.c_str());
+        }
         ImGui::EndChild();
         ImGui::End();
         return;
     }
 
     std::map<std::string, std::vector<const FileEntry*>> folders;
-    for (auto& f : peer.files) {
+    for (auto& f : *channelEntries) {
         std::string hay = f.name + " " + f.folder;
         if (!containsCI(hay, peerFilter_)) continue;
         folders[f.folder.empty() ? "(root)" : f.folder].push_back(&f);
@@ -650,7 +772,7 @@ void App::drawPeerBrowser(NetState& st) {
                 ImGui::TextDisabled("(%s)", humanBytes(f->size).c_str());
                 ImGui::SameLine(ImGui::GetWindowWidth() - 116.0f);
                 if (ImGui::SmallButton("Get"))
-                    net_.requestFile(peer.id, hexEncode(f->id.data(), 32));
+                    net_.requestChannelFile(peer.id, chId, hexEncode(f->id.data(), 32));
                 ImGui::SameLine();
                 ImGui::BeginDisabled(shareChannel.empty());
                 if (ImGui::SmallButton("Share")) {
@@ -848,8 +970,32 @@ void App::drawChannelManagerDialog(NetState& st) {
     ImGui::Text("Topic: %s", ch->manifest.topic.empty() ? "(none)" : ch->manifest.topic.c_str());
     if (!ch->joined)
         ImGui::TextColored(hexColor("#fbbf24"), "Pending admin approval");
-    ImGui::Separator();
 
+    ImGui::Separator();
+    ImGui::Text("Files shared in this channel");
+    if (sharePathChannel_ != id) {
+        sharePathChannel_ = id;
+        std::string cur;
+        auto sit = st.channelShareRoots.find(id);
+        if (sit != st.channelShareRoots.end()) cur = sit->second;
+        std::snprintf(sharePath_, sizeof sharePath_, "%s", cur.c_str());
+    }
+    ImGui::SetNextItemWidth(-1.0f);
+    ImGui::InputTextWithHint("##channelshare", "folder path shared with this channel only",
+                             sharePath_, sizeof sharePath_);
+    if (ImGui::Button("Set share")) net_.setChannelShare(id, sharePath_);
+    ImGui::SameLine();
+    ImGui::BeginDisabled(st.channelShareRoots.find(id) == st.channelShareRoots.end());
+    if (ImGui::Button("Rescan")) net_.rescanChannelShare(id);
+    ImGui::SameLine();
+    if (ImGui::Button("Clear")) {
+        sharePath_[0] = 0;
+        net_.setChannelShare(id, "");
+    }
+    ImGui::EndDisabled();
+    ImGui::TextDisabled("Only members of this channel can search these files.");
+
+    ImGui::Separator();
     ImGui::Text("Members (%zu)", ch->roster.members.size());
     ImGui::BeginChild("##members", ImVec2(0, 180), true);
     for (auto& key : ch->roster.members) {

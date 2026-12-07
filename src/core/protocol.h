@@ -66,6 +66,16 @@ enum class Msg : uint16_t {
     ChannelChat = 92,
     ChannelLeave = 93,
     ChannelRemoved = 94,
+
+    // Channel-scoped file indexes and requests.
+    ChannelFileIndexBegin = 100,
+    ChannelFileIndex = 101,
+    ChannelFileIndexEnd = 102,
+    ChannelFileRequest = 103,
+    ChannelFileSummary = 104,
+    ChannelFileIndexReq = 105,
+    ChannelFileSearchReq = 106,
+    ChannelFileSearchRes = 107,
 };
 
 struct PeerInfo {

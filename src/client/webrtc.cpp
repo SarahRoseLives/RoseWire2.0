@@ -1,4 +1,5 @@
 #include "client/network.h"
+#include "core/net.h"
 #include "core/util.h"
 
 #include <rtc/rtc.hpp>
@@ -20,7 +21,8 @@ Key32 keyFromHexLocal(const std::string& hex) {
 }
 
 constexpr size_t kRtcBufferLimit = 256ull * 1024;
-constexpr size_t kRtcRatePerWindow = 512ull * 1024;
+constexpr size_t kRtcRateDirectPerWindow = 512ull * 1024;
+constexpr size_t kRtcRateRelayPerWindow = 64ull * 1024;
 constexpr uint64_t kRtcRateWindowMs = 100;
 
 } // namespace
@@ -84,6 +86,52 @@ int NetworkClient::createWebRtcLink(const std::string& peerId, bool offerer) {
         } catch (const std::exception& e) {
             logWarn("invalid STUN server '%s': %s", cfg_.stunServer.c_str(), e.what());
         }
+    }
+    if (!cfg_.turnServer.empty() && !cfg_.turnUser.empty() && !cfg_.turnPass.empty()) {
+        std::string url = cfg_.turnServer;
+        auto relayType = rtc::IceServer::RelayType::TurnUdp;
+        bool tls = false;
+        if (url.rfind("turns:", 0) == 0) {
+            tls = true;
+            url.erase(0, 6);
+        } else if (url.rfind("turn:", 0) == 0) {
+            url.erase(0, 5);
+        }
+        auto q = url.find('?');
+        if (q != std::string::npos) {
+            std::string query = url.substr(q + 1);
+            url.erase(q);
+            if (query.find("transport=tcp") != std::string::npos)
+                relayType = rtc::IceServer::RelayType::TurnTcp;
+        }
+        if (tls) relayType = rtc::IceServer::RelayType::TurnTls;
+        std::string host, port;
+        uint16_t portNum = tls ? 5349 : 3478;
+        parseHostPort(url, host, portNum, portNum);
+        port = std::to_string(portNum);
+        if (host.empty()) {
+            logWarn("invalid TURN URL '%s'", cfg_.turnServer.c_str());
+        } else {
+            try {
+                config.iceServers.emplace_back(host, port, cfg_.turnUser, cfg_.turnPass, relayType);
+                logInfo("TURN relay: %s:%s (%s) user=%s", host.c_str(), port.c_str(),
+                        tls ? "tls"
+                            : (relayType == rtc::IceServer::RelayType::TurnTcp ? "tcp" : "udp"),
+                        cfg_.turnUser.c_str());
+            } catch (const std::exception& e) {
+                logWarn("invalid TURN server '%s': %s", cfg_.turnServer.c_str(), e.what());
+            }
+        }
+    } else if (!cfg_.turnServer.empty() && cfg_.turnOnly) {
+        logWarn("--turn-only requested but TURN credentials are missing");
+    }
+    if (cfg_.turnOnly) {
+        config.iceTransportPolicy = rtc::TransportPolicy::Relay;
+    }
+    // TURN adds encapsulation overhead. A conservative MTU avoids IP
+    // fragmentation on paths where large UDP datagrams are dropped.
+    if (!cfg_.turnUser.empty() && !cfg_.turnPass.empty()) {
+        config.mtu = 1200;
     }
     if (cfg_.rtcPortBegin > 0 && cfg_.rtcPortEnd >= cfg_.rtcPortBegin) {
         config.portRangeBegin = cfg_.rtcPortBegin;
@@ -303,7 +351,13 @@ void NetworkClient::handleRtcEvent(RtcEvent& e) {
             state == rtc::PeerConnection::State::Closed) {
             closeWebRtcLink(e.linkId, "ice failed");
         } else if (state == rtc::PeerConnection::State::Connected) {
-            logInfo("WebRTC connected to %s", shortId(link->peerId, 4, 4).c_str());
+            rtc::Candidate local, remote;
+            if (link->pc && link->pc->getSelectedCandidatePair(&local, &remote)) {
+                link->relayed = local.type() == rtc::Candidate::Type::Relayed ||
+                                remote.type() == rtc::Candidate::Type::Relayed;
+            }
+            logInfo("WebRTC connected to %s%s", shortId(link->peerId, 4, 4).c_str(),
+                    link->relayed ? " via TURN" : "");
         }
         break;
     }
@@ -312,7 +366,10 @@ void NetworkClient::handleRtcEvent(RtcEvent& e) {
         break;
     case RtcEvent::Opened: {
         link->open = true;
-        rtcNextAttempt_.erase(link->peerId);
+        // Keep a cooldown after a successful open. If the link is torn down
+        // without going through closeWebRtcLink(), this prevents an immediate
+        // duplicate offer from replacing a healthy transfer.
+        rtcNextAttempt_[link->peerId] = nowMs() + 60000;
         if (link->channelId == 0 && link->dc) {
             link->channelId = makeWebRtcChannel(link->id, link->offerer, link->peerId);
             std::string nick;
@@ -484,18 +541,16 @@ bool NetworkClient::sendCarrierPayload(int carrier, const std::vector<uint8_t>& 
 
 void NetworkClient::flushWebRtc() {
     uint64_t now = nowMs();
-    if (rtcRateWindowStart_ == 0 || now - rtcRateWindowStart_ >= kRtcRateWindowMs) {
-        rtcRateWindowStart_ = now;
-        rtcRateBytes_ = 0;
-    }
-    size_t rateAllowance = rtcRateBytes_ >= kRtcRatePerWindow
-                               ? 0
-                               : kRtcRatePerWindow - rtcRateBytes_;
-    size_t rateUsed = 0;
 
     for (auto& [id, link] : rtcLinks_) {
         if (!link->dc || !link->dc->isOpen() || link->out.empty()) continue;
-        if (rateAllowance == 0) break;
+        if (link->rateWindowStart == 0 || now - link->rateWindowStart >= kRtcRateWindowMs) {
+            link->rateWindowStart = now;
+            link->rateBytes = 0;
+        }
+        size_t rateLimit = link->relayed ? kRtcRateRelayPerWindow : kRtcRateDirectPerWindow;
+        size_t rateAllowance = link->rateBytes >= rateLimit ? 0 : rateLimit - link->rateBytes;
+        if (rateAllowance == 0) continue;
 
         size_t maxMsg = 0;
         try {
@@ -538,10 +593,9 @@ void NetworkClient::flushWebRtc() {
             link->out.erase(link->out.begin(), link->out.begin() + std::ptrdiff_t(offset));
             link->outBytes -= std::min(link->outBytes, offset);
             rateAllowance -= std::min(rateAllowance, offset);
-            rateUsed += offset;
+            link->rateBytes += offset;
         }
     }
-    rtcRateBytes_ += rateUsed;
 }
 
 uint64_t NetworkClient::channelOnCarrier(int carrier) {

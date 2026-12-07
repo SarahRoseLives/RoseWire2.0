@@ -27,7 +27,7 @@ private:
     void drawLeftPanel(NetState& st);
     void drawCenterPanel(NetState& st);
     void drawChat(NetState& st, ChannelState& channel);
-    void drawSearch(NetState& st);
+    void drawSearch(NetState& st, ChannelState& channel);
     void drawPeerBrowser(NetState& st);
     void drawTransfers(NetState& st);
     void drawMetrics(NetState& st);
@@ -68,6 +68,8 @@ private:
     char searchBuf_[256] = {0};
     char peerFilter_[128] = {0};
     char channelName_[64] = {0};
+    char sharePath_[1024] = {0};
+    std::string sharePathChannel_;
     char channelTopic_[256] = {0};
     bool createPrivate_ = false;
     char directoryFilter_[128] = {0};
@@ -76,6 +78,8 @@ private:
 
     std::string selectedChannel_;
     std::string selectedPeer_;
+    std::string requestedFilesChannel_;
+    uint64_t requestedFilesAt_ = 0;
     std::string inviteTargetPeer_;
 
     struct Toast {

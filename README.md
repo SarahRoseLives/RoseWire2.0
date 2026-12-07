@@ -20,8 +20,8 @@ for servers, CI, and NAT testing.
   WebRTC adds DTLS/SCTP underneath, but the application layer authenticates
   peers independently, so relays still cannot read or forge content.
 - **NAT traversal.** Direct links use libdatachannel (ICE/STUN) first, then
-  plain TCP direct links on reachable endpoints. STUN can be a public server or
-  your own (coturn).
+  plain TCP direct links on reachable endpoints. STUN can be a public server;
+  TURN relay is supported through `--turn` for symmetric NAT/CGNAT.
 - **Peer relay when needed.** If a direct link to a peer cannot be established,
   a directly-connected peer that can reach the target forwards opaque frames.
   Relays use either TCP or WebRTC carriers and can be upgraded automatically.
@@ -32,8 +32,10 @@ for servers, CI, and NAT testing.
   bootstrap public directory, admin-approved private invites, a pinned built-in
   **#RoseWire** lobby, and per-channel member/roster management.
 - **Owner-aware chat file links** and message deduplication.
-- **File sharing** with directory index exchange, chunked transfers, per-chunk
-  BLAKE2b verification, and a whole-file hash check.
+- **File sharing** scoped per channel and per peer, with directory index
+  exchange, chunked transfers, per-chunk BLAKE2b verification, and a
+  whole-file hash check. A channel's Search Files tab only searches peers in
+  that channel; the peer browser is channel-scoped too.
 - **Docking UI** matching the RoseWire mock: channels/peers, chat/search, peer
   file browser, transfer queue, metrics, toasts, nickname editor, and two themes.
 - **Headless peer** (`rosewire-headless`) for VPS/NAT testing without a display.
@@ -136,6 +138,10 @@ channel metadata and rosters persist, but message history is per-session.
 | `--config <dir>` | Identity/config/ImGui layout |
 | `--nick <name>` | Local handle |
 | `--stun <url\|none>` | STUN server for ICE (default public STUN) |
+| `--turn <url>` | TURN server, e.g. `turn:turn.rosewire.network:3478` |
+| `--turn-user <user>` | TURN credential username |
+| `--turn-pass <pass>` | TURN credential password |
+| `--turn-only` | Force WebRTC through TURN (NAT test mode; implies `--webrtc-only`) |
 | `--rtc-ports <a-b>` | WebRTC UDP port range (for a firewalled public host) |
 | `--webrtc-only` | Disable TCP direct links; use ICE for direct links |
 | `--relay-only` | Disable all direct links |
@@ -173,8 +179,9 @@ it relays opaque frames only as a fallback.
 
 1. On the VPS, build and run the bootstrap. Open **TCP 9447**. If a peer runs on
    the VPS, open the configured UDP range too (we use `50000-50100/udp`).
-2. Either use a public STUN server (default) or run coturn (`3478/udp`) and pass
-   `--stun stun:VPS:3478`.
+2. Use a public STUN server (default), or run TURN with
+   `scripts/turn-debian.sh` and pass `--turn` plus credentials. TURN is required
+   for peers behind symmetric NAT/CGNAT when direct ICE fails.
 3. Run one client on each network (for example home Wi-Fi and a phone hotspot;
    different NATs matter):
    ```sh
@@ -203,6 +210,53 @@ A NATed client ↔ public VPS peer transfer is also useful as a first check:
 
 `FINAL ... vpspeer=Direct P2P/RTC` and a successful download mean the direct
 path worked.
+
+### TURN relay
+
+`scripts/turn-debian.sh` installs coturn and writes `/etc/turnserver.conf`. It
+opens `3478/tcp+udp`, `5349/tcp+udp` when a certificate exists, and the relay
+UDP range. Run it as root on the VPS:
+
+```sh
+TURN_USER=rosewire TURN_PASS='replace-with-a-long-random-password' \
+  ./scripts/turn-debian.sh
+```
+
+Then point clients at it:
+
+```sh
+ROSEWIRE_TURN_USER=rosewire \
+ROSEWIRE_TURN_PASS='...' \
+./build/rosewire --bootstrap VPS:9447 \
+  --turn turn:turn.rosewire.network:3478
+```
+
+For a forced TURN test (no direct candidates):
+
+```sh
+./build/rosewire-headless --bootstrap VPS:9447 --nick a \
+  --stun none --turn turn:turn.rosewire.network:3478 \
+  --turn-user rosewire --turn-pass '...' --turn-only --seconds 90
+```
+
+`--turn-only` implies `--webrtc-only`; both peers should connect through the
+TURN relay. TURN-relayed WebRTC is rate-limited to roughly 640 KiB/s to keep
+SCTP/TURN buffers stable; direct paths use the higher direct rate. The
+deployment script also prints the generated password if `TURN_PASS` is omitted.
+
+Credentials can also be supplied as `ROSEWIRE_TURN_URL`,
+`ROSEWIRE_TURN_USER`, and `ROSEWIRE_TURN_PASS`.
+
+For desktop launches, persist the same values in
+`~/.config/rosewire/turn.conf`:
+
+```ini
+url=turn:turn.rosewire.network:3478
+user=rosewire
+pass=replace-with-the-turn-password
+```
+
+Keep this file `0600`; it is a credential.
 
 ### Testing two NATs from one machine
 
@@ -247,6 +301,23 @@ ufw delete route allow in on enp1s0 out on veth-rwb
 ufw delete allow in on veth-rwb
 sysctl -w net.ipv4.ip_forward=0
 ```
+
+### Channel file shares
+
+Each channel can point at its own share folder from **Channels → Settings**.
+The channel's **Search Files** tab searches only peers in that channel, and the
+Peer Browser shows only that peer's files for the selected channel. Clearing a
+share removes the remote channel index. Channel share paths are persisted in
+`<config>/channel_shares.conf`.
+
+Peers exchange small channel file summaries first. **Search Files** sends a
+debounced, channel-scoped query to online members; each peer searches only its
+channel share and returns matches (25 per peer, 200 aggregate). Leaving the
+query empty lists the first visible channel files, so the tab is useful before
+typing. Type to narrow the results. The Peer Browser
+fetches a peer's full channel index only when opened. Joining a channel does not
+eagerly transfer every file catalog. Pagination of very large per-peer indexes
+is the next step.
 
 ## Architecture
 
@@ -350,11 +421,15 @@ ctest --test-dir build --output-on-failure
   admin approval, removal, and the pinned built-in **#RoseWire** lobby
 - `bigfiletest` — 4 MiB WebRTC transfer exercising framed streaming,
   SCTP message fragmentation, backpressure, and whole-file verification
+- `channelsharetest` — per-channel share roots, channel-scoped indexes, remote
+  clearing, and channel-scoped file transfer
 
 ## Limitations / roadmap
 
-- No bundled TURN server. Symmetric NAT / CGNAT falls back to peer or bootstrap
-  relay instead of an ICE relay.
+- TURN is supported, but credentials are currently static (coturn long-term
+  credentials). There is no bootstrap-issued time-limited TURN credential flow
+  yet, so treat TURN credentials as rotatable secrets and keep them out of the
+  repo.
 - No custom UDP reliability layer: WebRTC/SCTP provides the reliable transport.
 - No persistent message history, offline delivery, or resume-after-restart.
 - Channel chat is pairwise fan-out: O(members) sends per message, and public

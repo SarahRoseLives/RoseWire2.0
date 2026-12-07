@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -19,6 +20,16 @@
 namespace fs = std::filesystem;
 
 namespace rw {
+
+static bool containsCaseInsensitive(const std::string& hay, const std::string& needle) {
+    if (needle.empty()) return true;
+    auto it = std::search(hay.begin(), hay.end(), needle.begin(), needle.end(),
+                          [](char a, char b) {
+                              return std::tolower(static_cast<unsigned char>(a)) ==
+                                     std::tolower(static_cast<unsigned char>(b));
+                          });
+    return it != hay.end();
+}
 
 const char* routeLabel(RouteKind k) {
     switch (k) {
@@ -84,6 +95,30 @@ bool NetworkClient::start(const ClientConfig& cfg, const Identity& identity, std
     cryptoInit();
     initWebRtc();
     cfg_ = cfg;
+
+    // Optional persistent TURN settings: <configDir>/turn.conf with
+    //   url=turn:turn.rosewire.network:3478
+    //   user=rosewire
+    //   pass=...
+    // Command-line/env values win; the file only fills missing fields.
+    if (cfg_.turnUser.empty() || cfg_.turnPass.empty()) {
+        std::ifstream tf(cfg_.configDir + "/turn.conf");
+        std::string line;
+        while (std::getline(tf, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            auto eq = line.find('=');
+            if (eq == std::string::npos) continue;
+            auto key = line.substr(0, eq);
+            auto val = line.substr(eq + 1);
+            while (!key.empty() && std::isspace(static_cast<unsigned char>(key.back()))) key.pop_back();
+            while (!val.empty() && std::isspace(static_cast<unsigned char>(val.front()))) val.erase(val.begin());
+            while (!val.empty() && std::isspace(static_cast<unsigned char>(val.back()))) val.pop_back();
+            if (key == "url") cfg_.turnServer = val;
+            else if (key == "user" && cfg_.turnUser.empty()) cfg_.turnUser = val;
+            else if (key == "pass" && cfg_.turnPass.empty()) cfg_.turnPass = val;
+        }
+    }
+
     if (cfg_.nickname.size() > 40) cfg_.nickname.resize(40);
     identity_ = identity;
     identity_.nickname = cfg_.nickname;
@@ -269,6 +304,59 @@ void NetworkClient::requestFile(const std::string& peerId, const std::string& fi
     c.type = Command::RequestFile;
     c.a = peerId;
     c.b = fileIdHex;
+    commands_.push_back(std::move(c));
+    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+}
+
+void NetworkClient::requestChannelFile(const std::string& peerId,
+                                      const std::string& channelIdHex,
+                                      const std::string& fileIdHex) {
+    std::lock_guard<std::mutex> lk(cmdMu_);
+    Command c;
+    c.type = Command::RequestChannelFile;
+    c.a = peerId;
+    c.b = channelIdHex;
+    c.c = fileIdHex;
+    commands_.push_back(std::move(c));
+    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+}
+
+void NetworkClient::requestChannelFiles(const std::string& channelIdHex) {
+    std::lock_guard<std::mutex> lk(cmdMu_);
+    Command c;
+    c.type = Command::RequestChannelFiles;
+    c.a = channelIdHex;
+    commands_.push_back(std::move(c));
+    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+}
+
+void NetworkClient::searchChannelFiles(const std::string& channelIdHex,
+                                       const std::string& query) {
+    std::lock_guard<std::mutex> lk(cmdMu_);
+    Command c;
+    c.type = Command::SearchChannelFiles;
+    c.a = channelIdHex;
+    c.b = query.substr(0, 128);
+    commands_.push_back(std::move(c));
+    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+}
+
+void NetworkClient::setChannelShare(const std::string& channelIdHex,
+                                    const std::string& root) {
+    std::lock_guard<std::mutex> lk(cmdMu_);
+    Command c;
+    c.type = Command::SetChannelShare;
+    c.a = channelIdHex;
+    c.b = root;
+    commands_.push_back(std::move(c));
+    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+}
+
+void NetworkClient::rescanChannelShare(const std::string& channelIdHex) {
+    std::lock_guard<std::mutex> lk(cmdMu_);
+    Command c;
+    c.type = Command::RescanChannelShare;
+    c.a = channelIdHex;
     commands_.push_back(std::move(c));
     if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
 }
@@ -538,6 +626,164 @@ void NetworkClient::drainCommands() {
             pushToast("Queued \"" + entry.name + "\" from @" +
                       shortId(peerId, 4, 4));
             wanted_.insert(peerId);
+            break;
+        }
+        case Command::RequestChannelFile: {
+            const std::string peerId = cmd.a;
+            const std::string channelId = cmd.b;
+            const std::string fileId = cmd.c;
+            FileEntry entry;
+            bool found = false;
+            {
+                std::lock_guard<std::mutex> lk(stateMu_);
+                auto pit = state_.peers.find(peerId);
+                if (pit != state_.peers.end()) {
+                    auto cit = pit->second.channelFiles.find(channelId);
+                    if (cit != pit->second.channelFiles.end()) {
+                        for (auto& f : cit->second.files) {
+                            if (hexEncode(f.id.data(), 32) == fileId) {
+                                entry = f;
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (!found) {
+                pushToast("File is no longer shared in that channel");
+                break;
+            }
+            ensureDirectory(cfg_.downloadDir);
+            uint64_t id = nextTransferId_++;
+            std::string safeName = sanitizeFilename(entry.name);
+            std::string path = uniqueDownloadPath(cfg_.downloadDir, safeName);
+            Download d;
+            d.peerId = peerId;
+            d.transferId = id;
+            d.path = path;
+            d.fileId = entry.id;
+            d.size = entry.size;
+            downloads_[id] = d;
+            {
+                std::lock_guard<std::mutex> lk(stateMu_);
+                NetTransfer t;
+                t.id = id;
+                t.wireId = id;
+                t.fileName = entry.name;
+                t.folder = entry.folder;
+                t.peerId = peerId;
+                auto pit = state_.peers.find(peerId);
+                t.peerName = pit != state_.peers.end() ? pit->second.nickname : shortId(peerId);
+                t.path = path;
+                t.size = entry.size;
+                t.active = true;
+                t.startedMs = nowMs();
+                t.lastUpdateMs = t.startedMs;
+                t.route = pit != state_.peers.end() ? routeLabel(pit->second.route) : "Pending";
+                state_.transfers.insert(state_.transfers.begin(), t);
+            }
+            Writer w = message(Msg::ChannelFileRequest);
+            w.u64(id);
+            writeKey32(w, channelKeyFromHex(channelId));
+            writeKey32(w, entry.id);
+            sendToPeer(peerId, w.take());
+            pushToast("Queued \"" + entry.name + "\" from @" + shortId(peerId, 4, 4));
+            wanted_.insert(peerId);
+            break;
+        }
+        case Command::RequestChannelFiles: {
+            std::vector<std::string> targets;
+            {
+                std::lock_guard<std::mutex> lk(stateMu_);
+                auto* ch = findChannelLocked(cmd.a);
+                if (ch && ch->joined) {
+                    for (auto& key : ch->roster.members) {
+                        std::string pid = channelIdHex(key);
+                        if (pid != selfIdHex()) targets.push_back(pid);
+                    }
+                }
+            }
+            Writer w = message(Msg::ChannelFileIndexReq);
+            writeKey32(w, channelKeyFromHex(cmd.a));
+            auto inner = w.take();
+            for (auto& pid : targets) sendToPeer(pid, inner);
+            break;
+        }
+        case Command::SearchChannelFiles: {
+            std::vector<std::string> targets;
+            uint64_t searchId = 0;
+            {
+                std::lock_guard<std::mutex> lk(stateMu_);
+                auto* ch = findChannelLocked(cmd.a);
+                if (ch && ch->joined) {
+                    ch->fileSearchQuery = cmd.b;
+                    ch->fileSearchResults.clear();
+                    ch->fileSearchStarted = nowMs();
+                    searchId = nextFileSearchId_++;
+                    ch->fileSearchId = searchId;
+                    for (auto& key : ch->roster.members) {
+                        std::string pid = channelIdHex(key);
+                        if (pid == selfIdHex()) continue;
+                        auto pit = state_.peers.find(pid);
+                        if (pit != state_.peers.end() &&
+                            (pit->second.online || pit->second.route != RouteKind::Offline))
+                            targets.push_back(pid);
+                    }
+                }
+            }
+            if (searchId == 0) break;
+            Writer w = message(Msg::ChannelFileSearchReq);
+            writeKey32(w, channelKeyFromHex(cmd.a));
+            w.u64(searchId);
+            w.str(cmd.b);
+            auto inner = w.take();
+            for (auto& pid : targets) sendToPeer(pid, inner);
+            break;
+        }
+        case Command::SetChannelShare: {
+            const std::string channelId = cmd.a;
+            if (cmd.b.empty()) {
+                channelShares_.erase(channelId);
+            } else {
+                ChannelShare cs;
+                cs.root = cmd.b;
+                cs.index.scan(cs.root);
+                channelShares_[channelId] = std::move(cs);
+            }
+            saveChannelShares();
+            {
+                std::lock_guard<std::mutex> lk(stateMu_);
+                if (cmd.b.empty()) state_.channelShareRoots.erase(channelId);
+                else state_.channelShareRoots[channelId] = cmd.b;
+            }
+            std::vector<std::string> targets;
+            {
+                std::lock_guard<std::mutex> lk(stateMu_);
+                for (auto& [pid, p] : state_.peers)
+                    if (p.online || p.route != RouteKind::Offline) targets.push_back(pid);
+            }
+            for (auto& pid : targets) {
+                if (cmd.b.empty()) sendChannelFileSummary(pid, channelId);
+                else sendChannelFileSummaries(pid);
+            }
+            pushToast(cmd.b.empty() ? "Channel share cleared" : "Channel share updated");
+            break;
+        }
+        case Command::RescanChannelShare: {
+            auto it = channelShares_.find(cmd.a);
+            if (it != channelShares_.end()) {
+                it->second.index.scan(it->second.root);
+                std::vector<std::string> targets;
+                {
+                    std::lock_guard<std::mutex> lk(stateMu_);
+                    for (auto& [pid, p] : state_.peers)
+                        if (p.online || p.route != RouteKind::Offline) targets.push_back(pid);
+                }
+                for (auto& pid : targets) sendChannelFileSummaries(pid);
+                pushToast("Rescanned channel share (" +
+                          std::to_string(it->second.index.files.size()) + " files)");
+            }
             break;
         }
         case Command::Nick: {
@@ -1356,6 +1602,7 @@ void NetworkClient::installRoute(Channel& ch) {
     updatePeerRoute(ch.peerId);
     sendPresence(ch.peerId);
     sendFileIndex(ch.peerId);
+    sendChannelFileSummaries(ch.peerId);
     sendChannelSync(ch.peerId);
 
     auto qit = peerQueue_.find(ch.peerId);
@@ -1754,7 +2001,15 @@ void NetworkClient::handleApp(Channel& ch, const std::vector<uint8_t>& plain) {
     case Msg::FileIndexBegin: handleFileIndexBegin(ch); break;
     case Msg::FileIndex: handleFileIndex(ch, r); break;
     case Msg::FileIndexEnd: handleFileIndexEnd(ch, r); break;
+    case Msg::ChannelFileSummary: handleChannelFileSummary(ch, r); break;
+    case Msg::ChannelFileIndexReq: handleChannelFileIndexReq(ch, r); break;
+    case Msg::ChannelFileSearchReq: handleChannelFileSearchReq(ch, r); break;
+    case Msg::ChannelFileSearchRes: handleChannelFileSearchRes(ch, r); break;
+    case Msg::ChannelFileIndexBegin: handleChannelFileIndexBegin(ch, r); break;
+    case Msg::ChannelFileIndex: handleChannelFileIndex(ch, r); break;
+    case Msg::ChannelFileIndexEnd: handleChannelFileIndexEnd(ch, r); break;
     case Msg::FileRequest: handleFileRequest(ch, r); break;
+    case Msg::ChannelFileRequest: handleChannelFileRequest(ch, r); break;
     case Msg::FileBegin: handleFileBegin(ch, r); break;
     case Msg::FileChunk: handleFileChunk(ch, r); break;
     case Msg::FileEnd: handleFileEnd(ch, r); break;
@@ -1823,6 +2078,139 @@ void NetworkClient::handleFileIndexEnd(Channel& ch, Reader& r) {
     (void)total;
 }
 
+void NetworkClient::handleChannelFileSummary(Channel& ch, Reader& r) {
+    Key32 cid = readKey32(r);
+    uint32_t count = r.u32();
+    uint64_t bytes = r.u64();
+    uint64_t version = r.u64();
+    if (!r.ok()) return;
+    std::string id = idHexOf(cid);
+    std::lock_guard<std::mutex> lk(stateMu_);
+    NetPeer& p = ensurePeerLocked(ch.peerId);
+    auto& cf = p.channelFiles[id];
+    bool changed = !cf.haveSummary || cf.version != version || cf.count != count;
+    cf.haveSummary = true;
+    cf.count = count;
+    cf.bytes = bytes;
+    cf.version = version;
+    if (changed) {
+        cf.files.clear();
+        cf.haveIndex = false;
+    }
+}
+
+void NetworkClient::handleChannelFileIndexReq(Channel& ch, Reader& r) {
+    Key32 cid = readKey32(r);
+    if (!r.ok()) return;
+    std::string id = idHexOf(cid);
+    auto sit = channelShares_.find(id);
+    if (sit == channelShares_.end()) return;
+    {
+        std::lock_guard<std::mutex> lk(stateMu_);
+        auto* channel = findChannelLocked(id);
+        if (!channel || !channel->joined || !rosterHasMember(channel->roster,
+                                                             channelKeyFromHex(ch.peerId)))
+            return;
+    }
+    sendChannelFileIndex(ch.peerId, id);
+}
+
+void NetworkClient::handleChannelFileSearchReq(Channel& ch, Reader& r) {
+    Key32 cid = readKey32(r);
+    uint64_t searchId = r.u64();
+    std::string query = r.str();
+    if (!r.ok() || query.size() > 128) return;
+    std::string id = idHexOf(cid);
+    {
+        std::lock_guard<std::mutex> lk(stateMu_);
+        auto* channel = findChannelLocked(id);
+        if (!channel || !channel->joined ||
+            !rosterHasMember(channel->roster, channelKeyFromHex(ch.peerId)))
+            return;
+    }
+    auto sit = channelShares_.find(id);
+    std::vector<FileEntry> hits;
+    if (sit != channelShares_.end()) {
+        for (auto& f : sit->second.index.files) {
+            std::string hay = f.name + " " + f.folder;
+            if (!containsCaseInsensitive(hay, query)) continue;
+            hits.push_back(f);
+            if (hits.size() >= 25) break;
+        }
+    }
+    Writer w = message(Msg::ChannelFileSearchRes);
+    writeKey32(w, cid);
+    w.u64(searchId);
+    w.u16(uint16_t(hits.size()));
+    for (auto& f : hits) writeFileEntry(w, f);
+    sendOnChannel(ch, w.take());
+}
+
+void NetworkClient::handleChannelFileSearchRes(Channel& ch, Reader& r) {
+    Key32 cid = readKey32(r);
+    uint64_t searchId = r.u64();
+    uint16_t count = r.u16();
+    std::string id = idHexOf(cid);
+    std::vector<FileEntry> hits;
+    hits.reserve(count);
+    for (uint16_t i = 0; i < count; ++i) {
+        FileEntry f;
+        if (!readFileEntry(r, f)) break;
+        hits.push_back(std::move(f));
+    }
+    if (!r.ok()) return;
+    std::lock_guard<std::mutex> lk(stateMu_);
+    auto* channel = findChannelLocked(id);
+    if (!channel || channel->fileSearchId != searchId) return;
+    for (auto& f : hits) {
+        if (channel->fileSearchResults.size() >= 200) break;
+        ChannelFileHit hit;
+        hit.peerId = ch.peerId;
+        hit.file = std::move(f);
+        channel->fileSearchResults.push_back(std::move(hit));
+    }
+}
+
+void NetworkClient::handleChannelFileIndexBegin(Channel& ch, Reader& r) {
+    Key32 cid = readKey32(r);
+    if (!r.ok()) return;
+    std::string id = idHexOf(cid);
+    std::lock_guard<std::mutex> lk(stateMu_);
+    NetPeer& p = ensurePeerLocked(ch.peerId);
+    auto& cf = p.channelFiles[id];
+    cf.files.clear();
+    cf.haveIndex = false;
+}
+
+void NetworkClient::handleChannelFileIndex(Channel& ch, Reader& r) {
+    Key32 cid = readKey32(r);
+    uint16_t count = r.u16();
+    std::string id = idHexOf(cid);
+    std::vector<FileEntry> add;
+    add.reserve(count);
+    for (uint16_t i = 0; i < count; ++i) {
+        FileEntry f;
+        if (!readFileEntry(r, f)) break;
+        add.push_back(std::move(f));
+    }
+    std::lock_guard<std::mutex> lk(stateMu_);
+    NetPeer& p = ensurePeerLocked(ch.peerId);
+    auto& cf = p.channelFiles[id];
+    for (auto& f : add) {
+        if (cf.files.size() >= 200000) break;
+        cf.files.push_back(std::move(f));
+    }
+}
+
+void NetworkClient::handleChannelFileIndexEnd(Channel& ch, Reader& r) {
+    Key32 cid = readKey32(r);
+    if (!r.ok()) return;
+    std::string id = idHexOf(cid);
+    std::lock_guard<std::mutex> lk(stateMu_);
+    NetPeer& p = ensurePeerLocked(ch.peerId);
+    p.channelFiles[id].haveIndex = true;
+}
+
 void NetworkClient::sendPresence(const std::string& peerId) {
     Writer w = message(Msg::Presence);
     w.str(cfg_.nickname);
@@ -1830,6 +2218,9 @@ void NetworkClient::sendPresence(const std::string& peerId) {
 }
 
 void NetworkClient::sendFileIndex(const std::string& peerId) {
+    // Once channel-scoped sharing is configured, do not leak the legacy global
+    // share into every route.
+    if (!channelShares_.empty()) return;
     Channel* ch = nullptr;
     if (!channelForPeer(peerId, ch)) return;
     const std::vector<FileEntry>& entries = shared_.files;
@@ -1854,6 +2245,79 @@ void NetworkClient::sendFileIndex(const std::string& peerId) {
     sendOnChannel(*ch, end.take());
 }
 
+void NetworkClient::sendChannelFileSummaries(const std::string& peerId) {
+    std::vector<std::string> ids;
+    {
+        std::lock_guard<std::mutex> lk(stateMu_);
+        for (auto& [id, ch] : channelShares_) {
+            for (auto& c : state_.channels) {
+                if (!c.joined || channelIdHex(c.manifest.id) != id) continue;
+                if (rosterHasMember(c.roster, channelKeyFromHex(peerId))) ids.push_back(id);
+                break;
+            }
+        }
+    }
+    for (auto& id : ids) sendChannelFileSummary(peerId, id);
+}
+
+void NetworkClient::sendChannelFileSummary(const std::string& peerId,
+                                           const std::string& channelIdHex) {
+    Channel* ch = nullptr;
+    if (!channelForPeer(peerId, ch)) return;
+    auto sit = channelShares_.find(channelIdHex);
+    uint32_t count = sit == channelShares_.end() ? 0 : uint32_t(sit->second.index.files.size());
+    uint64_t bytes = sit == channelShares_.end() ? 0 : sit->second.index.totalBytes;
+    uint64_t version = sit == channelShares_.end() ? nowMs() : sit->second.index.lastScanMs;
+    Writer w = message(Msg::ChannelFileSummary);
+    writeKey32(w, channelKeyFromHex(channelIdHex));
+    w.u32(count);
+    w.u64(bytes);
+    w.u64(version);
+    sendOnChannel(*ch, w.take());
+}
+
+void NetworkClient::sendChannelFileIndex(const std::string& peerId,
+                                         const std::string& channelIdHex) {
+    Channel* ch = nullptr;
+    if (!channelForPeer(peerId, ch)) return;
+    Key32 cid = channelKeyFromHex(channelIdHex);
+    auto sit = channelShares_.find(channelIdHex);
+    if (sit == channelShares_.end()) {
+        Writer begin = message(Msg::ChannelFileIndexBegin);
+        writeKey32(begin, cid);
+        begin.u32(0);
+        if (!sendOnChannel(*ch, begin.take())) return;
+        Writer end = message(Msg::ChannelFileIndexEnd);
+        writeKey32(end, cid);
+        end.u32(0);
+        sendOnChannel(*ch, end.take());
+        return;
+    }
+    const auto& entries = sit->second.index.files;
+
+    Writer begin = message(Msg::ChannelFileIndexBegin);
+    writeKey32(begin, cid);
+    begin.u32(uint32_t(entries.size()));
+    if (!sendOnChannel(*ch, begin.take())) return;
+
+    constexpr size_t kBatch = 300;
+    size_t offset = 0;
+    while (offset < entries.size()) {
+        size_t n = std::min(kBatch, entries.size() - offset);
+        Writer batch = message(Msg::ChannelFileIndex);
+        writeKey32(batch, cid);
+        batch.u16(uint16_t(n));
+        for (size_t i = 0; i < n; ++i) writeFileEntry(batch, entries[offset + i]);
+        if (!sendOnChannel(*ch, batch.take())) return;
+        offset += n;
+    }
+
+    Writer end = message(Msg::ChannelFileIndexEnd);
+    writeKey32(end, cid);
+    end.u32(uint32_t(entries.size()));
+    sendOnChannel(*ch, end.take());
+}
+
 void NetworkClient::handleFileRequest(Channel& ch, Reader& r) {
     uint64_t wireId = r.u64();
     Key32 fileId = readKey32(r);
@@ -1867,13 +2331,18 @@ void NetworkClient::handleFileRequest(Channel& ch, Reader& r) {
         sendOnChannel(ch, w.take());
         return;
     }
+    beginUpload(ch, wireId, *entry, shared_.pathOf(*entry).string());
+}
+
+void NetworkClient::beginUpload(Channel& ch, uint64_t wireId, const FileEntry& entry,
+                                const std::string& path) {
     Upload up;
     up.peerId = ch.peerId;
     up.channelId = ch.id;
     up.wireId = wireId;
     up.uiId = nextTransferId_++;
-    up.path = shared_.pathOf(*entry).string();
-    up.size = entry->size;
+    up.path = path;
+    up.size = entry.size;
     up.hashing = true;
     crypto_generichash_init(&up.hash, nullptr, 0, crypto_generichash_BYTES);
     uploads_[{ch.peerId, wireId}] = up;
@@ -1883,12 +2352,12 @@ void NetworkClient::handleFileRequest(Channel& ch, Reader& r) {
         NetTransfer t;
         t.id = up.uiId;
         t.wireId = wireId;
-        t.fileName = entry->name;
-        t.folder = entry->folder;
+        t.fileName = entry.name;
+        t.folder = entry.folder;
         t.peerId = ch.peerId;
         auto pit = state_.peers.find(ch.peerId);
         t.peerName = pit != state_.peers.end() ? pit->second.nickname : shortId(ch.peerId);
-        t.size = entry->size;
+        t.size = entry.size;
         t.outgoing = true;
         t.active = true;
         t.startedMs = nowMs();
@@ -1903,15 +2372,40 @@ void NetworkClient::handleFileRequest(Channel& ch, Reader& r) {
 
     Writer w = message(Msg::FileBegin);
     w.u64(wireId);
-    writeKey32(w, entry->id);
-    w.u64(entry->size);
-    w.str(entry->folder);
-    w.str(entry->name);
+    writeKey32(w, entry.id);
+    w.u64(entry.size);
+    w.str(entry.folder);
+    w.str(entry.name);
     if (!sendOnChannel(ch, w.take())) {
         uploads_.erase({ch.peerId, wireId});
         failTransfer(up.uiId, "link lost during upload");
+    }
+}
+
+void NetworkClient::handleChannelFileRequest(Channel& ch, Reader& r) {
+    uint64_t wireId = r.u64();
+    Key32 cid = readKey32(r);
+    Key32 fileId = readKey32(r);
+    if (!r.ok()) return;
+    std::string channelId = idHexOf(cid);
+    std::string fileIdHex = idHexOf(fileId);
+    auto sit = channelShares_.find(channelId);
+    if (sit == channelShares_.end()) {
+        Writer w = message(Msg::FileError);
+        w.u64(wireId);
+        w.str("file not shared in this channel");
+        sendOnChannel(ch, w.take());
         return;
     }
+    const FileEntry* entry = sit->second.index.find(fileIdHex);
+    if (!entry) {
+        Writer w = message(Msg::FileError);
+        w.u64(wireId);
+        w.str("file not found in channel share");
+        sendOnChannel(ch, w.take());
+        return;
+    }
+    beginUpload(ch, wireId, *entry, sit->second.index.pathOf(*entry).string());
 }
 
 void NetworkClient::pumpUploads(uint64_t now) {

@@ -35,6 +35,10 @@ struct ClientConfig {
     bool forceRelay = false;
     bool webrtcOnly = false;  // disable TCP direct links (useful for NAT tests)
     std::string stunServer = "stun:stun.l.google.com:19302";
+    std::string turnServer = "turn:turn.rosewire.network:3478";
+    std::string turnUser;
+    std::string turnPass;
+    bool turnOnly = false; // force ICE relay (TURN) for NAT testing
     uint16_t rtcPortBegin = 0; // 0 = libdatachannel default
     uint16_t rtcPortEnd = 0;
     std::vector<std::string> noDirectNames; // disable direct links to these handles
@@ -58,6 +62,15 @@ struct NetPeer {
     int pingMs = 0;
     std::vector<FileEntry> files;
     bool haveIndex = false;
+    struct ChannelFiles {
+        std::vector<FileEntry> files;
+        bool haveIndex = false;
+        bool haveSummary = false;
+        uint32_t count = 0;
+        uint64_t bytes = 0;
+        uint64_t version = 0;
+    };
+    std::unordered_map<std::string, ChannelFiles> channelFiles;
     uint64_t lastSeen = 0;
     std::string color;
     std::string note;
@@ -79,6 +92,11 @@ struct ChatMessage {
     bool system = false;
 };
 
+struct ChannelFileHit {
+    std::string peerId;
+    FileEntry file;
+};
+
 struct ChannelState {
     ChannelManifest manifest;
     ChannelRoster roster;       // private: signed; public: best-effort members
@@ -88,6 +106,10 @@ struct ChannelState {
     uint32_t unread = 0;
     uint64_t lastRead = 0;
     std::vector<ChatMessage> messages;
+    std::vector<ChannelFileHit> fileSearchResults;
+    std::string fileSearchQuery;
+    uint64_t fileSearchId = 0;
+    uint64_t fileSearchStarted = 0;
 };
 
 struct ChannelJoinRequestInfo {
@@ -137,6 +159,7 @@ struct NetState {
     std::vector<ChannelState> channels;
     std::vector<ChannelManifest> directory;
     std::vector<ChannelJoinRequestInfo> joinRequests;
+    std::map<std::string, std::string> channelShareRoots;
     std::string lastInviteCode;
     std::string lastInviteChannel;
     std::vector<NetTransfer> transfers;
@@ -176,6 +199,12 @@ public:
     void requestChannelDirectory();
 
     void requestFile(const std::string& peerId, const std::string& fileIdHex);
+    void requestChannelFile(const std::string& peerId, const std::string& channelIdHex,
+                            const std::string& fileIdHex);
+    void requestChannelFiles(const std::string& channelIdHex);
+    void searchChannelFiles(const std::string& channelIdHex, const std::string& query);
+    void setChannelShare(const std::string& channelIdHex, const std::string& root);
+    void rescanChannelShare(const std::string& channelIdHex);
     void setNickname(const std::string& nickname);
     void rescan();
     void setForceRelay(bool enabled);
@@ -267,6 +296,9 @@ private:
         FrameParser parser;             // reassembles the framed WebRTC stream
         std::vector<uint8_t> out;       // framed bytes waiting to be sent
         size_t outBytes = 0;
+        uint64_t rateWindowStart = 0;
+        size_t rateBytes = 0;
+        bool relayed = false;
     };
 
     struct RtcEvent {
@@ -279,6 +311,11 @@ private:
         int state = 0;
         std::shared_ptr<rtc::DataChannel> dc;
         std::vector<uint8_t> data;
+    };
+
+    struct ChannelShare {
+        std::string root;
+        SharedIndex index;
     };
 
     struct Download {
@@ -358,12 +395,25 @@ private:
     void handleFileIndex(Channel& ch, Reader& r);
     void handleFileIndexEnd(Channel& ch, Reader& r);
     void handleFileRequest(Channel& ch, Reader& r);
+    void beginUpload(Channel& ch, uint64_t wireId, const FileEntry& entry,
+                     const std::string& path);
     void handleFileBegin(Channel& ch, Reader& r);
     void handleFileChunk(Channel& ch, Reader& r);
     void handleFileEnd(Channel& ch, Reader& r);
     void handleFileError(Channel& ch, Reader& r);
+    void handleChannelFileSummary(Channel& ch, Reader& r);
+    void handleChannelFileIndexBegin(Channel& ch, Reader& r);
+    void handleChannelFileIndex(Channel& ch, Reader& r);
+    void handleChannelFileIndexEnd(Channel& ch, Reader& r);
+    void handleChannelFileIndexReq(Channel& ch, Reader& r);
+    void handleChannelFileSearchReq(Channel& ch, Reader& r);
+    void handleChannelFileSearchRes(Channel& ch, Reader& r);
+    void handleChannelFileRequest(Channel& ch, Reader& r);
     void handlePresence(Channel& ch, Reader& r);
     void sendFileIndex(const std::string& peerId);
+    void sendChannelFileSummaries(const std::string& peerId);
+    void sendChannelFileSummary(const std::string& peerId, const std::string& channelIdHex);
+    void sendChannelFileIndex(const std::string& peerId, const std::string& channelIdHex);
     void sendPresence(const std::string& peerId);
     void pumpUploads(uint64_t now);
     void pumpPings(uint64_t now);
@@ -371,6 +421,8 @@ private:
     // ---- channels --------------------------------------------------------
     void loadChannelStore();
     void saveChannelStore();
+    void loadChannelShares();
+    void saveChannelShares();
     void ensureBuiltinChannel();
     ChannelState* findChannelLocked(const std::string& idHex);
     bool isChannelAdminLocked(const ChannelState& ch) const;
@@ -450,6 +502,8 @@ private:
     ClientConfig cfg_;
     Identity identity_;
     SharedIndex shared_;
+    std::map<std::string, ChannelShare> channelShares_;
+    std::string channelSharesPath_;
     NetState state_;
     std::mutex stateMu_;
 
@@ -498,8 +552,6 @@ private:
     std::unordered_map<std::string, std::vector<std::pair<std::string, std::string>>>
         rtcPendingCandidates_;
     std::unordered_set<int> rtcSendFailed_;
-    uint64_t rtcRateWindowStart_ = 0;
-    size_t rtcRateBytes_ = 0;
 
     std::mutex cmdMu_;
     struct Command {
@@ -516,6 +568,11 @@ private:
             RejectJoin,
             Directory,
             RequestFile,
+            RequestChannelFile,
+            RequestChannelFiles,
+            SearchChannelFiles,
+            SetChannelShare,
+            RescanChannelShare,
             Nick,
             Rescan,
             ForceRelay,
@@ -530,6 +587,7 @@ private:
 
     uint64_t nextTransferId_ = 1;
     uint64_t nextChannelId_ = 1;
+    uint64_t nextFileSearchId_ = 1;
     uint64_t bootstrapRetryAt_ = 0;
     int bootstrapAttempts_ = 0;
     uint64_t lastPeerListRefresh_ = 0;

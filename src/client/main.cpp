@@ -37,6 +37,10 @@ void usage(const char* argv0) {
         "  --relay-only             Disable direct links; route through relays\n"
         "  --webrtc-only            Disable TCP direct links; use ICE/STUN direct links\n"
         "  --stun <url|none>        STUN server for WebRTC (default public STUN)\n"
+        "  --turn <url>             TURN server, e.g. turn:turn.rosewire.network:3478\n"
+        "  --turn-user <user>       TURN credential username\n"
+        "  --turn-pass <pass>       TURN credential password\n"
+        "  --turn-only              Force WebRTC through TURN (NAT test mode)\n"
         "  --rtc-ports <a-b>        WebRTC UDP port range (for firewalled hosts)\n"
         "  --no-direct <handle>     Never link directly to this handle (repeatable)\n"
         "  --windowed               Do not start maximized\n"
@@ -87,6 +91,10 @@ int main(int argc, char** argv) {
     bool classic = false;
     bool maximized = true;
 
+    if (const char* v = getenv("ROSEWIRE_TURN_URL"); v && *v) cfg.turnServer = v;
+    if (const char* v = getenv("ROSEWIRE_TURN_USER"); v && *v) cfg.turnUser = v;
+    if (const char* v = getenv("ROSEWIRE_TURN_PASS"); v && *v) cfg.turnPass = v;
+
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&](std::string& out) -> bool {
@@ -104,6 +112,10 @@ int main(int argc, char** argv) {
         else if (a == "--relay-only") { cfg.forceRelay = true; }
         else if (a == "--webrtc-only") { cfg.webrtcOnly = true; }
         else if (a == "--stun") { if (!next(cfg.stunServer)) { usage(argv[0]); return 2; } }
+        else if (a == "--turn") { if (!next(cfg.turnServer)) { usage(argv[0]); return 2; } }
+        else if (a == "--turn-user") { if (!next(cfg.turnUser)) { usage(argv[0]); return 2; } }
+        else if (a == "--turn-pass") { if (!next(cfg.turnPass)) { usage(argv[0]); return 2; } }
+        else if (a == "--turn-only") { cfg.turnOnly = true; cfg.webrtcOnly = true; }
         else if (a == "--rtc-ports") {
             if (!next(v)) { usage(argv[0]); return 2; }
             auto dash = v.find('-');

@@ -25,6 +25,10 @@ void usage(const char* argv0) {
         "  --downloads <dir>      download directory\n"
         "  --config <dir>         identity/config directory\n"
         "  --stun <url|none>      STUN server (default stun:stun.l.google.com:19302)\n"
+        "  --turn <url>           TURN server, e.g. turn:turn.rosewire.network:3478\n"
+        "  --turn-user <user>     TURN credential username\n"
+        "  --turn-pass <pass>     TURN credential password\n"
+        "  --turn-only            Force WebRTC through TURN (NAT test mode)\n"
         "  --rtc-ports <a-b>      WebRTC UDP port range (for firewalled hosts)\n"
         "  --webrtc-only          disable TCP direct links (test ICE only)\n"
         "  --relay-only           disable all direct links\n"
@@ -59,6 +63,10 @@ int main(int argc, char** argv) {
     int seconds = 0;
     bool json = false;
 
+    if (const char* v = getenv("ROSEWIRE_TURN_URL"); v && *v) cfg.turnServer = v;
+    if (const char* v = getenv("ROSEWIRE_TURN_USER"); v && *v) cfg.turnUser = v;
+    if (const char* v = getenv("ROSEWIRE_TURN_PASS"); v && *v) cfg.turnPass = v;
+
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&](std::string& out) -> bool {
@@ -73,6 +81,10 @@ int main(int argc, char** argv) {
         else if (a == "--downloads") { if (!next(cfg.downloadDir)) { usage(argv[0]); return 2; } cfg.downloadDir = expandHome(cfg.downloadDir); }
         else if (a == "--config") { if (!next(cfg.configDir)) { usage(argv[0]); return 2; } cfg.configDir = expandHome(cfg.configDir); }
         else if (a == "--stun") { if (!next(cfg.stunServer)) { usage(argv[0]); return 2; } }
+        else if (a == "--turn") { if (!next(cfg.turnServer)) { usage(argv[0]); return 2; } }
+        else if (a == "--turn-user") { if (!next(cfg.turnUser)) { usage(argv[0]); return 2; } }
+        else if (a == "--turn-pass") { if (!next(cfg.turnPass)) { usage(argv[0]); return 2; } }
+        else if (a == "--turn-only") { cfg.turnOnly = true; cfg.webrtcOnly = true; }
         else if (a == "--rtc-ports") {
             if (!next(v)) { usage(argv[0]); return 2; }
             auto dash = v.find('-');
@@ -127,9 +139,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "start failed: %s\n", err.c_str());
         return 1;
     }
-    logInfo("headless peer @%s online, bootstrap %s:%u, stun %s", cfg.nickname.c_str(),
+    logInfo("headless peer @%s online, bootstrap %s:%u, stun %s, turn %s", cfg.nickname.c_str(),
             cfg.bootstrapHost.c_str(), unsigned(cfg.bootstrapPort),
-            cfg.stunServer.empty() ? "none" : cfg.stunServer.c_str());
+            cfg.stunServer.empty() ? "none" : cfg.stunServer.c_str(),
+            cfg.turnUser.empty() ? "disabled" : cfg.turnServer.c_str());
     if (!createPublic.empty()) net.createChannel(createPublic, "headless", false);
     if (!createPrivate.empty()) net.createChannel(createPrivate, "headless", true);
     if (!importCode.empty()) net.importInviteCode(importCode);
