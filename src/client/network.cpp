@@ -252,6 +252,16 @@ void NetworkClient::activateChannel(const std::string& channelIdHex) {
     if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
 }
 
+void NetworkClient::sendDirectMessage(const std::string& peerIdHex, const std::string& text) {
+    std::lock_guard<std::mutex> lk(cmdMu_);
+    Command c;
+    c.type = Command::DirectChat;
+    c.a = peerIdHex;
+    c.b = text;
+    commands_.push_back(std::move(c));
+    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+}
+
 void NetworkClient::sendChannelChat(const std::string& channelIdHex, const std::string& text,
                                     const std::string& fileFolder, const std::string& fileName,
                                     const std::string& fileOwnerId,
@@ -581,6 +591,30 @@ void NetworkClient::drainCommands() {
         case Command::ChannelChat:
             doSendChannelChat(cmd.a, cmd.b, cmd.c, cmd.d, cmd.e, cmd.f);
             break;
+        case Command::DirectChat: {
+            std::string text = cmd.b.substr(0, 4096);
+            if (text.empty() || cmd.a == identity_.idHex()) break;
+            DirectMessage m;
+            m.id = randomHex(8);
+            m.peerId = cmd.a;
+            m.senderId = identity_.idHex();
+            m.senderName = cfg_.nickname;
+            m.text = text;
+            m.ts = nowMs();
+            m.outgoing = true;
+            {
+                std::lock_guard<std::mutex> lk(stateMu_);
+                auto& list = state_.directMessages[cmd.a];
+                list.push_back(m);
+                if (list.size() > 1000) list.erase(list.begin(), list.begin() + (list.size() - 1000));
+            }
+            Writer w = message(Msg::DirectChat);
+            w.str(m.id);
+            w.u64(m.ts);
+            w.str(m.text);
+            sendToPeer(cmd.a, w.take());
+            break;
+        }
         case Command::CreateChannel:
             doCreateChannel(cmd.a, cmd.b, cmd.flag);
             break;
@@ -2707,6 +2741,7 @@ void NetworkClient::handleApp(Channel& ch, const std::vector<uint8_t>& plain) {
     if (!r.ok()) return;
     switch (Msg(type)) {
     case Msg::ChannelChat: handleChannelChat(ch, r); break;
+    case Msg::DirectChat: handleDirectChat(ch, r); break;
     case Msg::ChannelPresence: handleChannelPresence(ch, r); break;
     case Msg::ChannelMembers: handleChannelMembers(ch, r); break;
     case Msg::ChannelRoster: handleChannelRoster(ch, r); break;

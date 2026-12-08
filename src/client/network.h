@@ -93,6 +93,16 @@ struct NetPeer {
     std::string signaling;
 };
 
+struct DirectMessage {
+    std::string id;
+    std::string peerId;
+    std::string senderId;
+    std::string senderName;
+    std::string text;
+    uint64_t ts = 0;
+    bool outgoing = false;
+};
+
 struct ChatMessage {
     std::string id;
     std::string channelId;
@@ -192,6 +202,10 @@ struct NetState {
     std::vector<ChannelManifest> directory;
     std::vector<ChannelJoinRequestInfo> joinRequests;
     std::map<std::string, std::string> channelShareRoots;
+    std::map<std::string, std::vector<DirectMessage>> directMessages;
+    std::map<std::string, uint32_t> directUnread;
+    uint64_t directNotifySeq = 0;
+    std::string lastDirectPeer;
     std::map<std::string, size_t> meshPeerCounts;
     std::string lastInviteCode;
     std::string lastInviteChannel;
@@ -220,6 +234,7 @@ public:
     void joinPublicChannel(const std::string& channelIdHex);
     void leaveChannel(const std::string& channelIdHex);
     void activateChannel(const std::string& channelIdHex);
+    void sendDirectMessage(const std::string& peerIdHex, const std::string& text);
     void sendChannelChat(const std::string& channelIdHex, const std::string& text,
                          const std::string& fileFolder = {}, const std::string& fileName = {},
                          const std::string& fileOwnerId = {},
@@ -513,6 +528,7 @@ private:
     void handleChannelJoinRequest(Channel& conn, Reader& r);
     void handleChannelJoinReject(Channel& conn, Reader& r);
     void handleChannelChat(Channel& conn, Reader& r);
+    void handleDirectChat(Channel& conn, Reader& r);
     void handleChannelLeave(Channel& conn, Reader& r);
     void handleChannelRemoved(Channel& conn, Reader& r);
     void doCreateChannel(const std::string& name, const std::string& topic, bool isPrivate);
@@ -634,6 +650,7 @@ private:
     struct Command {
         enum Type {
             ChannelChat,
+            DirectChat,
             CreateChannel,
             JoinPublic,
             LeaveChannel,

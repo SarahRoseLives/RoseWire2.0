@@ -36,6 +36,7 @@ private:
     void drawChat(NetState& st, ChannelState& channel);
     void drawSearch(NetState& st, ChannelState& channel);
     void drawPeerBrowser(NetState& st);
+    void drawDirectChat(NetState& st, const std::string& peerId);
     void drawTransfers(NetState& st);
     void drawMetrics(NetState& st);
     void drawToasts();
@@ -96,6 +97,11 @@ private:
     std::string accountLabel_;
     std::string selectedChannel_;
     std::string selectedPeer_;
+    std::string dmPeer_;
+    bool showDm_ = false;
+    bool dmRefocus_ = false;
+    uint64_t lastDirectNotifySeq_ = 0;
+    char dmInput_[4096] = {0};
     std::string requestedFilesChannel_;
     uint64_t requestedFilesAt_ = 0;
     uint64_t searchChangedAt_ = 0;

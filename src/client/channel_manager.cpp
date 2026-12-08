@@ -1559,6 +1559,30 @@ void NetworkClient::handleChannelJoinReject(Channel& /*conn*/, Reader& r) {
     pushToast("Join request rejected: " + reason);
 }
 
+void NetworkClient::handleDirectChat(Channel& conn, Reader& r) {
+    std::string id = r.str();
+    uint64_t ts = r.u64();
+    std::string text = r.str();
+    if (!r.ok() || id.empty() || text.empty() || text.size() > 8192) return;
+    std::lock_guard<std::mutex> lk(stateMu_);
+    auto& list = state_.directMessages[conn.peerId];
+    for (auto& m : list)
+        if (m.id == id && m.senderId == conn.peerId) return;
+    DirectMessage m;
+    m.id = id;
+    m.peerId = conn.peerId;
+    m.senderId = conn.peerId;
+    m.senderName = conn.nickname;
+    m.text = text;
+    m.ts = ts ? ts : nowMs();
+    m.outgoing = false;
+    list.push_back(std::move(m));
+    if (list.size() > 1000) list.erase(list.begin(), list.begin() + (list.size() - 1000));
+    state_.directUnread[conn.peerId]++;
+    state_.directNotifySeq++;
+    state_.lastDirectPeer = conn.peerId;
+}
+
 void NetworkClient::handleChannelChat(Channel& conn, Reader& r) {
     Key32 id = readKey32(r);
     if (!r.ok()) return;

@@ -79,6 +79,9 @@ enum class Msg : uint16_t {
     ChannelFileSearchReq = 106,
     ChannelFileSearchRes = 107,
 
+    // Direct peer-to-peer messages, carried over a secure pairwise link.
+    DirectChat = 110,
+
     // Gossip mesh chat and bootstrap-assisted presence.
     MeshChat = 120,
     MeshPresence = 130,

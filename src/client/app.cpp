@@ -12,11 +12,14 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <map>
 #include <set>
+
+#include <unistd.h>
 
 namespace rw {
 namespace {
@@ -81,6 +84,27 @@ bool peerInChannel(const ChannelState& ch, const std::string& peerId) {
 
 bool peerOnline(const NetPeer& p) { return p.online || p.route != RouteKind::Offline; }
 
+void playDmSound() {
+    const char* sound = "/usr/share/sounds/freedesktop/stereo/message.oga";
+    if (access(sound, R_OK) == 0 && access("/usr/bin/paplay", X_OK) == 0) {
+        std::system("paplay /usr/share/sounds/freedesktop/stereo/message.oga >/dev/null 2>&1 &");
+    } else {
+        std::system("canberra-gtk-play -i message >/dev/null 2>&1 &");
+    }
+}
+
+void showDmDesktopNotification(const std::string& label) {
+    if (!getenv("DISPLAY") && !getenv("WAYLAND_DISPLAY")) return;
+    std::string safe;
+    for (char c : label) {
+        unsigned char u = static_cast<unsigned char>(c);
+        if (std::isalnum(u) || c == '@' || c == '_' || c == '-' || c == '.' || c == ' ')
+            safe.push_back(c);
+    }
+    std::string cmd = "notify-send -a RoseWire 'RoseWire' 'New direct message from " + safe +
+                      "' >/dev/null 2>&1 &";
+    std::system(cmd.c_str());
+}
 
 } // namespace
 
@@ -133,6 +157,18 @@ void App::draw() {
     std::lock_guard<std::mutex> lk(net_.mutex());
     NetState& st = net_.state();
     collectToasts(st);
+
+    if (st.directNotifySeq != lastDirectNotifySeq_) {
+        lastDirectNotifySeq_ = st.directNotifySeq;
+        bool focused = window_ && glfwGetWindowAttrib(window_, GLFW_FOCUSED);
+        bool active = showDm_ && dmPeer_ == st.lastDirectPeer && focused;
+        if (!active && !st.lastDirectPeer.empty()) {
+            std::string label = peerLabel(st, st.lastDirectPeer);
+            appToast(st, "New direct message from " + label);
+            playDmSound();
+            showDmDesktopNotification(label);
+        }
+    }
 
     if (!accountBound() && ImGui::IsKeyPressed(ImGuiKey_F2, false) && !editingNick_) {
         editingNick_ = true;
@@ -388,6 +424,7 @@ void App::drawLeftPanel(NetState& st) {
                 selectedChannel_ = id;
                 ch.unread = 0;
                 searchBuf_[0] = 0;
+                showDm_ = false;
             }
             if (ImGui::IsItemHovered()) {
                 ImGui::SetTooltip("%s\nid: %s\nmembers: %zu%s", ch.manifest.topic.c_str(),
@@ -433,7 +470,15 @@ void App::drawLeftPanel(NetState& st) {
             bool sel = selectedPeer_ == id;
             ImGui::PushStyleColor(ImGuiCol_Text, hexColor(p.color));
             std::string label = "● @" + truncate(p.nickname, 18);
-            if (ImGui::Selectable(label.c_str(), sel)) selectedPeer_ = id;
+            auto unreadIt = st.directUnread.find(id);
+            if (unreadIt != st.directUnread.end() && unreadIt->second > 0)
+                label += " (" + std::to_string(unreadIt->second) + ")";
+            if (ImGui::Selectable(label.c_str(), sel)) {
+                selectedPeer_ = id;
+                dmPeer_ = id;
+                showDm_ = true;
+                st.directUnread.erase(id);
+            }
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("@%s", p.nickname.c_str());
             ImGui::PopStyleColor();
             ImGui::SameLine(ImGui::GetWindowWidth() - 84.0f);
@@ -467,6 +512,15 @@ void App::drawLeftPanel(NetState& st) {
 
 void App::drawCenterPanel(NetState& st) {
     ImGui::Begin("Channel");
+    if (showDm_ && !dmPeer_.empty()) {
+        if (ImGui::Button("< Back to channel")) showDm_ = false;
+        ImGui::SameLine();
+        ImGui::TextDisabled("Direct message");
+        ImGui::Separator();
+        drawDirectChat(st, dmPeer_);
+        ImGui::End();
+        return;
+    }
     ChannelState* channel = selectedChannel(st);
     if (!channel) {
         ImGui::TextDisabled("No channel selected.");
@@ -556,6 +610,69 @@ void App::drawCenterPanel(NetState& st) {
         ImGui::EndTabBar();
     }
     ImGui::End();
+}
+
+void App::drawDirectChat(NetState& st, const std::string& peerId) {
+    st.directUnread.erase(peerId);
+    NetPeer* peer = nullptr;
+    auto pit = st.peers.find(peerId);
+    if (pit != st.peers.end()) peer = &pit->second;
+    ImGui::TextColored(peer ? hexColor(peer->color) : ImVec4(0.9f, 0.8f, 0.9f, 1.0f),
+                       "%s", peerLabel(st, peerId).c_str());
+    ImGui::SameLine();
+    if (peer && peerOnline(*peer))
+        ImGui::TextColored(routeColor(peer->route), "[%s]", routeTag(peer->route));
+    else
+        ImGui::TextDisabled("[offline / queued]");
+    ImGui::Separator();
+
+    float footer = ImGui::GetFrameHeightWithSpacing() + 6.0f;
+    ImGui::BeginChild("##dmscroll", ImVec2(0, -footer), false,
+                      ImGuiWindowFlags_HorizontalScrollbar);
+    auto mit = st.directMessages.find(peerId);
+    if (mit == st.directMessages.end() || mit->second.empty()) {
+        ImGui::TextDisabled("No direct messages yet.");
+    } else {
+        for (auto& m : mit->second) {
+            std::string ts;
+            {
+                time_t t = time_t(m.ts / 1000);
+                struct tm tmv;
+                localtime_r(&t, &tmv);
+                char buf[8];
+                std::strftime(buf, sizeof buf, "%H:%M", &tmv);
+                ts = buf;
+            }
+            ImGui::TextDisabled("[%s]", ts.c_str());
+            ImGui::SameLine();
+            ImGui::TextColored(m.outgoing ? hexColor("#55d68a") : hexColor("#7dd3fc"),
+                               "%s", (m.outgoing ? "<you>" : ("<@" + m.senderName + ">").c_str()));
+            ImGui::SameLine();
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextWrapped("%s", m.text.c_str());
+            ImGui::PopTextWrapPos();
+        }
+        if (ImGui::GetScrollMaxY() <= 0.0f ||
+            ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 12.0f)
+            ImGui::SetScrollHereY(1.0f);
+    }
+    ImGui::EndChild();
+    ImGui::Separator();
+    if (dmRefocus_) {
+        ImGui::SetKeyboardFocusHere();
+        dmRefocus_ = false;
+    }
+    ImGui::SetNextItemWidth(-84.0f);
+    bool submit = ImGui::InputTextWithHint("##dminput", "Direct message...", dmInput_,
+                                           sizeof dmInput_,
+                                           ImGuiInputTextFlags_EnterReturnsTrue);
+    ImGui::SameLine();
+    submit = ImGui::Button("Send") || submit;
+    if (submit && dmInput_[0] != 0) {
+        net_.sendDirectMessage(peerId, dmInput_);
+        dmInput_[0] = 0;
+        dmRefocus_ = true;
+    }
 }
 
 void App::drawChat(NetState& st, ChannelState& channel) {
@@ -833,6 +950,13 @@ void App::drawPeerBrowser(NetState& st) {
     uint64_t total = 0;
     if (channelEntries) for (auto& f : *channelEntries) total += f.size;
     ImGui::TextColored(hexColor(peer.color), "@%s", peer.nickname.c_str());
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Message")) {
+        dmPeer_ = peer.id;
+        selectedPeer_ = peer.id;
+        showDm_ = true;
+        st.directUnread.erase(peer.id);
+    }
     ImGui::SameLine();
     ImGui::TextColored(routeColor(peer.route), "[%s%s] %s", routeLabel(peer.route),
                        peer.webrtc ? " · RTC" : "",

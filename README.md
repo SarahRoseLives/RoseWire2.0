@@ -43,6 +43,9 @@ servers, testing, and NAT/load experiments.
 - Pinned `#RoseWire` channel: **not auto-joined**; join and leave explicitly.
 - Per-channel file shares, on-demand channel indexes, channel-scoped search and
   peer browsing, chunk/whole-file BLAKE2b verification.
+- Direct peer messages from the peer list, carried over the existing pairwise
+  E2E secure link. New DMs show an in-app unread badge, toast, desktop
+  notification, and message sound.
 - Server-authoritative hosted-room promotion for account-bound public channels
   at 30 active users, with versioned room state, membership snapshots, epoch
   key rotation, WebSocket ciphertext fan-out, and visible transition messages.
@@ -190,6 +193,11 @@ Use `--help` for all client and headless options.
 `#RoseWire` is pinned at the top but is not auto-joined. Public channels are
 discoverable through the bootstrap; private channels use admin invites or
 invite codes.
+
+Clicking a peer in the peer list switches the center chat to a direct message
+with that peer. Use **Back to channel** or click a channel to return. Incoming
+DMs are marked unread and produce a visible and audible notification. Direct
+messages use the pairwise E2E link and are separate from channel chat.
 
 Channel files are scoped per channel and per user. Open **Channel Settings** to
 choose a share folder for the current channel, then use the channel's

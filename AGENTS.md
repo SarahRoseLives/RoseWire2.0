@@ -56,8 +56,8 @@ cmake --build build --target rosewire-bootstrap rosewire-headless
 ctest --test-dir build --output-on-failure
 ```
 
-Current C++ suite (8 tests): `selftest`, `nettest`, `relaytest`, `channeltest`,
-`bigfiletest`, `channelsharetest`, `meshtest`, `automeshtest`.
+Current C++ suite (9 tests): `selftest`, `nettest`, `relaytest`, `channeltest`,
+`bigfiletest`, `channelsharetest`, `meshtest`, `automeshtest`, `dmtest`.
 
 Control-service tests:
 
@@ -150,6 +150,11 @@ reports delivery, latency percentiles, and RSS.
   are not identity changes.
 - **Sessions**: ephemeral X25519 + Ed25519-signed HELLO, per-direction
   XSalsa20-Poly1305 keys. Relays/TURN see ciphertext.
+- **Direct messages**: clicking a peer switches the center chat to that DM and
+  sends `DirectChat` over the same pairwise secure link. Incoming DMs increment
+  an unread badge, show an in-app toast, and trigger a desktop notification and
+  message sound when not actively viewing the conversation. DMs are session-only
+  and separate from channel chat.
 - **Channels**: signed manifests; public directory on bootstrap; private rooms
   use signed rosters and invite codes. `#RoseWire` is pinned but **not
   auto-joined**; it can be joined/left.
