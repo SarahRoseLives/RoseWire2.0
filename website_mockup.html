@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RoseWire — peer-to-peer chat and file sharing</title>
+<meta name="description" content="RoseWire is an early-alpha, Linux-first peer-to-peer chat and file-sharing client with encrypted direct transfers and server-hosted large rooms.">
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #100d14;
+    --panel: #19151f;
+    --panel-2: #211b29;
+    --text: #f1ecf4;
+    --muted: #a39aab;
+    --line: #352d3e;
+    --rose: #e76f91;
+    --rose-soft: #3a1f2b;
+    --green: #79d7a0;
+    --amber: #f1bd6a;
+    --red: #f0808b;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: radial-gradient(900px 500px at 70% -10%, #2a1822 0, transparent 60%), var(--bg);
+    color: var(--text);
+    font: 16px/1.6 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  a { color: var(--rose); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+  header {
+    border-bottom: 1px solid var(--line);
+    background: rgba(16,13,20,.9);
+    position: sticky; top: 0; z-index: 2;
+    backdrop-filter: blur(12px);
+  }
+  .nav { display: flex; align-items: center; gap: 16px; padding: 16px 0; }
+  .brand { font-weight: 800; letter-spacing: -.02em; color: var(--rose); font-size: 18px; }
+  .nav .spacer { flex: 1; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+    border: 1px solid var(--line); border-radius: 999px; color: var(--muted);
+    font-size: 12px; letter-spacing: .04em; text-transform: uppercase;
+  }
+  .badge::before { content:""; width: 7px; height: 7px; border-radius: 50%; background: var(--amber); }
+  main { padding: 72px 0 48px; }
+  .hero { max-width: 820px; }
+  .kicker { color: var(--rose); font: 600 13px/1.2 ui-monospace, monospace; letter-spacing: .12em; text-transform: uppercase; }
+  h1 { margin: 14px 0 18px; font-size: clamp(38px, 6vw, 68px); line-height: 1.02; letter-spacing: -.045em; }
+  h1 span { color: var(--rose); }
+  .lede { color: #cfc6d5; font-size: clamp(17px, 2.2vw, 21px); line-height: 1.55; max-width: 760px; }
+  .notice {
+    margin-top: 32px; padding: 18px 20px; border: 1px solid #624055;
+    background: linear-gradient(110deg, #2b1722, #1d1721); border-radius: 12px;
+    color: #f0dce4;
+  }
+  .notice strong { color: var(--rose); }
+  .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; margin-top: 28px; }
+  .card {
+    padding: 24px; border: 1px solid var(--line); border-radius: 14px;
+    background: linear-gradient(180deg, var(--panel-2), var(--panel));
+  }
+  .card h2 { margin: 0 0 10px; font-size: 18px; letter-spacing: -.01em; }
+  .card p { margin: 0; color: var(--muted); }
+  .card p + p { margin-top: 12px; }
+  section { margin-top: 72px; }
+  .section-title { display: flex; align-items: baseline; gap: 12px; margin-bottom: 18px; }
+  .section-title h2 { margin: 0; font-size: 25px; letter-spacing: -.02em; }
+  .section-title span { color: var(--muted); font-size: 13px; }
+  .status-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+  .status-list { margin: 0; padding: 0; list-style: none; }
+  .status-list li { position: relative; padding: 10px 0 10px 27px; border-bottom: 1px solid var(--line); color: #d8d0dd; }
+  .status-list li:last-child { border-bottom: 0; }
+  .status-list li::before { position: absolute; left: 0; top: 10px; font-weight: 800; }
+  .yes li::before { content: "✓"; color: var(--green); }
+  .no li::before { content: "—"; color: var(--red); }
+  .flow { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+  .step { padding: 18px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); }
+  .step .num { color: var(--rose); font: 700 12px/1 ui-monospace, monospace; letter-spacing: .08em; }
+  .step h3 { margin: 10px 0 6px; font-size: 16px; }
+  .step p { margin: 0; color: var(--muted); font-size: 14px; }
+  .privacy { border-left: 2px solid var(--rose); padding-left: 20px; color: #d4ccd9; }
+  .privacy p { margin: 0 0 12px; }
+  .privacy p:last-child { margin-bottom: 0; }
+  .no-download { display: flex; gap: 18px; align-items: flex-start; justify-content: space-between; padding: 24px; border: 1px solid var(--line); border-radius: 14px; background: var(--panel); }
+  .no-download h2 { margin: 0 0 8px; font-size: 20px; }
+  .no-download p { margin: 0; color: var(--muted); max-width: 720px; }
+  .pill { flex: none; color: var(--amber); border: 1px solid #6b4d2f; background: #2b2117; padding: 6px 10px; border-radius: 999px; font: 600 12px/1.2 ui-monospace, monospace; }
+  footer { border-top: 1px solid var(--line); margin-top: 72px; padding: 26px 0 40px; color: var(--muted); font-size: 13px; }
+  .footer-row { display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; }
+  .screenshot { margin: 36px 0 0; }
+  .screenshot a { display: block; border-radius: 14px; overflow: hidden; border: 1px solid var(--line); box-shadow: 0 28px 80px rgba(0,0,0,.35); }
+  .screenshot img { display: block; width: 100%; height: auto; }
+  .screenshot figcaption { margin-top: 10px; color: var(--muted); font-size: 13px; }
+  @media (max-width: 760px) {
+    main { padding-top: 48px; }
+    .grid, .status-grid, .flow { grid-template-columns: 1fr; }
+    .no-download { flex-direction: column; }
+    .nav { flex-wrap: wrap; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap nav">
+    <div class="brand">RoseWire</div>
+    <span class="badge">early alpha</span>
+    <div class="spacer"></div>
+    <span class="mono" style="color:var(--muted);font-size:13px">peer-to-peer chat &amp; files</span>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="hero" style="margin-top:0">
+    <div class="kicker">RoseWire 2.0</div>
+    <h1>Small rooms direct.<br><span>Large rooms hosted.</span></h1>
+    <p class="lede">
+      RoseWire is a Linux-first, peer-to-peer chat and file-sharing client.
+      Files move directly between peers. Public rooms switch to a hosted relay
+      when they get busy, so conversations can keep growing without turning into
+      an unmoderated mesh.
+    </p>
+    <div class="notice">
+      <strong>No public download yet.</strong> RoseWire is still an early alpha
+      and is being tested on a small internal network. There is no installer,
+      release binary, or sign-up link on this page.
+    </div>
+  </section>
+
+  <figure class="screenshot">
+    <a href="/screenshot.png" target="_blank" rel="noopener">
+      <img src="/screenshot.png" alt="RoseWire development client showing channels, chat, peer file browser, and transfers" loading="lazy">
+    </a>
+    <figcaption>Development build screenshot. The interface and feature set are still changing; this is not a public release.</figcaption>
+  </figure>
+
+  <div class="grid">
+    <div class="card">
+      <h2>What it is</h2>
+      <p>
+        A C++20 desktop client with an encrypted peer-to-peer transport.
+        Channel-scoped file shares stay on the user's machine; downloads happen
+        directly between peers or through a relay when a direct path is not
+        available.
+      </p>
+      <p>
+        Accounts are operator-issued, use permanent handles, and require no
+        email. Recovery is handled with one-time codes.
+      </p>
+    </div>
+    <div class="card">
+      <h2>What it is not</h2>
+      <p>
+        It is not a finished public service, a cloud drive, or a content
+        platform. Public rooms are cooperative and moderation tooling is still
+        limited. Hosted-room history is currently in memory.
+      </p>
+      <p>
+        There is no Windows build, no public packaging, and no production
+        support commitment yet.
+      </p>
+    </div>
+  </div>
+
+  <section>
+    <div class="section-title"><h2>Current state</h2><span>honest snapshot</span></div>
+    <div class="status-grid">
+      <div class="card">
+        <h2>Working in the alpha</h2>
+        <ul class="status-list yes">
+          <li>Linux desktop client and account-gated bootstrap/P2P admission</li>
+          <li>Direct encrypted peer links, TURN fallback, and relay paths</li>
+          <li>Permanent handles, device-bound login, recovery codes, and bans</li>
+          <li>Channel-scoped file sharing and direct P2P transfers</li>
+          <li>Server-owned hosted-room mode at scale, with encrypted fan-out</li>
+          <li>Key-identified operator controls in the client</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h2>Not ready yet</h2>
+        <ul class="status-list no">
+          <li>Public download, installer, or release channel</li>
+          <li>Windows/macOS clients, packaging, and code signing</li>
+          <li>Durable hosted-room history and private hosted rooms</li>
+          <li>Room-scoped moderation and durable room membership</li>
+          <li>Strong open-signup abuse controls and operational monitoring</li>
+          <li>Public-launch legal, privacy, and abuse processes</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <div class="section-title"><h2>How the hybrid works</h2><span>keep P2P where possible</span></div>
+    <div class="flow">
+      <div class="step">
+        <div class="num">01</div>
+        <h3>Direct by default</h3>
+        <p>Small and quiet channels use pairwise encrypted peer connections. Shared files travel directly between members.</p>
+      </div>
+      <div class="step">
+        <div class="num">02</div>
+        <h3>Hosted when busy</h3>
+        <p>The control service owns room transport state and promotes large public rooms to a hosted WebSocket room. Clients follow the server's versioned room state.</p>
+      </div>
+      <div class="step">
+        <div class="num">03</div>
+        <h3>Back to P2P</h3>
+        <p>When activity drops, the server returns the room to P2P. Hosted chat remains encrypted end to end; the server fans out ciphertext.</p>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <div class="section-title"><h2>Privacy and security</h2><span>what the network can see</span></div>
+    <div class="privacy">
+      <p><strong>Application-layer encryption.</strong> Peer sessions use ephemeral X25519 keys signed by device identities. Hosted-room chat uses channel-derived epoch keys; the hosted service does not receive plaintext or room keys.</p>
+      <p><strong>Metadata remains visible.</strong> The bootstrap and control service see identities, addresses, room membership, online state, and relay/signalling metadata. Direct peer transfers expose IP addresses to peers unless a VPN or relay is used.</p>
+      <p><strong>Operator control is real.</strong> The network operator can suspend accounts, block IPs observed on an account, and control room access. Large public rooms are not a free-for-all yet.</p>
+    </div>
+  </section>
+
+  <section class="no-download">
+    <div>
+      <h2>Distribution is intentionally closed for now</h2>
+      <p>
+        The client is not being linked from this page while the alpha is still
+        changing. There is no public source archive, installer, or download
+        button here. This page is a status page, not a release page.
+      </p>
+    </div>
+    <span class="pill">no software link yet</span>
+  </section>
+
+  <footer>
+    <div class="footer-row">
+      <span><strong style="color:var(--text)">RoseWire 2.0</strong> · early-alpha testing</span>
+      <span>No public download · no public signup link</span>
+    </div>
+  </footer>
+</main>
+</body>
+</html>
