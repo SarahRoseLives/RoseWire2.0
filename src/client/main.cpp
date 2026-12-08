@@ -33,6 +33,7 @@ void usage(const char* argv0) {
         "Usage: %s [options]\n"
         "  --bootstrap <host:port>  Bootstrap/rendezvous server (default rosewire.network:9447)\n"
         "  --account-server <url>   Identity/control API (default https://rosewire.network)\n"
+        "  --hosted-url <url>       Hosted room WebSocket base (default wss://rosewire.network/v2/rooms)\n"
         "  --port <port>            Listening port for direct P2P (default: random)\n"
         "  --share <dir>            Shared directory (default ~/RoseWire/shared)\n"
         "  --downloads <dir>        Download directory (default ~/RoseWire/downloads)\n"
@@ -90,6 +91,7 @@ int main(int argc, char** argv) {
     std::string bootstrap = "rosewire.network:9447";
     std::string accountServer = "https://rosewire.network";
     if (const char* v = getenv("ROSEWIRE_ACCOUNT_URL"); v && *v) accountServer = v;
+    if (const char* v = getenv("ROSEWIRE_HOSTED_URL"); v && *v) cfg.hostedRoomUrl = v;
     cfg.configDir = defaultConfigDir();
     cfg.shareDir = expandHome("~/RoseWire/shared");
     cfg.downloadDir = expandHome("~/RoseWire/downloads");
@@ -111,6 +113,7 @@ int main(int argc, char** argv) {
         std::string v;
         if (a == "--bootstrap") { if (!next(bootstrap)) { usage(argv[0]); return 2; } }
         else if (a == "--account-server") { if (!next(accountServer)) { usage(argv[0]); return 2; } }
+        else if (a == "--hosted-url") { if (!next(cfg.hostedRoomUrl)) { usage(argv[0]); return 2; } }
         else if (a == "--port") { if (!next(v)) { usage(argv[0]); return 2; } cfg.listenPort = uint16_t(atoi(v.c_str())); }
         else if (a == "--share") { if (!next(cfg.shareDir)) { usage(argv[0]); return 2; } cfg.shareDir = expandHome(cfg.shareDir); }
         else if (a == "--downloads") { if (!next(cfg.downloadDir)) { usage(argv[0]); return 2; } cfg.downloadDir = expandHome(cfg.downloadDir); }

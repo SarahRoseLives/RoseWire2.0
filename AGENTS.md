@@ -70,6 +70,8 @@ service:
 
 ```sh
 ROSEWIRE_ACCOUNT_URL=http://127.0.0.1:8080 ./build/rosewire-accounttest
+ROSEWIRE_ACCOUNT_URL=https://rosewire.network ./build/rosewire-hostedroomtest
+ROSEWIRE_ACCOUNT_URL=https://rosewire.network ./build/rosewire-hostednettest
 ```
 
 The auto-mesh test takes ~10 seconds because bootstrap presence refreshes on a
@@ -90,11 +92,12 @@ reports delivery, latency percentiles, and RSS.
 ## Layout
 
 - `src/core/` — framing, crypto, sockets, channel manifests/rosters, file index.
-- `src/client/` — network engine, WebRTC/TURN, channels, mesh, account client,
-  auth UI, transfers, UI.
+- `src/client/` — network engine, WebRTC/TURN, channels, mesh, hosted-room
+  client, account client, auth UI, admin UI, transfers, UI.
 - `src/server/` — v1 bootstrap directory, signalling, relay, active presence.
 - `src/headless/` — headless peer CLI.
-- `services/control/` — Go/PostgreSQL v2 account, session, recovery, ban API.
+- `services/control/` — Go/PostgreSQL v2 account/session/ban API and hosted-room
+  WebSocket hub.
 - `deploy/` — development Docker Compose for PostgreSQL + control service.
 - `docs/v2/` — v2 architecture decision records.
 - `tests/` — integration, file, channel, gossip, account, and load tests.
@@ -152,10 +155,17 @@ reports delivery, latency percentiles, and RSS.
 - **Account identity**: account-bound clients use the certified account handle;
   local nickname editing and re-registration are disabled. Duplicate Register
   messages are rejected without dropping an authenticated connection.
-- **Mesh**: auto-switches above 32 online room members; 12 neighbors, fanout 6,
-  TTL 8. Up to four active mesh rooms; a fifth pauses the oldest. Paused rooms
-  require explicit activation. Auto-discovery is capped at 32 outbound peers
-  using a symmetric pair hash; explicit file requests add on-demand peers.
+- **Hosted rooms**: account-bound public channels auto-promote at 30 active
+  users (`hostedEnter`) and return to P2P at 24 (`hostedLeave`). The control
+  service hosts a WebSocket hub at `/v2/rooms/{channelId}/ws`; it verifies a
+  device certificate + challenge, fans out channel-key-sealed ciphertext, and
+  keeps a 200-message in-memory history. The client shows a hosted badge and
+  promotion/demotion system messages. Private channels remain P2P.
+- **Mesh**: fallback/P2P mode above 32 online room members; 12 neighbors,
+  fanout 6, TTL 8. Up to four active mesh rooms; a fifth pauses the oldest.
+  Paused rooms require explicit activation. Auto-discovery is capped at 32
+  outbound peers using a symmetric pair hash; explicit file requests add
+  on-demand peers.
 - **Mesh keys**: random creator-signed channel keys distributed pairwise, with
   a channel-ID-derived fallback for built-in/legacy rooms. Epoch persistence,
   rotation, and recovery when all key holders are offline are unfinished.
@@ -171,8 +181,9 @@ reports delivery, latency percentiles, and RSS.
 - No Windows client/build yet.
 - `rosewire-headless` is still v1 and cannot authenticate to an
   account-bound bootstrap.
-- v2 hosted rooms, room-scoped moderation, donation privileges, and automated
-  open-signup abuse controls are not implemented yet.
+- Hosted rooms are client-coordinated and in-memory only; durable history,
+  room-scoped moderation, donation privileges, and automated open-signup abuse
+  controls are not implemented yet. Message gaps can occur during transitions.
 - Inbound connection budget is incomplete.
 - No live WebRTC/TURN 100-client load test or concurrent file-transfer load test.
 - No public-launch legal/privacy/abuse docs, packaging, code signing, TLS

@@ -11,8 +11,10 @@ servers, testing, and NAT/load experiments.
 > **Status: early alpha.** Linux only. A v2 identity/control plane is deployed
 > for testing at `https://rosewire.network`: no-email accounts, device-bound
 > login, recovery codes, sessions, bans, account-bound bootstrap/P2P admission,
-> and key-identified in-client admin. Channels and mesh are still v1. Hosted
-> rooms, room-scoped moderation, file-transfer load, and public-launch abuse
+> and key-identified in-client admin. Account-bound public channels
+> automatically promote to hosted WebSocket rooms above 30 active users and
+> return to P2P below 24. Channels and mesh are otherwise still v1. Room-scoped
+> moderation, durable room history, file-transfer load, and public-launch abuse
 > controls are unfinished. Do not treat this as public-launch ready.
 
 ![RoseWire](docs/screenshot.png)
@@ -40,9 +42,13 @@ servers, testing, and NAT/load experiments.
 - Pinned `#RoseWire` channel: **not auto-joined**; join and leave explicitly.
 - Per-channel file shares, on-demand channel indexes, channel-scoped search and
   peer browsing, chunk/whole-file BLAKE2b verification.
+- Automatic hosted-room promotion for account-bound public channels at 30
+  active users, with WebSocket ciphertext fan-out and a visible promotion
+  message. Falling to 24 active users returns the channel to P2P.
 - Automatic gossip mesh above 32 online room members: 12 neighbors, fanout 6,
   TTL 8, deduplication, random creator-signed channel keys, bootstrap-assisted
-  search, and anti-entropy replay.
+  search, and anti-entropy replay. Mesh remains as P2P fallback where hosted
+  rooms are unavailable.
 - Four active mesh rooms; opening a fifth pauses the oldest. Paused rooms need
   explicit reactivation.
 - Headless peer and a 100-client TCP load-test harness.
@@ -154,6 +160,8 @@ cd deploy && ADMIN_TOKEN=dev-admin-token-change-me docker compose up -d --build 
 
 Use different `--config`, `--share`, and `--downloads` paths for clients on the
 same machine. `--account-server` can also be set with `ROSEWIRE_ACCOUNT_URL`.
+For local hosted-room testing, pass `--hosted-url ws://127.0.0.1:8080/v2/rooms`
+(or set `ROSEWIRE_HOSTED_URL`).
 `scripts/demo.sh` still launches only the legacy P2P pair and does not create
 accounts, so the GUI account gate must be completed against a running control
 service.
@@ -187,8 +195,14 @@ choose a share folder for the current channel, then use the channel's
 **Search Files** tab or the peer browser. Channel share paths persist in
 `<config>/channel_shares.conf`.
 
-In large rooms the client automatically switches to mesh chat. The four most
-recent active mesh rooms stay live; older rooms pause and show **Activate**.
+Account-bound public channels automatically promote to a hosted room at 30
+active users. The channel header shows **hosted (N)**, and the chat timeline gets
+a promotion message. If activity drops to 24, the client returns to P2P and
+shows a demotion message. Private channels stay P2P.
+
+Legacy/mesh behavior still exists: above 32 online members, non-account or
+fallback rooms switch to gossip mesh. The four most recent active mesh rooms stay
+live; older rooms pause and show **Activate**.
 
 ## TURN
 
@@ -228,6 +242,14 @@ Recent local TCP-only results:
 `--webrtc` enables WebRTC in the load harness. These are local results, not
 public-internet or file-transfer benchmarks.
 
+Account/hosted integration tests, requiring a running control service:
+
+```sh
+ROSEWIRE_ACCOUNT_URL=https://rosewire.network ./build/rosewire-accounttest
+ROSEWIRE_ACCOUNT_URL=https://rosewire.network ./build/rosewire-hostedroomtest
+ROSEWIRE_ACCOUNT_URL=https://rosewire.network ./build/rosewire-hostednettest
+```
+
 ## Security model, briefly
 
 - The bootstrap sees identities, addresses, nicknames, channel metadata, and
@@ -238,19 +260,22 @@ public-internet or file-transfer benchmarks.
   binding, but live bans are not yet pushed to established P2P links. Account
   bans also ban IPs observed on that account's sessions, which can affect users
   behind the same NAT. Channels and mesh still use raw Ed25519 identities.
-- Network admins can ban accounts; there is no room-scoped moderation or
-  content moderation yet.
-- Mesh keys are random and creator-signed, but epoch persistence/rotation and
-  recovery when every key holder is offline are incomplete.
-- No room-scoped moderation or content moderation. Network account bans exist;
-  block/mute stays local.
+- The hosted-room hub sees account/room metadata and encrypted chat payloads,
+  not plaintext. It keeps a short in-memory ciphertext history; it does not
+  currently persist rooms or enforce room membership beyond account validity.
+- Mesh/room keys are random and creator-signed, but epoch persistence/rotation
+  and recovery when every key holder is offline are incomplete.
+- Network admins can ban accounts; there is no room-scoped moderation, durable
+  hosted history, or content moderation yet. Block/mute stays local.
 
 ## Known gaps
 
 - Windows build/package and code signing are not done.
-- Hosted rooms, room-owner moderation, donation privileges, and automated
-  abuse controls are not implemented yet. Network admin controls are account-key
-  based, not room-scoped.
+- Room-owner moderation, durable hosted-room history, donation privileges, and
+  automated abuse controls are not implemented yet. Network admin controls are
+  account-key based, not room-scoped.
+- Hosted promotion/demotion is client-coordinated; message gaps can occur during
+  a transition, and a late joiner must observe the room size before switching.
 - No live ban/revocation propagation to already-established P2P links.
 - No public-launch privacy/terms/abuse/security docs or operator tooling.
 - Bootstrap transport is plaintext; TLS and stronger rate limits are pending.

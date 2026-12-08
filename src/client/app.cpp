@@ -492,6 +492,16 @@ void App::drawCenterPanel(NetState& st) {
                                                               : channel->manifest.topic.c_str());
     ImGui::SameLine(ImGui::GetWindowWidth() - 210.0f);
     ImGui::TextDisabled("%zu members", channel->roster.members.size());
+    if (channel->hostedActive) {
+        ImGui::SameLine();
+        ImGui::TextColored(hexColor("#55d68a"), "hosted (%d)", channel->hostedOnline);
+    } else if (channel->hostedConnecting) {
+        ImGui::SameLine();
+        ImGui::TextColored(hexColor("#fbbf24"), "connecting hosted...");
+    } else if (!channel->hostedError.empty()) {
+        ImGui::SameLine();
+        ImGui::TextColored(hexColor("#f87171"), "hosted unavailable");
+    }
     if (channel->meshActive) {
         ImGui::SameLine();
         ImGui::TextColored(hexColor("#fbbf24"), "mesh gossip");
@@ -604,8 +614,10 @@ void App::drawChat(NetState& st, ChannelState& channel) {
         refocusChat_ = false;
     }
     ImGui::SetNextItemWidth(-84.0f);
-    bool submit = ImGui::InputTextWithHint("##chatinput", "Message channel (Enter to broadcast P2P)...",
-                                           chatBuf_, sizeof chatBuf_,
+    const char* hint = channel.hostedActive
+                           ? "Message hosted room (Enter to broadcast)..."
+                           : "Message channel (Enter to broadcast P2P)...";
+    bool submit = ImGui::InputTextWithHint("##chatinput", hint, chatBuf_, sizeof chatBuf_,
                                            ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::SameLine();
     submit = ImGui::Button("Send") || submit;

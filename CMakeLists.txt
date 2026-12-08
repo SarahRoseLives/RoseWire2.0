@@ -69,10 +69,11 @@ target_link_libraries(rosewire_account PUBLIC rosewire_core CURL::libcurl Thread
 add_library(rosewire_client_core STATIC
   src/client/network.cpp
   src/client/webrtc.cpp
+  src/client/hosted_room.cpp
   src/client/channel_manager.cpp
   src/client/mesh.cpp
 )
-target_include_directories(rosewire_client_core PUBLIC src)
+target_include_directories(rosewire_client_core PUBLIC src third_party)
 target_link_libraries(rosewire_client_core PUBLIC rosewire_core LibDataChannel::LibDataChannel)
 
 # ---------------------------------------------------------------------------
@@ -142,6 +143,14 @@ target_link_libraries(rosewire-loadtest PRIVATE rosewire_client_core)
 # Requires a running control service; run manually or against deploy/compose.yaml.
 add_executable(rosewire-accounttest tests/accounttest.cpp)
 target_link_libraries(rosewire-accounttest PRIVATE rosewire_account)
+
+# Requires a running control service with the hosted-room WebSocket.
+add_executable(rosewire-hostedroomtest tests/hostedroomtest.cpp)
+target_link_libraries(rosewire-hostedroomtest PRIVATE rosewire_account rosewire_client_core)
+
+# Requires a running account service and account-bound bootstrap.
+add_executable(rosewire-hostednettest tests/hostednettest.cpp)
+target_link_libraries(rosewire-hostednettest PRIVATE rosewire_account rosewire_client_core)
 
 enable_testing()
 add_test(NAME selftest COMMAND rosewire-selftest)

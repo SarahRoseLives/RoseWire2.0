@@ -21,6 +21,7 @@ import (
 
 	"rosewire.network/control/internal/auth"
 	"rosewire.network/control/internal/config"
+	"rosewire.network/control/internal/hub"
 	"rosewire.network/control/internal/store"
 )
 
@@ -29,6 +30,7 @@ type Server struct {
 	store   *store.Store
 	auth    *auth.Manager
 	limiter *limiter
+	hub     *hub.Server
 }
 
 func New(cfg config.Config, st *store.Store, manager *auth.Manager) *Server {
@@ -37,6 +39,7 @@ func New(cfg config.Config, st *store.Store, manager *auth.Manager) *Server {
 		store:   st,
 		auth:    manager,
 		limiter: newLimiter(),
+		hub:     hub.New(st, manager),
 	}
 }
 
@@ -56,6 +59,7 @@ func (s *Server) PublicHandler() http.Handler {
 	mux.HandleFunc("POST /v2/manage/accounts/unban", s.manageUnban)
 	mux.HandleFunc("GET /v2/manage/audit", s.manageAudit)
 	mux.HandleFunc("POST /v2/service/verify-device", s.serviceAuth(s.verifyDevice))
+	mux.Handle("GET /v2/rooms/{room}/ws", s.hub)
 	return withHeaders(s.ipBanMiddleware(mux))
 }
 

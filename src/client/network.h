@@ -25,6 +25,8 @@ class DataChannel;
 
 namespace rw {
 
+class HostedRoomClient;
+
 struct ClientConfig {
     std::string bootstrapHost = "rosewire.network";
     uint16_t bootstrapPort = 9447;
@@ -35,6 +37,9 @@ struct ClientConfig {
     std::string accountDeviceId;
     std::string accountDeviceCert;
     std::string accountSigningKey; // control-service Ed25519 public key, hex
+    std::string hostedRoomUrl = "wss://rosewire.network/v2/rooms";
+    uint16_t hostedEnter = 30;
+    uint16_t hostedLeave = 24;
     std::string nickname = "anonymous";
     uint16_t listenPort = 0;
     bool forceRelay = false;
@@ -121,6 +126,10 @@ struct ChannelState {
     std::vector<ChatMessage> messages;
     bool meshActive = false;
     bool meshPaused = false;
+    bool hostedActive = false;
+    bool hostedConnecting = false;
+    int hostedOnline = 0;
+    std::string hostedError;
     Key32 meshKey{};
     uint64_t meshEpoch = 0;
     bool meshKeyValid = false;
@@ -468,6 +477,10 @@ private:
     void pumpUploads(uint64_t now);
     void pumpPings(uint64_t now);
     void updateMeshModes(uint64_t now);
+    void updateHostedModes(uint64_t now);
+    void drainHostedEvents();
+    void stopHostedRoom(const std::string& channelId, const std::string& reason, bool system);
+    void addSystemMessage(const std::string& channelId, const std::string& text);
 
     // ---- channels --------------------------------------------------------
     void loadChannelStore();
@@ -556,6 +569,9 @@ private:
     SharedIndex shared_;
     std::map<std::string, ChannelShare> channelShares_;
     std::map<std::string, std::unique_ptr<ChannelMesh>> meshRooms_;
+    std::map<std::string, std::unique_ptr<HostedRoomClient>> hostedRooms_;
+    std::map<std::string, Key32> hostedKeys_;
+    std::map<std::string, uint64_t> hostedRetryAt_;
     std::deque<std::string> activeMeshRooms_;
     std::unordered_map<std::string, std::vector<Key32>> meshPeers_;
     std::unordered_set<std::string> selectedPeers_;

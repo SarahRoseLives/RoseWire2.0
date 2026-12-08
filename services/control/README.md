@@ -36,6 +36,22 @@ ADMIN_TOKEN=... go run ./cmd/rosewire-admin accounts --q ali
 ADMIN_TOKEN=... go run ./cmd/rosewire-admin audit --limit 20
 ```
 
+## Hosted room hub
+
+The control service also hosts the WebSocket room hub:
+
+```text
+GET /v2/rooms/{channelId}/ws
+```
+
+Clients authenticate with a device-certificate challenge. The hub validates
+account/device status and IP bans, then fans out channel-key-sealed chat
+ciphertext. It keeps the last 200 ciphertext messages in memory. It does not
+receive plaintext or room keys.
+
+In production nginx must proxy `/v2/rooms/` with WebSocket upgrade headers and
+long read/send timeouts.
+
 ## Notes
 
 - No email is stored or sent.

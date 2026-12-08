@@ -1,4 +1,5 @@
 #include "client/network.h"
+#include "client/hosted_room.h"
 #include "core/util.h"
 
 #include <sodium.h>
@@ -834,6 +835,7 @@ void NetworkClient::doLeaveChannel(const std::string& channelId) {
     }
     activeMeshRooms_.erase(std::remove(activeMeshRooms_.begin(), activeMeshRooms_.end(), channelId),
                            activeMeshRooms_.end());
+    stopHostedRoom(channelId, "", false);
     saveChannelStore();
     Writer w = message(Msg::ChannelLeave);
     writeKey32(w, id);
@@ -903,6 +905,15 @@ void NetworkClient::doSendChannelChat(const std::string& channelId, const std::s
     writeKey32(w, channelKeyFromHex(m.fileOwnerId));
     w.str(m.fileOwnerName);
     auto inner = w.take();
+
+    auto hit = hostedRooms_.find(channelId);
+    if (hit != hostedRooms_.end() && hit->second) {
+        if (hit->second->ready()) {
+            auto sealed = sealChannelPayload(channelKey, inner);
+            if (sealed.empty()) return;
+            if (hit->second->sendChat(m.id, m.ts, sealed)) return;
+        }
+    }
 
     auto mit = meshRooms_.find(channelId);
     if (mit != meshRooms_.end() && mit->second->active) {

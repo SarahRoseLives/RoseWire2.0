@@ -1,4 +1,5 @@
 #include "client/network.h"
+#include "client/hosted_room.h"
 #include "core/net.h"
 #include "core/util.h"
 
@@ -188,6 +189,9 @@ void NetworkClient::stop() {
         (void)!write(wakePipe_[1], &b, 1);
     }
     if (thread_.joinable()) thread_.join();
+    for (auto& [id, room] : hostedRooms_) if (room) room->stop();
+    hostedRooms_.clear();
+    hostedKeys_.clear();
     if (wakePipe_[0] >= 0) close(wakePipe_[0]);
     if (wakePipe_[1] >= 0) close(wakePipe_[1]);
     wakePipe_[0] = wakePipe_[1] = -1;
@@ -1075,6 +1079,8 @@ void NetworkClient::tick(uint64_t now) {
 
     pumpUploads(now);
     pumpPings(now);
+    drainHostedEvents();
+    updateHostedModes(now);
     updateMeshModes(now);
     updateMeshAntiEntropy(now);
 
@@ -1147,6 +1153,18 @@ void NetworkClient::updateMeshModes(uint64_t now) {
                 }
             }
 
+            if (hostedRooms_.count(id) || ch.hostedConnecting) {
+                ch.meshActive = false;
+                ch.meshPaused = false;
+                auto oit = std::find(activeMeshRooms_.begin(), activeMeshRooms_.end(), id);
+                if (oit != activeMeshRooms_.end()) activeMeshRooms_.erase(oit);
+                auto mit = meshRooms_.find(id);
+                if (mit != meshRooms_.end()) {
+                    mit->second->active = false;
+                    mit->second->room.setNeighbors({});
+                }
+                continue;
+            }
             bool eligible = onlineMembers.size() >= cfg_.meshEnter;
             bool below = onlineMembers.size() <= cfg_.meshLeave;
             bool inOrder = std::find(activeMeshRooms_.begin(), activeMeshRooms_.end(), id) !=
@@ -1214,6 +1232,180 @@ void NetworkClient::updateMeshModes(uint64_t now) {
     }
 }
 
+
+void NetworkClient::addSystemMessage(const std::string& channelId, const std::string& text) {
+    std::lock_guard<std::mutex> lk(stateMu_);
+    auto* ch = findChannelLocked(channelId);
+    if (!ch || !ch->joined) return;
+    ChatMessage m;
+    m.id = randomHex(8);
+    m.channelId = channelId;
+    m.senderName = "system";
+    m.text = text;
+    m.ts = nowMs();
+    m.system = true;
+    ch->messages.push_back(std::move(m));
+    if (ch->messages.size() > 1000)
+        ch->messages.erase(ch->messages.begin(), ch->messages.begin() + (ch->messages.size() - 1000));
+}
+
+void NetworkClient::stopHostedRoom(const std::string& channelId, const std::string& reason,
+                                   bool system) {
+    std::unique_ptr<HostedRoomClient> doomed;
+    bool wasActive = false;
+    {
+        std::lock_guard<std::mutex> lk(stateMu_);
+        auto hit = hostedRooms_.find(channelId);
+        if (hit != hostedRooms_.end()) {
+            doomed = std::move(hit->second);
+            hostedRooms_.erase(hit);
+        }
+        hostedKeys_.erase(channelId);
+        if (auto* ch = findChannelLocked(channelId)) {
+            wasActive = ch->hostedActive;
+            ch->hostedActive = false;
+            ch->hostedConnecting = false;
+            ch->hostedOnline = 0;
+            if (!reason.empty()) ch->hostedError = reason;
+        }
+    }
+    if (doomed) doomed->stop();
+    if (system && wasActive)
+        addSystemMessage(channelId, reason.empty() ? "Returned to P2P." : reason);
+}
+
+void NetworkClient::updateHostedModes(uint64_t now) {
+    if (cfg_.accountId.empty() || cfg_.hostedRoomUrl.empty()) return;
+    struct Start {
+        std::string channelId;
+        Key32 key;
+    };
+    struct Stop {
+        std::string channelId;
+        std::string reason;
+    };
+    std::vector<Start> starts;
+    std::vector<Stop> stops;
+    {
+        std::lock_guard<std::mutex> lk(stateMu_);
+        std::string self = identity_.idHex();
+        for (auto& ch : state_.channels) {
+            if (!ch.joined || ch.manifest.isPrivate) continue;
+            std::string id = channelIdHex(ch.manifest.id);
+            size_t online = 1; // include self
+            for (auto& key : ch.roster.members) {
+                std::string pid = channelIdHex(key);
+                if (pid == self) continue;
+                auto pit = state_.peers.find(pid);
+                if (pit != state_.peers.end() &&
+                    (pit->second.online || pit->second.route != RouteKind::Offline))
+                    ++online;
+            }
+            std::set<std::string> counted;
+            for (auto& key : ch.roster.members) counted.insert(channelIdHex(key));
+            auto mpIt = meshPeers_.find(id);
+            if (mpIt != meshPeers_.end()) {
+                for (auto& key : mpIt->second) {
+                    if (std::memcmp(key.data(), identity_.pk.data(), 32) == 0) continue;
+                    std::string pid = channelIdHex(key);
+                    if (counted.count(pid)) continue;
+                    auto pit = state_.peers.find(pid);
+                    if (pit != state_.peers.end() &&
+                        (pit->second.online || pit->second.route != RouteKind::Offline))
+                        ++online;
+                }
+            }
+            auto hit = hostedRooms_.find(id);
+            bool retryReady = true;
+            auto rit = hostedRetryAt_.find(id);
+            if (rit != hostedRetryAt_.end() && now < rit->second) retryReady = false;
+            if (hit != hostedRooms_.end()) {
+                if (online <= cfg_.hostedLeave) {
+                    stops.push_back({id, "Activity dropped below " +
+                                             std::to_string(cfg_.hostedLeave) +
+                                             "; returned to P2P."});
+                }
+                continue;
+            }
+            if (online < cfg_.hostedEnter || !retryReady) continue;
+            if (!ch.meshKeyValid && !isBuiltinChannel(ch.manifest.id)) continue;
+            Key32 key = ch.meshKeyValid ? ch.meshKey : deriveChannelKey(ch.manifest.id);
+            starts.push_back({id, key});
+        }
+    }
+    for (auto& s : stops) stopHostedRoom(s.channelId, s.reason, true);
+    for (auto& s : starts) {
+        std::string err;
+        auto room = std::make_unique<HostedRoomClient>(
+            cfg_.hostedRoomUrl, s.channelId, identity_, cfg_.accountId,
+            cfg_.accountDeviceId, cfg_.accountDeviceCert);
+        if (!room->start(err)) {
+            std::lock_guard<std::mutex> lk(stateMu_);
+            if (auto* ch = findChannelLocked(s.channelId)) ch->hostedError = err;
+            hostedRetryAt_[s.channelId] = now + 15000;
+            continue;
+        }
+        {
+            std::lock_guard<std::mutex> lk(stateMu_);
+            if (auto* ch = findChannelLocked(s.channelId)) {
+                ch->hostedConnecting = true;
+                ch->hostedError.clear();
+            }
+            hostedKeys_[s.channelId] = s.key;
+            hostedRooms_[s.channelId] = std::move(room);
+            hostedRetryAt_.erase(s.channelId);
+        }
+    }
+}
+
+void NetworkClient::drainHostedEvents() {
+    if (hostedRooms_.empty()) return;
+    struct Incoming {
+        std::string channelId;
+        HostedRoomClient::Event event;
+    };
+    std::vector<Incoming> events;
+    for (auto& [id, room] : hostedRooms_) {
+        for (auto& ev : room->drainEvents()) events.push_back({id, std::move(ev)});
+    }
+    for (auto& in : events) {
+        auto& ev = in.event;
+        if (ev.type == HostedRoomClient::EventType::Ready) {
+            bool wasActive = false;
+            {
+                std::lock_guard<std::mutex> lk(stateMu_);
+                if (auto* ch = findChannelLocked(in.channelId)) {
+                    wasActive = ch->hostedActive;
+                    ch->hostedActive = true;
+                    ch->hostedConnecting = false;
+                    ch->hostedOnline = ev.online;
+                    ch->hostedError.clear();
+                }
+            }
+            if (!wasActive)
+                addSystemMessage(in.channelId, "Promoted to a hosted room (" +
+                                                   std::to_string(ev.online) + " online).");
+        } else if (ev.type == HostedRoomClient::EventType::Presence) {
+            std::lock_guard<std::mutex> lk(stateMu_);
+            if (auto* ch = findChannelLocked(in.channelId)) ch->hostedOnline = ev.online;
+        } else if (ev.type == HostedRoomClient::EventType::Chat) {
+            auto kit = hostedKeys_.find(in.channelId);
+            if (kit == hostedKeys_.end()) continue;
+            auto plain = openChannelPayload(kit->second, ev.sealed);
+            if (!plain) continue;
+            Reader r(*plain);
+            if (r.u16() != uint16_t(Msg::ChannelChat)) continue;
+            Key32 cid = readKey32(r);
+            if (!r.ok() || channelIdHex(cid) != in.channelId) continue;
+            deliverChannelChatBody(cid, ev.senderId, r);
+        } else if (ev.type == HostedRoomClient::EventType::Closed ||
+                   ev.type == HostedRoomClient::EventType::Error) {
+            std::string reason = ev.error.empty() ? "Hosted room closed; returned to P2P."
+                                                  : ev.error + " (returned to P2P)";
+            stopHostedRoom(in.channelId, reason, true);
+        }
+    }
+}
 
 void NetworkClient::updateMeshAntiEntropy(uint64_t now) {
     struct Work {
