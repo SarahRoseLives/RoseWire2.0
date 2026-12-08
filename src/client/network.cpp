@@ -13,6 +13,7 @@
 #include <fstream>
 #include <set>
 
+#include <csignal>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -93,6 +94,9 @@ NetworkClient::NetworkClient() = default;
 NetworkClient::~NetworkClient() { stop(); }
 
 bool NetworkClient::start(const ClientConfig& cfg, const Identity& identity, std::string& err) {
+    // A peer/bootstrap restart can make an in-flight write hit a closed socket.
+    // Never let SIGPIPE terminate the desktop client.
+    signal(SIGPIPE, SIG_IGN);
     cryptoInit();
     initWebRtc();
     cfg_ = cfg;
@@ -178,13 +182,23 @@ bool NetworkClient::start(const ClientConfig& cfg, const Identity& identity, std
     setNonBlocking(wakePipe_[1]);
 
     running_.store(true);
-    thread_ = std::thread([this] { run(); });
+    thread_ = std::thread([this] {
+        try {
+            run();
+        } catch (const std::exception& e) {
+            logError("network thread stopped: %s", e.what());
+            running_.store(false);
+        } catch (...) {
+            logError("network thread stopped: unknown exception");
+            running_.store(false);
+        }
+    });
     return true;
 }
 
 void NetworkClient::stop() {
-    if (!running_.exchange(false)) return;
-    if (wakePipe_[1] >= 0) {
+    bool wasRunning = running_.exchange(false);
+    if (wasRunning && wakePipe_[1] >= 0) {
         char b = 1;
         (void)!write(wakePipe_[1], &b, 1);
     }
@@ -1300,7 +1314,7 @@ void NetworkClient::updateHostedModes(uint64_t now) {
         if (!room->start(err)) {
             std::lock_guard<std::mutex> lk(stateMu_);
             if (auto* ch = findChannelLocked(s.channelId)) ch->hostedError = err;
-            hostedRetryAt_[s.channelId] = now + 15000;
+            hostedRetryAt_[s.channelId] = now + 3000;
             continue;
         }
         {
@@ -1380,7 +1394,7 @@ void NetworkClient::drainHostedEvents() {
             std::string reason = ev.error.empty() ? "Room control closed; using P2P."
                                                   : ev.error + " (using P2P)";
             stopHostedRoom(in.channelId, reason, true);
-            hostedRetryAt_[in.channelId] = nowMs() + 15000;
+            hostedRetryAt_[in.channelId] = nowMs() + 3000;
         }
     }
 }
@@ -1576,7 +1590,7 @@ void NetworkClient::reapClosed() {
         }
         if (c.kind == Conn::PendingBootstrap) {
             bootstrapAttempts_++;
-            uint64_t backoff = std::min<uint64_t>(15000, 1000ull << std::min(bootstrapAttempts_, 4));
+            uint64_t backoff = std::min<uint64_t>(5000, 500ull << std::min(bootstrapAttempts_, 4));
             bootstrapRetryAt_ = nowMs() + backoff;
         }
         if (c.kind == Conn::PendingDirect) {
@@ -1612,7 +1626,7 @@ void NetworkClient::connectBootstrap(uint64_t now) {
     int fd = startConnect(cfg_.bootstrapHost, cfg_.bootstrapPort, err);
     if (fd < 0) {
         bootstrapAttempts_++;
-        uint64_t backoff = std::min<uint64_t>(15000, 1000ull << std::min(bootstrapAttempts_, 4));
+        uint64_t backoff = std::min<uint64_t>(5000, 500ull << std::min(bootstrapAttempts_, 4));
         bootstrapRetryAt_ = now + backoff;
         std::lock_guard<std::mutex> lk(stateMu_);
         state_.lastError = "bootstrap: " + err;

@@ -107,6 +107,27 @@ int main() {
                     if (m.system && m.text.find("hosted") != std::string::npos) system = true;
     }
     std::printf("HOSTED NETWORK TEST OK (system=%s)\n", system ? "yes" : "no");
+    if (const char* stay = std::getenv("ROSEWIRE_STAY_SECONDS")) {
+        int seconds = std::atoi(stay);
+        for (int i = 0; i < seconds; ++i) {
+            std::this_thread::sleep_for(std::chrono::seconds(1));
+            bool active = false;
+            bool bootstrap = false;
+            size_t messages = 0;
+            {
+                std::lock_guard<std::mutex> lk(net.mutex());
+                bootstrap = net.state().bootstrapOnline;
+                for (auto& ch : net.state().channels)
+                    if (channelIdHex(ch.manifest.id) == builtin) {
+                        active = ch.hostedActive;
+                        messages = ch.messages.size();
+                    }
+            }
+            std::printf("stay %d hosted=%s bootstrap=%s messages=%zu\n", i, active ? "yes" : "no",
+                        bootstrap ? "yes" : "no", messages);
+            std::fflush(stdout);
+        }
+    }
     net.stop();
     return system ? 0 : 1;
 }

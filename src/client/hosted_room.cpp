@@ -132,20 +132,26 @@ bool HostedRoomClient::start(std::string& err) {
             }
         });
         impl->ws->onClosed([impl] {
-            impl->ready.store(false);
-            if (impl->stopped.load()) return;
-            HostedRoomClient::Event ev;
-            ev.type = EventType::Closed;
-            ev.error = "hosted room disconnected";
-            impl->push(std::move(ev));
+            try {
+                impl->ready.store(false);
+                if (impl->stopped.load()) return;
+                HostedRoomClient::Event ev;
+                ev.type = EventType::Closed;
+                ev.error = "hosted room disconnected";
+                impl->push(std::move(ev));
+            } catch (...) {
+            }
         });
         impl->ws->onError([impl](std::string error) {
-            impl->ready.store(false);
-            if (impl->stopped.load()) return;
-            HostedRoomClient::Event ev;
-            ev.type = EventType::Error;
-            ev.error = std::move(error);
-            impl->push(std::move(ev));
+            try {
+                impl->ready.store(false);
+                if (impl->stopped.load()) return;
+                HostedRoomClient::Event ev;
+                ev.type = EventType::Error;
+                ev.error = std::move(error);
+                impl->push(std::move(ev));
+            } catch (...) {
+            }
         });
         impl->ws->open(impl->baseUrl + "/" + impl->channelId + "/ws");
         return true;
@@ -179,15 +185,19 @@ bool HostedRoomClient::sendChat(const std::string& id, uint64_t ts,
                                 const std::vector<uint8_t>& sealed,
                                 uint64_t epoch, const std::string& salt) {
     if (!ready()) return false;
-    json msg = {
-        {"type", "chat"},
-        {"id", id},
-        {"ts", ts},
-        {"cipher", hexEncode(sealed)},
-        {"epoch", epoch},
-        {"salt", salt},
-    };
-    return impl_->sendJson(msg);
+    try {
+        json msg = {
+            {"type", "chat"},
+            {"id", id},
+            {"ts", ts},
+            {"cipher", hexEncode(sealed)},
+            {"epoch", epoch},
+            {"salt", salt},
+        };
+        return impl_->sendJson(msg);
+    } catch (...) {
+        return false;
+    }
 }
 
 std::vector<HostedRoomClient::Event> HostedRoomClient::drainEvents() {
