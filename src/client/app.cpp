@@ -1,4 +1,5 @@
 #include "client/app.h"
+#include "client/admin_ui.h"
 #include "client/theme.h"
 #include "core/util.h"
 
@@ -83,7 +84,10 @@ bool peerOnline(const NetPeer& p) { return p.online || p.route != RouteKind::Off
 
 } // namespace
 
-App::App(NetworkClient& net, GLFWwindow* window) : net_(net), window_(window) {}
+App::App(NetworkClient& net, GLFWwindow* window, AccountClient* account)
+    : net_(net), window_(window), account_(account) {}
+
+App::~App() = default;
 
 ChannelState* App::selectedChannel(NetState& st) {
     for (auto& ch : st.channels)
@@ -166,6 +170,7 @@ void App::draw() {
     drawShareBrowserDialog(st);
     if (showMetrics_) drawMetrics(st);
     if (editingNick_) drawNickBar(st);
+    drawAdmin();
     drawToasts();
 }
 
@@ -240,9 +245,23 @@ void App::drawMenuBar(NetState& st) {
         if (ImGui::MenuItem("Reset Docking Layout")) resetLayout_ = true;
         ImGui::EndMenu();
     }
+    if (account_ && account_->isAdmin()) {
+        if (ImGui::BeginMenu("Admin")) {
+            if (ImGui::MenuItem("Network Admin...")) {
+                if (!adminUi_) adminUi_ = std::make_unique<AdminUi>(*account_);
+                showAdmin_ = true;
+            }
+            ImGui::EndMenu();
+        }
+    }
     if (ImGui::BeginMenu("Network")) {
         ImGui::TextDisabled("Bootstrap: %s:%u", st.bootstrapHost.c_str(), unsigned(st.bootstrapPort));
         ImGui::TextDisabled("Identity: ed25519:%s", shortId(st.localId, 4, 4).c_str());
+        if (!accountLabel_.empty()) {
+            ImGui::TextDisabled("Account: @%s%s", accountLabel_.c_str(),
+                                (account_ && account_->isAdmin()) ? " [admin]" : "");
+        }
+        if (ImGui::MenuItem("Copy Device Public Key")) ImGui::SetClipboardText(st.localId.c_str());
         ImGui::TextDisabled("Listening: %s",
                             st.listenEndpoint.empty()
                                 ? ("0.0.0.0:" + std::to_string(st.listenPort)).c_str()
@@ -1361,6 +1380,10 @@ void App::collectToasts(NetState& st) {
         if (toasts_.size() > 6) toasts_.pop_front();
     }
     while (!toasts_.empty() && toasts_.front().expires < now) toasts_.pop_front();
+}
+
+void App::drawAdmin() {
+    if (showAdmin_ && adminUi_) adminUi_->draw(&showAdmin_);
 }
 
 void App::drawToasts() {

@@ -1,4 +1,6 @@
+#include "client/account.h"
 #include "client/app.h"
+#include "client/auth_ui.h"
 #include "client/network.h"
 #include "client/theme.h"
 #include "core/crypto.h"
@@ -17,6 +19,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 
 namespace fs = std::filesystem;
@@ -29,6 +32,7 @@ void usage(const char* argv0) {
         "RoseWire v0.1 — encrypted P2P chat & file sharing\n"
         "Usage: %s [options]\n"
         "  --bootstrap <host:port>  Bootstrap/rendezvous server (default rosewire.network:9447)\n"
+        "  --account-server <url>   Identity/control API (default https://rosewire.network)\n"
         "  --port <port>            Listening port for direct P2P (default: random)\n"
         "  --share <dir>            Shared directory (default ~/RoseWire/shared)\n"
         "  --downloads <dir>        Download directory (default ~/RoseWire/downloads)\n"
@@ -84,6 +88,8 @@ const char* pickFont() {
 int main(int argc, char** argv) {
     ClientConfig cfg;
     std::string bootstrap = "rosewire.network:9447";
+    std::string accountServer = "https://rosewire.network";
+    if (const char* v = getenv("ROSEWIRE_ACCOUNT_URL"); v && *v) accountServer = v;
     cfg.configDir = defaultConfigDir();
     cfg.shareDir = expandHome("~/RoseWire/shared");
     cfg.downloadDir = expandHome("~/RoseWire/downloads");
@@ -104,6 +110,7 @@ int main(int argc, char** argv) {
         };
         std::string v;
         if (a == "--bootstrap") { if (!next(bootstrap)) { usage(argv[0]); return 2; } }
+        else if (a == "--account-server") { if (!next(accountServer)) { usage(argv[0]); return 2; } }
         else if (a == "--port") { if (!next(v)) { usage(argv[0]); return 2; } cfg.listenPort = uint16_t(atoi(v.c_str())); }
         else if (a == "--share") { if (!next(cfg.shareDir)) { usage(argv[0]); return 2; } cfg.shareDir = expandHome(cfg.shareDir); }
         else if (a == "--downloads") { if (!next(cfg.downloadDir)) { usage(argv[0]); return 2; } cfg.downloadDir = expandHome(cfg.downloadDir); }
@@ -200,10 +207,36 @@ int main(int argc, char** argv) {
     }
     io.Fonts->Build();
 
+    AccountClient account(accountServer, cfg.configDir);
+    std::string accountError;
+    bool sessionLoaded = account.loadSession(accountError);
+    AuthUi auth(account, identity, sessionLoaded);
+    if (!accountError.empty()) auth.setStartupError(accountError);
+
     NetworkClient net;
-    std::string err;
-    if (!net.start(cfg, identity, err)) {
-        std::fprintf(stderr, "failed to start RoseWire: %s\n", err.c_str());
+    std::unique_ptr<App> app;
+    bool netStarted = false;
+    auto startNetwork = [&]() -> bool {
+        std::string err;
+        cfg.accountId = account.info().accountId;
+        cfg.accountDeviceId = account.info().deviceId;
+        cfg.accountDeviceCert = account.info().deviceCert;
+        cfg.accountSigningKey = account.info().serverSigningKey;
+        if (!net.start(cfg, identity, err)) {
+            std::fprintf(stderr, "failed to start RoseWire: %s\n", err.c_str());
+            return false;
+        }
+        app = std::make_unique<App>(net, window, &account);
+        app->setResetLayout(resetLayout);
+        app->setNeedsInitialLayout(needInitialLayout);
+        app->setAccountLabel(account.info().handle);
+        logInfo("sharing %s, downloads %s, bootstrap %s:%u", cfg.shareDir.c_str(),
+                cfg.downloadDir.c_str(), cfg.bootstrapHost.c_str(), unsigned(cfg.bootstrapPort));
+        netStarted = true;
+        return true;
+    };
+
+    if (sessionLoaded && !startNetwork()) {
         ImGui_ImplOpenGL3_Shutdown();
         ImGui_ImplGlfw_Shutdown();
         ImGui::DestroyContext();
@@ -212,19 +245,18 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    logInfo("sharing %s, downloads %s, bootstrap %s:%u", cfg.shareDir.c_str(),
-            cfg.downloadDir.c_str(), cfg.bootstrapHost.c_str(), unsigned(cfg.bootstrapPort));
-
-    App app(net, window);
-    app.setResetLayout(resetLayout);
-    app.setNeedsInitialLayout(needInitialLayout);
-
     while (!glfwWindowShouldClose(window)) {
         glfwPollEvents();
         ImGui_ImplOpenGL3_NewFrame();
         ImGui_ImplGlfw_NewFrame();
         ImGui::NewFrame();
-        app.draw();
+        if (netStarted) {
+            app->draw();
+        } else if (auth.draw()) {
+            if (!startNetwork()) {
+                glfwSetWindowShouldClose(window, GLFW_TRUE);
+            }
+        }
         ImGui::Render();
 
         int fbw = 0, fbh = 0;
@@ -236,7 +268,8 @@ int main(int argc, char** argv) {
         glfwSwapBuffers(window);
     }
 
-    net.stop();
+    app.reset();
+    if (netStarted) net.stop();
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplGlfw_Shutdown();
     ImGui::DestroyContext();

@@ -1,4 +1,5 @@
 #include "server/bootstrap.h"
+#include "server/account_verifier.h"
 #include "core/channel.h"
 #include "core/net.h"
 #include "core/protocol.h"
@@ -40,6 +41,11 @@ struct Client {
     std::string nickname;
     uint16_t listenPort = 0;
     bool relayCapable = false;
+    std::string accountId;
+    std::string accountDeviceId;
+    std::string accountDeviceCert;
+    std::vector<uint8_t> accountChallenge;
+    uint64_t lastAccountCheck = 0;
     uint64_t lastHeard = 0;
 };
 
@@ -47,7 +53,9 @@ using Circuit = std::pair<int, uint64_t>;
 
 class BootstrapServer {
 public:
-    explicit BootstrapServer(BootstrapOptions opts) : opts_(std::move(opts)) {}
+    explicit BootstrapServer(BootstrapOptions opts)
+        : opts_(std::move(opts)),
+          verifier_(opts_.controlUrl, opts_.serviceToken) {}
 
     int run() {
         cryptoInit();
@@ -67,6 +75,7 @@ public:
         uint64_t lastPeerList = 0;
         uint64_t lastPing = 0;
         uint64_t lastSweep = 0;
+        uint64_t lastAccountCheck = 0;
 
         while (!gStop) {
             std::vector<struct pollfd> pfds;
@@ -124,6 +133,10 @@ public:
                         c->closing = true;
                     }
                 }
+            }
+            if (verifier_.enabled() && now - lastAccountCheck > 60000) {
+                lastAccountCheck = now;
+                revalidateAccounts();
             }
 
             reapClosed();
@@ -214,6 +227,9 @@ private:
         Writer w = message(Msg::Error);
         w.str(reason);
         sendPayload(c, w.data());
+        // Error paths often close immediately; deliver the error before the
+        // connection is reaped.
+        flush(c);
     }
 
     void handleMessage(Client& c, const std::vector<uint8_t>& payload) {
@@ -222,6 +238,7 @@ private:
         if (!r.ok()) return;
         switch (Msg(type)) {
         case Msg::Register: return handleRegister(c, r);
+        case Msg::RegisterAuth: return handleRegisterAuth(c, r);
         case Msg::Pong: c.lastHeard = nowMs(); return;
         case Msg::Ping: {
             Writer p = message(Msg::Pong);
@@ -246,10 +263,21 @@ private:
     }
 
     void handleRegister(Client& c, Reader& r) {
+        if (c.registered) {
+            sendError(c, "already registered");
+            c.closing = true;
+            return;
+        }
         Key32 key = readKey32(r);
         std::string nickname = r.str();
         uint16_t listenPort = r.u16();
         bool relayCapable = r.b();
+        std::string accountId, accountDeviceId, accountCert;
+        if (r.remaining() > 0) {
+            accountId = r.str();
+            accountDeviceId = r.str();
+            accountCert = r.str();
+        }
         if (!r.ok() || nickname.size() > 64) {
             sendError(c, "malformed register");
             c.closing = true;
@@ -263,30 +291,106 @@ private:
             return;
         }
 
-        std::string id = hexEncode(key.data(), key.size());
-        auto prior = byId_.find(id);
+        c.id = hexEncode(key.data(), key.size());
+        c.nickname = nickname.empty() ? shortId(c.id) : nickname;
+        c.listenPort = listenPort;
+        c.relayCapable = relayCapable;
+        c.accountId = accountId;
+        c.accountDeviceId = accountDeviceId;
+        c.accountDeviceCert = accountCert;
+
+        bool hasAccount = !accountId.empty() || !accountDeviceId.empty() || !accountCert.empty();
+        if (hasAccount && (accountId.empty() || accountDeviceId.empty() || accountCert.empty())) {
+            sendError(c, "malformed account binding");
+            c.closing = true;
+            return;
+        }
+        if (hasAccount && verifier_.enabled()) {
+            c.accountChallenge = randomBytes(32);
+            Writer w = message(Msg::RegisterChallenge);
+            w.bytes(c.accountChallenge);
+            sendPayload(c, w.data());
+            return;
+        }
+        if (opts_.requireAccounts) {
+            sendError(c, hasAccount ? "account verifier is not configured"
+                                    : "a v2 account is required");
+            c.closing = true;
+            return;
+        }
+        if (hasAccount) {
+            logWarn("accepting peer %s without account verification (control API disabled)",
+                    shortId(c.id).c_str());
+        }
+        completeRegister(c);
+    }
+
+    void handleRegisterAuth(Client& c, Reader& r) {
+        auto signature = r.bytes();
+        if (!r.ok() || c.registered || c.accountChallenge.empty() ||
+            c.accountId.empty() || c.accountDeviceId.empty() || c.accountDeviceCert.empty()) {
+            sendError(c, "unexpected register authentication");
+            c.closing = true;
+            return;
+        }
+        AccountVerifyResult check = verifier_.verify(
+            c.accountId, c.accountDeviceId, c.accountDeviceCert, c.id,
+            hexEncode(c.accountChallenge), hexEncode(signature));
+        if (!check.ok) {
+            logWarn("account verification failed for peer %s: %s",
+                    shortId(c.id).c_str(), check.error.c_str());
+            sendError(c, "account verification failed: " + check.error);
+            c.closing = true;
+            return;
+        }
+        c.accountChallenge.clear();
+        if (!check.handle.empty()) c.nickname = check.handle;
+        if (!check.accountId.empty()) c.accountId = check.accountId;
+        completeRegister(c);
+    }
+
+    void completeRegister(Client& c) {
+        auto prior = byId_.find(c.id);
         if (prior != byId_.end() && prior->second != c.fd) {
             auto old = clients_.find(prior->second);
             if (old != clients_.end()) {
-                logInfo("peer %s reconnected, closing old link", shortId(id).c_str());
+                logInfo("peer %s reconnected, closing old link", shortId(c.id).c_str());
                 old->second->closing = true;
             }
         }
 
         c.registered = true;
-        c.id = id;
-        c.nickname = nickname.empty() ? shortId(id) : nickname;
-        c.listenPort = listenPort;
-        c.relayCapable = relayCapable;
-        byId_[id] = c.fd;
+        c.accountChallenge.clear();
+        c.lastAccountCheck = nowMs();
+        byId_[c.id] = c.fd;
 
         Writer ok = message(Msg::RegisterOk);
         ok.u16(kProtocolVersion);
         ok.u64(nowMs());
         sendPayload(c, ok.data());
-        logInfo("peer %s registered as @%s (port %u%s)", shortId(id).c_str(), c.nickname.c_str(),
-                unsigned(c.listenPort), c.relayCapable ? ", relay" : "");
+        logInfo("peer %s registered as @%s (port %u%s%s)", shortId(c.id).c_str(),
+                c.nickname.c_str(), unsigned(c.listenPort), c.relayCapable ? ", relay" : "",
+                c.accountId.empty() ? "" : ", account-bound");
         broadcastPeerList();
+    }
+
+    void revalidateAccounts() {
+        for (auto& [fd, c] : clients_) {
+            if (!c->registered || c->accountId.empty() || c->accountChallenge.size() > 0)
+                continue;
+            AccountVerifyResult check = verifier_.verify(
+                c->accountId, c->accountDeviceId, c->accountDeviceCert, c->id, "", "");
+            if (!check.reachable) {
+                logWarn("account check unavailable for %s: %s",
+                        shortId(c->id).c_str(), check.error.c_str());
+                continue;
+            }
+            if (!check.ok) {
+                logWarn("closing %s: account no longer authorized: %s",
+                        shortId(c->id).c_str(), check.error.c_str());
+                c->closing = true;
+            }
+        }
     }
 
     Client* findClient(const std::string& id) {
@@ -716,6 +820,7 @@ private:
     }
 
     BootstrapOptions opts_;
+    AccountVerifier verifier_;
     int listenFd_ = -1;
     std::unordered_map<int, std::unique_ptr<Client>> clients_;
     std::unordered_map<std::string, int> byId_;

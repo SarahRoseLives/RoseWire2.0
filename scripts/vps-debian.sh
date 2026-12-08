@@ -16,7 +16,7 @@ echo "== installing build dependencies =="
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq git cmake ninja-build build-essential pkg-config \
-  libssl-dev libsodium-dev
+  libssl-dev libsodium-dev libcurl4-openssl-dev
 
 echo "== ensuring swap (small VPS) =="
 if ! swapon --show | grep -q .; then
@@ -61,8 +61,11 @@ Suggested firewall for the bootstrap + a public test peer:
   ufw allow 9447/tcp
   ufw allow 50000:50100/udp
 
-Run the bootstrap:
+Run the bootstrap (account service optional for legacy clients):
   $SRC/build/rosewire-bootstrap --port 9447
+
+To enforce v2 accounts, add:
+  --control-url http://127.0.0.1:8080 --service-token '\$SERVICE_TOKEN' --require-accounts
 
 Optional public test peer (shares /srv/rosewire/share):
   $SRC/build/rosewire-headless --bootstrap 127.0.0.1:9447 --nick vpspeer \\

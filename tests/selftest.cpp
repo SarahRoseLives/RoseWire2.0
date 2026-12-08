@@ -4,6 +4,8 @@
 #include "core/protocol.h"
 #include "core/util.h"
 
+#include <sodium.h>
+
 #include <cassert>
 #include <cstdio>
 #include <filesystem>
@@ -56,8 +58,10 @@ static void testCrypto() {
     b.nickname = "bob";
 
     SecureSession sa, sb;
-    auto ha = sa.makeHello(a);
-    auto hb = sb.makeHello(b);
+    auto ha = sa.makeHello(a, "account-alice", "cert-alice");
+    auto hb = sb.makeHello(b, "account-bob", "cert-bob");
+    CHECK(ha.accountId == "account-alice");
+    CHECK(hb.deviceCert == "cert-bob");
     CHECK(sa.acceptHello(hb));
     CHECK(sb.acceptHello(ha));
     CHECK(sa.ready() && sb.ready());
@@ -79,6 +83,69 @@ static void testCrypto() {
     auto bad = ct;
     bad.back() ^= 0xff;
     CHECK(!sb.open(bad).has_value());
+}
+
+static std::string base64Url(const std::vector<uint8_t>& data) {
+    size_t len = sodium_base64_encoded_len(data.size(),
+                                           sodium_base64_VARIANT_URLSAFE_NO_PADDING);
+    std::string out(len, '\0');
+    sodium_bin2base64(out.data(), out.size(), data.data(), data.size(),
+                      sodium_base64_VARIANT_URLSAFE_NO_PADDING);
+    while (!out.empty() && out.back() == '\0') out.pop_back();
+    return out;
+}
+
+static void putU64BE(std::vector<uint8_t>& out, uint64_t v) {
+    for (int i = 0; i < 8; ++i) out.push_back(uint8_t((v >> (8 * (7 - i))) & 0xff));
+}
+
+static void testDeviceCertificate() {
+    Identity server = Identity::generate();
+    std::array<uint8_t, 16> accountId{}, deviceId{};
+    Key32 accountKey{};
+    auto a = randomBytes(16), d = randomBytes(16), k = randomBytes(32);
+    std::memcpy(accountId.data(), a.data(), 16);
+    std::memcpy(deviceId.data(), d.data(), 16);
+    std::memcpy(accountKey.data(), k.data(), 32);
+    std::string handle = "alice";
+    uint64_t issued = uint64_t(std::time(nullptr));
+    uint64_t expires = issued + 3600;
+
+    std::vector<uint8_t> body = {'R', 'W', 'C', '2'};
+    body.insert(body.end(), accountId.begin(), accountId.end());
+    body.insert(body.end(), deviceId.begin(), deviceId.end());
+    body.insert(body.end(), accountKey.begin(), accountKey.end());
+    body.push_back(1);
+    putU64BE(body, issued);
+    putU64BE(body, expires);
+    body.push_back(uint8_t(handle.size() >> 8));
+    body.push_back(uint8_t(handle.size() & 0xff));
+    body.insert(body.end(), handle.begin(), handle.end());
+    auto sig = server.sign(body);
+    body.insert(body.end(), sig.begin(), sig.end());
+    auto encoded = base64Url(body);
+    auto cert = verifyDeviceCertificate(encoded, server.pk);
+    CHECK(cert.has_value());
+    if (cert) {
+        CHECK(cert->handle == handle);
+        CHECK(cert->status == 1);
+        CHECK(cert->accountId == "00000000-0000-0000-0000-000000000000" ||
+              cert->accountId.size() == 36);
+        CHECK(std::memcmp(cert->devicePub.data(), accountKey.data(), 32) == 0);
+        HandshakeHello hello;
+        hello.idPk = accountKey;
+        hello.accountId = cert->accountId;
+        hello.deviceCert = encoded;
+        auto peer = verifyPeerAccount(hello, server.pk);
+        CHECK(peer.has_value());
+        if (peer) CHECK(peer->handle == handle);
+        hello.accountId = "different-account";
+        CHECK(!verifyPeerAccount(hello, server.pk).has_value());
+    }
+
+    // Tampering with the handle must invalidate the signature.
+    body[87] ^= 1;
+    CHECK(!verifyDeviceCertificate(base64Url(body), server.pk).has_value());
 }
 
 static void testFiles() {
@@ -108,6 +175,7 @@ int main() {
     testArchive();
     testFrame();
     testCrypto();
+    testDeviceCertificate();
     testFiles();
     if (failures == 0) {
         std::printf("selftest: all checks passed\n");

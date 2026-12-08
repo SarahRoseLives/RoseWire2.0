@@ -4,6 +4,7 @@
 #include <imgui.h>
 
 #include <deque>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -11,14 +12,19 @@ struct GLFWwindow;
 
 namespace rw {
 
+class AccountClient;
+class AdminUi;
+
 class App {
 public:
-    App(NetworkClient& net, GLFWwindow* window);
+    App(NetworkClient& net, GLFWwindow* window, AccountClient* account = nullptr);
+    ~App();
 
     void draw();
 
     void setResetLayout(bool v) { resetLayout_ = v; }
     void setNeedsInitialLayout(bool v) { needsInitialLayout_ = v; }
+    void setAccountLabel(const std::string& label) { accountLabel_ = label; }
 
 private:
     void drawMenuBar(NetState& st);
@@ -33,6 +39,7 @@ private:
     void drawMetrics(NetState& st);
     void drawToasts();
     void collectToasts(NetState& st);
+    void drawAdmin();
 
     void drawCreateChannelDialog(NetState& st);
     void drawBrowseChannelsDialog(NetState& st);
@@ -47,6 +54,9 @@ private:
 
     NetworkClient& net_;
     GLFWwindow* window_ = nullptr;
+    AccountClient* account_ = nullptr;
+    std::unique_ptr<AdminUi> adminUi_;
+    bool showAdmin_ = false;
 
     bool layoutBuilt_ = false;
     int resizeRebuilds_ = 0;
@@ -81,6 +91,7 @@ private:
     char inviteCodeInput_[2048] = {0};
     char invitePeerFilter_[64] = {0};
 
+    std::string accountLabel_;
     std::string selectedChannel_;
     std::string selectedPeer_;
     std::string requestedFilesChannel_;

@@ -16,6 +16,7 @@ option(ROSEWIRE_BUILD_GUI "Build the Dear ImGui desktop client" ON)
 
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
+find_package(CURL REQUIRED)
 pkg_check_modules(SODIUM REQUIRED IMPORTED_TARGET libsodium)
 find_package(LibDataChannel REQUIRED)
 
@@ -56,6 +57,13 @@ target_include_directories(rosewire_core PUBLIC src)
 target_link_libraries(rosewire_core PUBLIC PkgConfig::SODIUM Threads::Threads)
 
 # ---------------------------------------------------------------------------
+# Account/control-plane client (usable by GUI and headless tools)
+# ---------------------------------------------------------------------------
+add_library(rosewire_account STATIC src/client/account.cpp)
+target_include_directories(rosewire_account PUBLIC src third_party)
+target_link_libraries(rosewire_account PUBLIC rosewire_core CURL::libcurl Threads::Threads)
+
+# ---------------------------------------------------------------------------
 # Client engine (headless-capable: no ImGui/GLFW here)
 # ---------------------------------------------------------------------------
 add_library(rosewire_client_core STATIC
@@ -70,8 +78,13 @@ target_link_libraries(rosewire_client_core PUBLIC rosewire_core LibDataChannel::
 # ---------------------------------------------------------------------------
 # Bootstrap server
 # ---------------------------------------------------------------------------
-add_executable(rosewire-bootstrap src/server/main.cpp src/server/bootstrap.cpp)
-target_link_libraries(rosewire-bootstrap PRIVATE rosewire_core)
+add_executable(rosewire-bootstrap
+  src/server/main.cpp
+  src/server/bootstrap.cpp
+  src/server/account_verifier.cpp
+)
+target_include_directories(rosewire-bootstrap PRIVATE third_party)
+target_link_libraries(rosewire-bootstrap PRIVATE rosewire_core CURL::libcurl)
 
 # ---------------------------------------------------------------------------
 # Headless peer (for servers/VPS NAT testing)
@@ -86,9 +99,11 @@ if(ROSEWIRE_BUILD_GUI)
   add_executable(rosewire
     src/client/main.cpp
     src/client/app.cpp
+    src/client/admin_ui.cpp
+    src/client/auth_ui.cpp
     src/client/theme.cpp
   )
-  target_link_libraries(rosewire PRIVATE rosewire_client_core imgui PkgConfig::GLFW OpenGL::GL)
+  target_link_libraries(rosewire PRIVATE rosewire_client_core rosewire_account imgui PkgConfig::GLFW OpenGL::GL)
   install(TARGETS rosewire RUNTIME DESTINATION bin)
 endif()
 
@@ -123,6 +138,10 @@ target_link_libraries(rosewire-automeshtest PRIVATE rosewire_client_core)
 
 add_executable(rosewire-loadtest tests/loadtest.cpp)
 target_link_libraries(rosewire-loadtest PRIVATE rosewire_client_core)
+
+# Requires a running control service; run manually or against deploy/compose.yaml.
+add_executable(rosewire-accounttest tests/accounttest.cpp)
+target_link_libraries(rosewire-accounttest PRIVATE rosewire_account)
 
 enable_testing()
 add_test(NAME selftest COMMAND rosewire-selftest)

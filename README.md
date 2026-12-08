@@ -8,15 +8,26 @@ WebRTC/ICE, TCP, or TURN; relays only see ciphertext.
 The desktop client is C++20 + Dear ImGui. A headless peer is included for
 servers, testing, and NAT/load experiments.
 
-> **Status: early alpha.** Linux only. Local TCP-only tests reach 100 concurrent
-> clients with zero missing messages, but this is not yet validated over public
-> WebRTC/TURN paths, at 100-client file-transfer load, or under real packet loss.
-> Do not treat this as a public-launch-ready network yet.
+> **Status: early alpha.** Linux only. A v2 identity/control plane is deployed
+> for testing at `https://rosewire.network`: no-email accounts, device-bound
+> login, recovery codes, sessions, bans, account-bound bootstrap/P2P admission,
+> and key-identified in-client admin. Channels and mesh are still v1. Hosted
+> rooms, room-scoped moderation, file-transfer load, and public-launch abuse
+> controls are unfinished. Do not treat this as public-launch ready.
 
 ![RoseWire](docs/screenshot.png)
 
 ## What works
 
+- Operator-controlled v2 accounts: permanent handles, device-bound login,
+  one-time recovery codes, revocable sessions, and server-enforced bans.
+- Account-bound bootstrap admission using signed device certificates and a
+  60-second ban recheck. Legacy clients can be rejected.
+- Direct P2P handshakes carry and verify account/device certificates and the
+  server-verified handle. Account-bound clients reject unbound peers.
+- Key-identified network administration: the operator's device key is configured
+  on the server, and the client surfaces account/ban/audit controls only for
+  that account. Room-owner moderation will use the same account-role model.
 - Ed25519 identities and X25519/XSalsa20-Poly1305 session encryption.
 - WebRTC/ICE direct links, TCP direct links, TURN relay, peer relay, and
   bootstrap relay fallback.
@@ -39,12 +50,14 @@ Dependencies:
 - CMake >= 3.20, Ninja/Make, C++20 compiler
 - libsodium
 - libdatachannel >= 0.24
+- libcurl
 - GUI only: GLFW 3, OpenGL 3.3
+- Go 1.26+ and Docker/PostgreSQL for the account service
 
 Arch Linux:
 
 ```sh
-sudo pacman -S --needed cmake ninja glfw libsodium libdatachannel
+sudo pacman -S --needed cmake ninja glfw libsodium libdatachannel curl go docker
 ```
 
 Debian does not package libdatachannel; `scripts/vps-debian.sh` builds it from
@@ -64,34 +77,98 @@ cmake --build build --target rosewire-bootstrap rosewire-headless
 ```
 
 Binaries: `build/rosewire` (GUI), `rosewire-bootstrap`, `rosewire-headless`,
-and the test/load executables.
+`rosewire-accounttest`, and the test/load executables.
+
+## v2 account service
+
+The desktop client now opens an account gate before starting the P2P network.
+It defaults to `https://rosewire.network`. For local development, start
+PostgreSQL and the control service and pass `--account-server
+http://127.0.0.1:8080`:
+
+```sh
+cd deploy
+ADMIN_TOKEN=dev-admin-token-change-me docker compose up --build
+```
+
+This exposes the public API on `127.0.0.1:8080` and the admin API on
+`127.0.0.1:8081`. To enable in-client network administration, register the
+operator account, use **Network → Copy Device Public Key** in the client, and
+set `ADMIN_KEY` to that 64-character hex key before restarting the control
+service and signing in again. Admin capability is tied to the current device
+key, so only sessions authenticated with that key see **Admin → Network
+Admin...**; other accounts and other devices do not. See
+`services/control/README.md` for direct Go/PostgreSQL setup.
+
+Account registration, login, recovery, and bans are handled by this service.
+There is no email. Recovery codes are shown once and must be saved by the user.
+
+To make the bootstrap enforce account status, start it with the control service
+token:
+
+```sh
+./build/rosewire-bootstrap --port 9447 \
+  --control-url http://127.0.0.1:8080 \
+  --service-token dev-service-token-change-me \
+  --require-accounts
+```
+
+The bootstrap verifies the device certificate and challenge signature, replaces
+the claimed nickname with the verified account handle, and rechecks accounts
+every minute so bans close connected clients. `ROSEWIRE_CONTROL_URL` and
+`ROSEWIRE_SERVICE_TOKEN` can replace the flags.
 
 ## Quick start
 
-The client defaults to `rosewire.network:9447`. For a local test, start a local
-bootstrap and point both clients at it:
+The client defaults to the deployed test service:
 
 ```sh
-./build/rosewire-bootstrap --port 9447
+./build/rosewire
+```
 
-./build/rosewire --bootstrap 127.0.0.1:9447 --nick alice \
-  --share ~/RoseWire/shared --downloads ~/RoseWire/downloads
+Register a handle and save the recovery codes. Network admin capability is tied
+to the operator's configured `ADMIN_KEY`; ordinary accounts do not see admin
+controls.
 
-./build/rosewire --bootstrap 127.0.0.1:9447 --nick bob \
-  --share ~/RoseWire/shared-bob --downloads ~/RoseWire/downloads-bob \
+For an isolated local test, start a local account service and bootstrap:
+
+```sh
+cd deploy && ADMIN_TOKEN=dev-admin-token-change-me docker compose up -d --build && cd ..
+
+./build/rosewire-bootstrap --port 9447 \
+  --control-url http://127.0.0.1:8080 \
+  --service-token dev-service-token-change-me \
+  --require-accounts
+
+./build/rosewire --bootstrap 127.0.0.1:9447 --account-server http://127.0.0.1:8080 \
+  --nick alice --share ~/RoseWire/shared --downloads ~/RoseWire/downloads
+
+./build/rosewire --bootstrap 127.0.0.1:9447 --account-server http://127.0.0.1:8080 \
+  --nick bob --share ~/RoseWire/shared-bob --downloads ~/RoseWire/downloads-bob \
   --config ~/.config/rosewire-bob
 ```
 
 Use different `--config`, `--share`, and `--downloads` paths for clients on the
-same machine. `scripts/demo.sh` launches a local pair.
+same machine. `--account-server` can also be set with `ROSEWIRE_ACCOUNT_URL`.
+`scripts/demo.sh` still launches only the legacy P2P pair and does not create
+accounts, so the GUI account gate must be completed against a running control
+service.
 
-Headless example:
+The deployed bootstrap requires accounts. Use a local bootstrap without
+`--require-accounts` for legacy/headless tests.
+
+Headless example (legacy local bootstrap only):
 
 ```sh
-./build/rosewire-headless --bootstrap rosewire.network:9447 --nick node \
+./build/rosewire-bootstrap --port 9447
+./build/rosewire-headless --bootstrap 127.0.0.1:9447 --nick node \
   --share ~/shared --downloads ~/dl --config ~/.config/rosewire-node \
   --seconds 120 --say "hello"
 ```
+
+`rosewire-headless` does not yet present a v2 account certificate, so it cannot
+join the account-bound production bootstrap. Use the local bootstrap with
+account enforcement disabled for headless testing.
 
 Use `--help` for all client and headless options.
 
@@ -129,6 +206,9 @@ Relayed WebRTC is rate-limited to roughly 640 KiB/s for stability.
 ```sh
 ctest --test-dir build --output-on-failure
 
+cd services/control && go test ./...
+ROSEWIRE_ACCOUNT_URL=http://127.0.0.1:8080 ./build/rosewire-accounttest
+
 ./build/rosewire-loadtest --clients 100 --messages 5 --wait 90
 ```
 
@@ -150,13 +230,23 @@ public-internet or file-transfer benchmarks.
   signalling/relay metadata, but not application plaintext.
 - Relays and TURN see ciphertext.
 - Public rooms are open; shared file names/transfers are visible to members.
+- v2 accounts are operator-issued and direct P2P handshakes verify the account
+  binding, but live bans are not yet pushed to established P2P links. Channels
+  and mesh still use raw Ed25519 identities.
+- Network admins can ban accounts; there is no room-scoped moderation or
+  content moderation yet.
 - Mesh keys are random and creator-signed, but epoch persistence/rotation and
   recovery when every key holder is offline are incomplete.
-- No network-wide moderation. Block/mute is local; public rooms are cooperative.
+- No room-scoped moderation or content moderation. Network account bans exist;
+  block/mute stays local.
 
 ## Known gaps
 
 - Windows build/package and code signing are not done.
+- Hosted rooms, room-owner moderation, donation privileges, and automated
+  abuse controls are not implemented yet. Network admin controls are account-key
+  based, not room-scoped.
+- No live ban/revocation propagation to already-established P2P links.
 - No public-launch privacy/terms/abuse/security docs or operator tooling.
 - Bootstrap transport is plaintext; TLS and stronger rate limits are pending.
 - Inbound connection budgeting is incomplete.

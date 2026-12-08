@@ -1,0 +1,402 @@
+#include "client/account.h"
+#include "core/util.h"
+
+#include <nlohmann/json.hpp>
+
+#include <curl/curl.h>
+
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+
+namespace fs = std::filesystem;
+using json = nlohmann::json;
+
+namespace rw {
+namespace {
+
+size_t writeResponse(char* ptr, size_t size, size_t nmemb, void* userdata) {
+    auto* out = static_cast<std::string*>(userdata);
+    out->append(ptr, size * nmemb);
+    return size * nmemb;
+}
+
+std::string trimUrl(std::string url) {
+    while (!url.empty() && url.back() == '/') url.pop_back();
+    return url;
+}
+
+std::string errorFromJson(const std::string& response, long status) {
+    try {
+        auto j = json::parse(response);
+        if (j.contains("error") && j["error"].is_string()) return j["error"].get<std::string>();
+    } catch (...) {
+    }
+    return "account server returned HTTP " + std::to_string(status);
+}
+
+} // namespace
+
+AccountClient::AccountClient(std::string serverUrl, std::string configDir)
+    : serverUrl_(trimUrl(std::move(serverUrl))), configDir_(std::move(configDir)) {
+    static bool curlInit = false;
+    if (!curlInit) {
+        curl_global_init(CURL_GLOBAL_DEFAULT);
+        curlInit = true;
+    }
+}
+
+std::string AccountClient::sessionPath() const { return configDir_ + "/account.json"; }
+
+bool AccountClient::request(const std::string& method, const std::string& path,
+                            const std::string& body, std::string& response,
+                            bool authenticated, std::string& err, int* httpStatus) {
+    response.clear();
+    CURL* curl = curl_easy_init();
+    if (!curl) {
+        err = "could not initialize HTTP client";
+        return false;
+    }
+    std::string url = serverUrl_ + path;
+    struct curl_slist* headers = nullptr;
+    headers = curl_slist_append(headers, "Accept: application/json");
+    if (!body.empty()) headers = curl_slist_append(headers, "Content-Type: application/json");
+    if (authenticated && !accessToken_.empty()) {
+        std::string auth = "Authorization: Bearer " + accessToken_;
+        headers = curl_slist_append(headers, auth.c_str());
+    }
+
+    curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeResponse);
+    curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "RoseWire/0.1");
+    if (method == "POST") {
+        curl_easy_setopt(curl, CURLOPT_POST, 1L);
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.c_str());
+        curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
+    } else if (method != "GET") {
+        curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, method.c_str());
+    }
+
+    CURLcode rc = curl_easy_perform(curl);
+    long status = 0;
+    curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+    if (httpStatus) *httpStatus = int(status);
+    if (rc != CURLE_OK) {
+        err = std::string("cannot reach account server: ") + curl_easy_strerror(rc);
+        return false;
+    }
+    if (status < 200 || status >= 300) {
+        err = errorFromJson(response, status);
+        return false;
+    }
+    return true;
+}
+
+bool AccountClient::adminRequest(const std::string& method, const std::string& path,
+                                 const std::string& body, std::string& response,
+                                 std::string& err) {
+    int status = 0;
+    if (request(method, path, body, response, true, err, &status)) return true;
+    if (status != 401) return false;
+    if (!refreshSession(err)) return false;
+    return request(method, path, body, response, true, err, nullptr);
+}
+
+bool AccountClient::applyAuthJson(const std::string& response, std::string& err) {
+    try {
+        auto j = json::parse(response);
+        if (!j.contains("account") || !j.contains("device") ||
+            !j.contains("access_token") || !j.contains("refresh_token")) {
+            err = "account server returned an incomplete response";
+            return false;
+        }
+        const auto& a = j["account"];
+        const auto& d = j["device"];
+        info_.accountId = a.value("id", "");
+        info_.handle = a.value("handle", "");
+        info_.status = a.value("status", "");
+        info_.role = a.value("role", "");
+        info_.admin = a.value("admin", false);
+        info_.trustLevel = a.value("trust_level", 0);
+        info_.deviceId = d.value("id", "");
+        info_.deviceName = d.value("name", "");
+        info_.deviceCert = j.value("device_cert", "");
+        info_.serverSigningKey = j.value("server_signing_key", "");
+        accessToken_ = j.value("access_token", "");
+        refreshToken_ = j.value("refresh_token", "");
+        recoveryCodes_.clear();
+        if (j.contains("recovery_codes") && j["recovery_codes"].is_array()) {
+            for (const auto& code : j["recovery_codes"])
+                if (code.is_string()) recoveryCodes_.push_back(code.get<std::string>());
+        }
+        haveSession_ = !accessToken_.empty() && !refreshToken_.empty();
+        if (!haveSession_) {
+            err = "account server returned empty credentials";
+            return false;
+        }
+        return true;
+    } catch (const std::exception& e) {
+        err = std::string("invalid account server response: ") + e.what();
+        return false;
+    }
+}
+
+bool AccountClient::saveSession(const std::string& errPrefix) const {
+    try {
+        std::error_code ec;
+        fs::create_directories(configDir_, ec);
+        json j = {
+            {"account_id", info_.accountId},
+            {"handle", info_.handle},
+            {"status", info_.status},
+            {"role", info_.role},
+            {"admin", info_.admin},
+            {"trust_level", info_.trustLevel},
+            {"device_id", info_.deviceId},
+            {"device_name", info_.deviceName},
+            {"device_cert", info_.deviceCert},
+            {"server_signing_key", info_.serverSigningKey},
+            {"refresh_token", refreshToken_},
+            {"server_url", serverUrl_},
+        };
+        std::string tmp = sessionPath() + ".tmp";
+        {
+            std::ofstream out(tmp, std::ios::trunc);
+            if (!out) return false;
+            out << j.dump(2) << "\n";
+        }
+        fs::permissions(tmp, fs::perms::owner_read | fs::perms::owner_write,
+                        fs::perm_options::replace, ec);
+        fs::rename(tmp, sessionPath(), ec);
+        if (ec) {
+            fs::remove(sessionPath(), ec);
+            fs::rename(tmp, sessionPath(), ec);
+        }
+        if (ec) {
+            std::fprintf(stderr, "%s: %s\n", errPrefix.c_str(), ec.message().c_str());
+            return false;
+        }
+        return true;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "%s: %s\n", errPrefix.c_str(), e.what());
+        return false;
+    }
+}
+
+void AccountClient::clearSession() {
+    accessToken_.clear();
+    refreshToken_.clear();
+    pendingChallengeId_.clear();
+    info_ = {};
+    recoveryCodes_.clear();
+    haveSession_ = false;
+    std::error_code ec;
+    fs::remove(sessionPath(), ec);
+}
+
+bool AccountClient::loadSession(std::string& err) {
+    err.clear();
+    std::ifstream in(sessionPath());
+    if (!in) return false;
+    try {
+        json j;
+        in >> j;
+        info_.accountId = j.value("account_id", "");
+        info_.handle = j.value("handle", "");
+        info_.status = j.value("status", "");
+        info_.role = j.value("role", "");
+        info_.admin = j.value("admin", false);
+        info_.trustLevel = j.value("trust_level", 0);
+        info_.deviceId = j.value("device_id", "");
+        info_.deviceName = j.value("device_name", "");
+        info_.deviceCert = j.value("device_cert", "");
+        info_.serverSigningKey = j.value("server_signing_key", "");
+        refreshToken_ = j.value("refresh_token", "");
+        if (refreshToken_.empty()) return false;
+        if (!refreshSession(err)) return false;
+        return true;
+    } catch (const std::exception& e) {
+        err = std::string("could not read saved account: ") + e.what();
+        return false;
+    }
+}
+
+bool AccountClient::refreshSession(std::string& err) {
+    json body = {{"refresh_token", refreshToken_}};
+    std::string response;
+    if (!request("POST", "/v2/auth/refresh", body.dump(), response, false, err)) return false;
+    if (!applyAuthJson(response, err)) return false;
+    saveSession("could not save refreshed session");
+    return true;
+}
+
+bool AccountClient::registerAccount(const std::string& handle, const std::string& password,
+                                    const Identity& identity, std::string& err) {
+    json body = {
+        {"handle", handle},
+        {"password", password},
+        {"device_public_key", identity.idHex()},
+        {"device_name", "desktop"},
+    };
+    std::string response;
+    if (!request("POST", "/v2/accounts/register", body.dump(), response, false, err))
+        return false;
+    if (!applyAuthJson(response, err)) return false;
+    saveSession("could not save account");
+    return true;
+}
+
+bool AccountClient::login(const std::string& handle, const std::string& password,
+                          const Identity& identity, std::string& err) {
+    json startBody = {
+        {"handle", handle},
+        {"password", password},
+        {"device_public_key", identity.idHex()},
+    };
+    std::string response;
+    if (!request("POST", "/v2/accounts/login/start", startBody.dump(), response, false, err))
+        return false;
+    try {
+        auto j = json::parse(response);
+        pendingChallengeId_ = j.value("challenge_id", "");
+        std::string challengeHex = j.value("challenge", "");
+        if (pendingChallengeId_.empty() || challengeHex.empty()) {
+            err = "account server did not return a login challenge";
+            return false;
+        }
+        auto challenge = hexDecode(challengeHex);
+        auto sig = identity.sign(challenge);
+        json finishBody = {
+            {"challenge_id", pendingChallengeId_},
+            {"signature", hexEncode(sig)},
+        };
+        if (!request("POST", "/v2/accounts/login/finish", finishBody.dump(), response, false, err))
+            return false;
+        if (!applyAuthJson(response, err)) return false;
+        saveSession("could not save account");
+        pendingChallengeId_.clear();
+        return true;
+    } catch (const std::exception& e) {
+        err = std::string("invalid login response: ") + e.what();
+        return false;
+    }
+}
+
+bool AccountClient::recoverAccount(const std::string& handle, const std::string& recoveryCode,
+                                   const std::string& newPassword, const Identity& identity,
+                                   std::string& err) {
+    json body = {
+        {"handle", handle},
+        {"recovery_code", recoveryCode},
+        {"new_password", newPassword},
+        {"device_public_key", identity.idHex()},
+        {"device_name", "desktop"},
+    };
+    std::string response;
+    if (!request("POST", "/v2/accounts/recover", body.dump(), response, false, err))
+        return false;
+    if (!applyAuthJson(response, err)) return false;
+    saveSession("could not save recovered account");
+    return true;
+}
+
+static std::string urlEncode(const std::string& value) {
+    CURL* curl = curl_easy_init();
+    if (!curl) return value;
+    char* escaped = curl_easy_escape(curl, value.c_str(), int(value.size()));
+    std::string out = escaped ? escaped : value;
+    if (escaped) curl_free(escaped);
+    curl_easy_cleanup(curl);
+    return out;
+}
+
+bool AccountClient::listAccounts(const std::string& query, std::vector<ManagedAccount>& out,
+                                 std::string& err) {
+    out.clear();
+    std::string path = "/v2/manage/accounts";
+    if (!query.empty()) path += "?q=" + urlEncode(query);
+    std::string response;
+    if (!adminRequest("GET", path, "", response, err)) return false;
+    try {
+        auto j = json::parse(response);
+        if (!j.contains("accounts") || !j["accounts"].is_array()) {
+            err = "account server returned no account list";
+            return false;
+        }
+        for (const auto& a : j["accounts"]) {
+            ManagedAccount m;
+            m.id = a.value("id", "");
+            m.handle = a.value("handle", "");
+            m.status = a.value("status", "");
+            m.role = a.value("role", "");
+            m.trustLevel = a.value("trust_level", 0);
+            m.createdAt = a.value("created_at", "");
+            if (!m.id.empty()) out.push_back(m);
+        }
+        return true;
+    } catch (const std::exception& e) {
+        err = std::string("invalid account list: ") + e.what();
+        return false;
+    }
+}
+
+bool AccountClient::banAccount(const std::string& accountId, const std::string& reason,
+                               std::string& err) {
+    json body = {{"account_id", accountId}, {"reason", reason}};
+    std::string response;
+    return adminRequest("POST", "/v2/manage/accounts/ban", body.dump(), response, err);
+}
+
+bool AccountClient::unbanAccount(const std::string& accountId, std::string& err) {
+    json body = {{"account_id", accountId}};
+    std::string response;
+    return adminRequest("POST", "/v2/manage/accounts/unban", body.dump(), response, err);
+}
+
+bool AccountClient::listAudit(std::vector<AuditEntry>& out, std::string& err) {
+    out.clear();
+    std::string response;
+    if (!adminRequest("GET", "/v2/manage/audit?limit=100", "", response, err)) return false;
+    try {
+        auto j = json::parse(response);
+        if (!j.contains("entries") || !j["entries"].is_array()) {
+            err = "account server returned no audit entries";
+            return false;
+        }
+        for (const auto& e : j["entries"]) {
+            AuditEntry a;
+            a.actor = e.value("actor", "");
+            a.action = e.value("action", "");
+            a.target = e.value("target", "");
+            a.metadata = e.value("metadata", "");
+            a.sourceIp = e.value("source_ip", "");
+            a.createdAt = e.value("created_at", "");
+            out.push_back(a);
+        }
+        return true;
+    } catch (const std::exception& e) {
+        err = std::string("invalid audit list: ") + e.what();
+        return false;
+    }
+}
+
+bool AccountClient::logout(std::string& err) {
+    if (haveSession_ && !accessToken_.empty()) {
+        std::string response;
+        std::string ignored;
+        request("POST", "/v2/auth/logout", "", response, true, ignored);
+    }
+    clearSession();
+    (void)err;
+    return true;
+}
+
+} // namespace rw

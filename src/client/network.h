@@ -31,6 +31,10 @@ struct ClientConfig {
     std::string shareDir;
     std::string downloadDir;
     std::string configDir;
+    std::string accountId;         // v2 account binding (empty for legacy/headless)
+    std::string accountDeviceId;
+    std::string accountDeviceCert;
+    std::string accountSigningKey; // control-service Ed25519 public key, hex
     std::string nickname = "anonymous";
     uint16_t listenPort = 0;
     bool forceRelay = false;
@@ -58,6 +62,7 @@ const char* routeLabel(RouteKind k);
 
 struct NetPeer {
     std::string id;
+    std::string accountId;
     std::string nickname;
     std::string host;
     uint16_t port = 0;
@@ -265,6 +270,7 @@ private:
         std::shared_ptr<SecureSession> sec;
         std::vector<uint8_t> localHello;
         std::string peerId;         // known once authenticated
+        std::string accountId;
         std::string expectedPeer;   // for relay targets
         std::string nickname;
         int rank = 0;

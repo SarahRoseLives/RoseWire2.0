@@ -27,6 +27,27 @@ struct Identity {
                        const std::vector<uint8_t>& sig);
 };
 
+struct DeviceCertificate {
+    std::string accountId;
+    std::string deviceId;
+    std::string handle;
+    Key32 devicePub{};
+    uint8_t status = 0;
+    uint64_t issued = 0;
+    uint64_t expires = 0;
+};
+
+// Verify a server-issued v2 device certificate. This checks the Ed25519
+// signature, status, and expiry; callers still need to compare the account ID
+// and device key with the identity being authenticated.
+std::optional<DeviceCertificate> verifyDeviceCertificate(const std::string& encoded,
+                                                         const Key32& signingKey);
+
+struct PeerAccount {
+    std::string accountId;
+    std::string handle;
+};
+
 std::vector<uint8_t> randomBytes(size_t n);
 std::vector<uint8_t> hashBlob(const void* data, size_t n);
 std::vector<uint8_t> hashBlob(const std::vector<uint8_t>& data);
@@ -47,15 +68,23 @@ struct HandshakeHello {
     Key32 ephPk{};
     std::vector<uint8_t> sig;
     std::string nickname;
+    std::string accountId;
+    std::string deviceCert;
 
     std::vector<uint8_t> encode() const;
     static std::optional<HandshakeHello> decode(const std::vector<uint8_t>& data);
 };
 
+// Validate a peer's account binding against a pinned control-service key.
+std::optional<PeerAccount> verifyPeerAccount(const HandshakeHello& hello,
+                                              const Key32& signingKey);
+
 class SecureSession {
 public:
-    // Build our outbound HELLO. Call once per session.
-    HandshakeHello makeHello(const Identity& id);
+    // Build our outbound HELLO. Call once per session. accountId/deviceCert
+    // may be empty for legacy/headless peers.
+    HandshakeHello makeHello(const Identity& id, const std::string& accountId = {},
+                             const std::string& deviceCert = {});
 
     // Verify the peer's HELLO and derive the session keys. Returns false on
     // signature/validation failure.

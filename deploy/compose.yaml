@@ -1,0 +1,41 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: rosewire
+      POSTGRES_USER: rosewire
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-devpass-change-me}
+    volumes:
+      - rosewire-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rosewire -d rosewire"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  control:
+    build:
+      context: ../services/control
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://rosewire:${POSTGRES_PASSWORD:-devpass-change-me}@postgres:5432/rosewire?sslmode=disable
+      HTTP_ADDR: 0.0.0.0:8080
+      ADMIN_ADDR: 0.0.0.0:8081
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-dev-admin-token-change-me}
+      ADMIN_KEY: ${ADMIN_KEY:-}
+      SERVICE_TOKEN: ${SERVICE_TOKEN:-dev-service-token-change-me}
+      RECOVERY_PEPPER: ${RECOVERY_PEPPER:-dev-recovery-pepper-change-me}
+      SIGNING_KEY_FILE: /data/account_signing.key
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8081:8081"
+    volumes:
+      - rosewire-control:/data
+
+volumes:
+  rosewire-pg:
+  rosewire-control:

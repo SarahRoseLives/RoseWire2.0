@@ -1440,6 +1440,11 @@ void NetworkClient::sendRegister() {
     w.str(cfg_.nickname);
     w.u16(cfg_.listenPort);
     w.b(true);
+    if (!cfg_.accountId.empty()) {
+        w.str(cfg_.accountId);
+        w.str(cfg_.accountDeviceId);
+        w.str(cfg_.accountDeviceCert);
+    }
     sendPayload(*c, w.take());
 }
 
@@ -1579,6 +1584,14 @@ void NetworkClient::handleBootstrap(Conn& c, const std::vector<uint8_t>& payload
     uint16_t type = r.u16();
     if (!r.ok()) return;
     switch (Msg(type)) {
+    case Msg::RegisterChallenge: {
+        auto challenge = r.bytes();
+        if (!r.ok() || challenge.empty()) break;
+        Writer w = message(Msg::RegisterAuth);
+        w.bytes(identity_.sign(challenge));
+        sendPayload(c, w.take());
+        break;
+    }
     case Msg::RegisterOk: {
         c.registered = true;
         bootstrapAttempts_ = 0;
@@ -1848,7 +1861,7 @@ uint64_t NetworkClient::makeDirectChannel(int fd, bool initiator, std::string ex
     ch->expectedPeer = std::move(expectedPeer);
     ch->created = nowMs();
     ch->sec = std::make_shared<SecureSession>();
-    auto hello = ch->sec->makeHello(identity_);
+    auto hello = ch->sec->makeHello(identity_, cfg_.accountId, cfg_.accountDeviceCert);
     ch->haveLocal = true;
     Writer hw = message(Msg::Hello);
     hw.bytes(hello.encode());
@@ -1873,7 +1886,7 @@ uint64_t NetworkClient::makeWebRtcChannel(int linkId, bool initiator, std::strin
     ch->expectedPeer = std::move(expectedPeer);
     ch->created = nowMs();
     ch->sec = std::make_shared<SecureSession>();
-    auto hello = ch->sec->makeHello(identity_);
+    auto hello = ch->sec->makeHello(identity_, cfg_.accountId, cfg_.accountDeviceCert);
     ch->haveLocal = true;
     Writer hw = message(Msg::Hello);
     hw.bytes(hello.encode());
@@ -1898,7 +1911,7 @@ uint64_t NetworkClient::makeCircuitChannel(int carrierFd, uint64_t cid, bool ini
     ch->expectedPeer = std::move(peer);
     ch->created = nowMs();
     ch->sec = std::make_shared<SecureSession>();
-    auto hello = ch->sec->makeHello(identity_);
+    auto hello = ch->sec->makeHello(identity_, cfg_.accountId, cfg_.accountDeviceCert);
     ch->haveLocal = true;
     Writer hw = message(initiator ? Msg::Hello : Msg::HelloAck);
     hw.bytes(hello.encode());
@@ -1963,7 +1976,7 @@ void NetworkClient::channelHandleHandshake(Channel& ch, uint16_t type, Reader& r
         return;
     }
     if (!ch.haveLocal) {
-        auto mine = ch.sec->makeHello(identity_);
+        auto mine = ch.sec->makeHello(identity_, cfg_.accountId, cfg_.accountDeviceCert);
         ch.haveLocal = true;
         Writer hw = message(Msg::HelloAck);
         hw.bytes(mine.encode());
@@ -1975,6 +1988,22 @@ void NetworkClient::channelHandleHandshake(Channel& ch, uint16_t type, Reader& r
     }
     ch.peerId = ch.sec->peerIdHex();
     ch.nickname = hello->nickname.empty() ? shortId(ch.peerId, 4, 4) : hello->nickname;
+    ch.accountId.clear();
+    if (!hello->accountId.empty() || !hello->deviceCert.empty()) {
+        Key32 serverKey{};
+        auto rawKey = hexDecode(cfg_.accountSigningKey);
+        if (rawKey.size() == 32) std::memcpy(serverKey.data(), rawKey.data(), 32);
+        auto account = verifyPeerAccount(*hello, serverKey);
+        if (!account) {
+            closeChannel(ch.id, true, "account certificate verification failed");
+            return;
+        }
+        ch.accountId = account->accountId;
+        if (!account->handle.empty()) ch.nickname = account->handle;
+    } else if (!cfg_.accountId.empty()) {
+        closeChannel(ch.id, true, "peer has no account binding");
+        return;
+    }
 
     if (!ch.initiator) {
         channelSendRaw(ch, ch.localHello);
@@ -2000,6 +2029,7 @@ void NetworkClient::channelSecured(Channel& ch) {
     {
         std::lock_guard<std::mutex> lk(stateMu_);
         NetPeer& p = ensurePeerLocked(ch.peerId);
+        p.accountId = ch.accountId;
         if (p.nickname.empty() || p.nickname == shortId(ch.peerId, 4, 4))
             p.nickname = ch.nickname;
     }

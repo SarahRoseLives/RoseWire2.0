@@ -16,6 +16,9 @@ void usage(const char* argv0) {
         "  --port <port>     Listen port (default: 9447)\n"
         "  --no-relay        Disable the bootstrap relay fallback\n"
         "  --data-dir <dir>  Public channel directory data (default ~/.local/share/rosewire)\n"
+        "  --control-url <url>  v2 account/control API for account-bound admission\n"
+        "  --service-token <t>  X-Service-Token for the control API\n"
+        "  --require-accounts   Reject clients without a verified v2 account\n"
         "  --quiet           Suppress log output\n"
         "  --help            Show this help\n",
         argv0);
@@ -29,6 +32,8 @@ int main(int argc, char** argv) {
         const char* home = getenv("HOME");
         opts.dataDir = std::string(home ? home : ".") + "/.local/share/rosewire";
     }
+    if (const char* v = getenv("ROSEWIRE_CONTROL_URL"); v && *v) opts.controlUrl = v;
+    if (const char* v = getenv("ROSEWIRE_SERVICE_TOKEN"); v && *v) opts.serviceToken = v;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         auto next = [&](std::string& out) -> bool {
@@ -46,6 +51,12 @@ int main(int argc, char** argv) {
             opts.relayEnabled = false;
         } else if (a == "--data-dir") {
             if (!next(opts.dataDir)) { usage(argv[0]); return 2; }
+        } else if (a == "--control-url") {
+            if (!next(opts.controlUrl)) { usage(argv[0]); return 2; }
+        } else if (a == "--service-token") {
+            if (!next(opts.serviceToken)) { usage(argv[0]); return 2; }
+        } else if (a == "--require-accounts") {
+            opts.requireAccounts = true;
         } else if (a == "--quiet") {
             opts.quiet = true;
         } else if (a == "--help" || a == "-h") {

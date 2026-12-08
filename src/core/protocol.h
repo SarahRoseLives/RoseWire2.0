@@ -9,7 +9,7 @@
 
 namespace rw {
 
-constexpr uint16_t kProtocolVersion = 1;
+constexpr uint16_t kProtocolVersion = 2;
 constexpr uint32_t kMaxFrame = 32u * 1024u * 1024u;
 constexpr size_t kChunkSize = 32u * 1024u;
 
@@ -21,6 +21,8 @@ enum class Msg : uint16_t {
     Pong = 5,
     Bye = 6,
     Error = 7,
+    RegisterChallenge = 8,
+    RegisterAuth = 9,
 
     RelayOpen = 20,
     RelayOpenOk = 21,

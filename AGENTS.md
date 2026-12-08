@@ -7,10 +7,14 @@ It uses a bootstrap server for discovery/signalling, direct WebRTC/TCP links,
 peer/bootstrap relays, TURN support, pairwise E2E sessions, channel manifests,
 and an auto gossip mesh for large public rooms.
 
-Current state: **early alpha**. It is not ready for a public launch. The latest
-local TCP-only load test passed with 100 concurrent clients and zero missing
-messages, but WebRTC/TURN, file-transfer load, abuse controls, packaging, and
-public operations are not finished.
+Current state: **early alpha**. It is not ready for a public launch. A v2
+identity/control plane is deployed for testing on `rosewire.network`:
+no-email accounts, device-bound login, recovery codes, sessions, key-based
+network admin, account-bound bootstrap admission, and account-bound direct P2P
+HELLO. Channels and mesh are still v1. The latest local TCP-only load test
+passed with 100 concurrent clients and zero missing messages, but WebRTC/TURN,
+hosted rooms, file-transfer load, abuse controls, packaging, and public
+operations are not finished.
 
 ## Ground rules
 
@@ -29,7 +33,10 @@ public operations are not finished.
 ## Build
 
 Linux dependencies: CMake >= 3.20, Ninja/Make, C++20 compiler, libsodium,
-libdatachannel >= 0.24, and for the GUI: GLFW 3 + OpenGL 3.3.
+libdatachannel >= 0.24, libcurl, and for the GUI: GLFW 3 + OpenGL 3.3.
+The v2 control service needs Go >= 1.26 and PostgreSQL (Docker Compose is in
+`deploy/compose.yaml`). It requires `ADMIN_TOKEN`, `SERVICE_TOKEN`, and a real
+`RECOVERY_PEPPER` in production.
 
 ```sh
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
@@ -49,8 +56,21 @@ cmake --build build --target rosewire-bootstrap rosewire-headless
 ctest --test-dir build --output-on-failure
 ```
 
-Current suite (8 tests): `selftest`, `nettest`, `relaytest`, `channeltest`,
+Current C++ suite (8 tests): `selftest`, `nettest`, `relaytest`, `channeltest`,
 `bigfiletest`, `channelsharetest`, `meshtest`, `automeshtest`.
+
+Control-service tests:
+
+```sh
+cd services/control && go test ./...
+```
+
+`rosewire-accounttest` exercises the C++ account client and needs a running
+service:
+
+```sh
+ROSEWIRE_ACCOUNT_URL=http://127.0.0.1:8080 ./build/rosewire-accounttest
+```
 
 The auto-mesh test takes ~10 seconds because bootstrap presence refreshes on a
 timer. `automeshtest` now creates a public room and exercises random channel
@@ -70,14 +90,47 @@ reports delivery, latency percentiles, and RSS.
 ## Layout
 
 - `src/core/` — framing, crypto, sockets, channel manifests/rosters, file index.
-- `src/client/` — network engine, WebRTC/TURN, channels, mesh, transfers, UI.
-- `src/server/` — bootstrap directory, signalling, relay, active presence.
+- `src/client/` — network engine, WebRTC/TURN, channels, mesh, account client,
+  auth UI, transfers, UI.
+- `src/server/` — v1 bootstrap directory, signalling, relay, active presence.
 - `src/headless/` — headless peer CLI.
-- `tests/` — integration, file, channel, gossip, and load tests.
+- `services/control/` — Go/PostgreSQL v2 account, session, recovery, ban API.
+- `deploy/` — development Docker Compose for PostgreSQL + control service.
+- `docs/v2/` — v2 architecture decision records.
+- `tests/` — integration, file, channel, gossip, account, and load tests.
 - `scripts/` — demo, VPS build, coturn deployment.
 
 ## Important implementation notes
 
+- **v2 accounts**: no email. Permanent, case-insensitive handles; a stable
+  internal account ID; client-held Ed25519 device keys; server-signed device
+  certificates; Argon2id passwords; opaque access/refresh tokens stored hashed;
+  one-time recovery codes stored as HMAC hashes. The desktop client gates the
+  network on account login. Admin endpoints are separate and must never be
+  shipped in the client. See `docs/v2/ADR-001-identity.md`.
+- **Bootstrap account admission**: when started with `--control-url` and
+  `--service-token`, the bootstrap verifies a v2 device certificate plus a
+  challenge signature through the control service. `--require-accounts` rejects
+  legacy clients. Account handles replace claimed nicknames, and accounts are
+  rechecked every 60 seconds so bans close connected clients.
+- **P2P account binding**: v2 HELLO carries account ID and device certificate;
+  peers verify the control-service signature and use the certified handle.
+  Account-bound clients reject unbound peers. Live bans are only enforced at
+  bootstrap admission/recheck and not yet pushed to established P2P links.
+- **v1/v2 boundary**: channels and mesh still use raw v1 identities.
+- **Admin boundary**: network administration is account-key based. The service
+  operator sets `ADMIN_KEY` to a device public key; only sessions authenticated
+  with that device key get the `admin` capability and see network account
+  controls. DB roles do not grant the client menu by themselves. The admin CLI
+  still uses `ADMIN_TOKEN`. Never put the admin token in the desktop client.
+  Room-owner moderation will use room-scoped roles on the same account model.
+- **Deployed test environment**: `rosewire.network` runs PostgreSQL, nginx/TLS,
+  `rosewire-control`, an account-bound `rosewire-bootstrap`, and coturn. The
+  control public API is `https://rosewire.network`; admin API is loopback
+  `127.0.0.1:8081`. Secrets live in `/etc/rosewire-control.env` and
+  `/etc/rosewire-bootstrap.env` on the server; never copy them into the repo.
+  The deployed binaries were built from uncommitted local code and are not
+  automatically updated by pushing to git.
 - **Bootstrap** is a single TCP server at `rosewire.network:9447` by default. It
   sees identities, addresses, nicknames, channel metadata, and relay/signalling
   metadata. It must never receive chat/file plaintext.
@@ -108,6 +161,10 @@ reports delivery, latency percentiles, and RSS.
 ## Known gaps
 
 - No Windows client/build yet.
+- `rosewire-headless` is still v1 and cannot authenticate to an
+  account-bound bootstrap.
+- v2 hosted rooms, room-scoped moderation, donation privileges, and automated
+  open-signup abuse controls are not implemented yet.
 - Inbound connection budget is incomplete.
 - No live WebRTC/TURN 100-client load test or concurrent file-transfer load test.
 - No public-launch legal/privacy/abuse docs, packaging, code signing, TLS
