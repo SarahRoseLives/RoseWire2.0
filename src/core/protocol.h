@@ -76,6 +76,12 @@ enum class Msg : uint16_t {
     ChannelFileIndexReq = 105,
     ChannelFileSearchReq = 106,
     ChannelFileSearchRes = 107,
+
+    // Gossip mesh chat and bootstrap-assisted presence.
+    MeshChat = 120,
+    MeshPresence = 130,
+    MeshPeersReq = 131,
+    MeshPeers = 132,
 };
 
 struct PeerInfo {

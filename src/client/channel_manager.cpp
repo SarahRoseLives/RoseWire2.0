@@ -752,6 +752,25 @@ void NetworkClient::doSendChannelChat(const std::string& channelId, const std::s
     writeKey32(w, channelKeyFromHex(m.fileOwnerId));
     w.str(m.fileOwnerName);
     auto inner = w.take();
+
+    auto mit = meshRooms_.find(channelId);
+    if (mit != meshRooms_.end() && mit->second->active) {
+        Key32 key = deriveChannelKey(id);
+        auto sealed = sealChannelPayload(key, inner);
+        if (sealed.empty()) return;
+        MeshMessage meshMsg = mit->second->room.createMessage(identity_, sealed);
+        auto encoded = encodeMeshMessage(meshMsg);
+        Writer mw = message(Msg::MeshChat);
+        mw.bytes(encoded);
+        auto out = mw.take();
+        auto targets = mit->second->room.forwardTargets(meshMsg, identity_.pk);
+        if (!targets.empty()) {
+            for (auto& target : targets)
+                sendToPeer(hexEncode(target.data(), target.size()), out);
+            return;
+        }
+    }
+
     for (auto& member : members) sendToPeer(member, inner);
 }
 
@@ -1362,6 +1381,12 @@ void NetworkClient::handleChannelJoinReject(Channel& /*conn*/, Reader& r) {
 
 void NetworkClient::handleChannelChat(Channel& conn, Reader& r) {
     Key32 id = readKey32(r);
+    if (!r.ok()) return;
+    deliverChannelChatBody(id, conn.peerId, r);
+}
+
+void NetworkClient::deliverChannelChatBody(const Key32& id, const std::string& senderId,
+                                           Reader& r) {
     std::string msgId = r.str();
     uint64_t ts = r.u64();
     Key32 sender = readKey32(r);
@@ -1372,7 +1397,7 @@ void NetworkClient::handleChannelChat(Channel& conn, Reader& r) {
     Key32 owner = readKey32(r);
     std::string ownerName = r.str();
     if (!r.ok() || msgId.empty() || text.size() > 8192) return;
-    if (channelIdHex(sender) != conn.peerId) return;
+    if (channelIdHex(sender) != senderId) return;
     if (seenChat_.count(msgId)) return;
     seenChat_.insert(msgId);
     if (seenChat_.size() > 10000) seenChat_.clear();
@@ -1381,24 +1406,24 @@ void NetworkClient::handleChannelChat(Channel& conn, Reader& r) {
     ChatMessage m;
     m.id = msgId;
     m.channelId = idHex;
-    m.senderId = conn.peerId;
+    m.senderId = senderId;
     m.senderName = name.substr(0, 40);
     m.text = text;
     m.fileFolder = ff.substr(0, 256);
     m.fileName = fn.substr(0, 256);
     bool ownerZero = true;
     for (uint8_t b : owner) if (b) { ownerZero = false; break; }
-    m.fileOwnerId = fn.empty() || ownerZero ? conn.peerId : channelIdHex(owner);
+    m.fileOwnerId = fn.empty() || ownerZero ? senderId : channelIdHex(owner);
     m.fileOwnerName = ownerName.empty() ? m.senderName : ownerName.substr(0, 40);
     m.ts = ts ? ts : nowMs();
-    m.color = peerColorLocal(conn.peerId);
+    m.color = peerColorLocal(senderId);
 
     bool changed = false;
     {
         std::lock_guard<std::mutex> lk(stateMu_);
         auto* ch = findChannelLocked(idHex);
         if (!ch || !ch->joined) return;
-        Key32 senderKey = channelKeyFromHex(conn.peerId);
+        Key32 senderKey = channelKeyFromHex(senderId);
         if (ch->manifest.isPrivate) {
             if (!rosterHasMember(ch->roster, senderKey)) return;
         } else if (!rosterHasMember(ch->roster, senderKey)) {
@@ -1410,13 +1435,44 @@ void NetworkClient::handleChannelChat(Channel& conn, Reader& r) {
             ch->messages.erase(ch->messages.begin(),
                                ch->messages.begin() + (ch->messages.size() - 1000));
         ch->unread++;
-        auto pit = state_.peers.find(conn.peerId);
+        auto pit = state_.peers.find(senderId);
         if (pit != state_.peers.end()) {
             if (!m.senderName.empty()) pit->second.nickname = m.senderName;
             pit->second.online = true;
         }
     }
     if (changed) saveChannelStore();
+}
+
+void NetworkClient::handleMeshChat(Channel& ch, Reader& r) {
+    auto bytes = r.bytes();
+    if (!r.ok()) return;
+    auto decoded = decodeMeshMessage(bytes);
+    if (!decoded) return;
+    std::string id = channelIdHex(decoded->channelId);
+    auto mit = meshRooms_.find(id);
+    if (mit == meshRooms_.end() || !mit->second->active) return;
+    Key32 from = channelKeyFromHex(ch.peerId);
+    auto result = mit->second->room.receive(*decoded, from);
+    if (!result.deliver) return;
+
+    auto plain = openChannelPayload(deriveChannelKey(decoded->channelId),
+                                    decoded->ciphertext);
+    if (!plain) return;
+    Reader body(*plain);
+    uint16_t type = body.u16();
+    if (type != uint16_t(Msg::ChannelChat)) return;
+    Key32 cid = readKey32(body);
+    if (!body.ok() || std::memcmp(cid.data(), decoded->channelId.data(), 32) != 0) return;
+    deliverChannelChatBody(cid, hexEncode(decoded->sender.data(), decoded->sender.size()), body);
+
+    if (result.forward.ttl == 0) return;
+    auto enc = encodeMeshMessage(result.forward);
+    Writer w = message(Msg::MeshChat);
+    w.bytes(enc);
+    auto out = w.take();
+    for (auto& n : mit->second->room.forwardTargets(result.forward, from))
+        sendToPeer(hexEncode(n.data(), n.size()), out);
 }
 
 void NetworkClient::handleChannelLeave(Channel& conn, Reader& r) {

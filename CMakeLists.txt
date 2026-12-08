@@ -62,6 +62,7 @@ add_library(rosewire_client_core STATIC
   src/client/network.cpp
   src/client/webrtc.cpp
   src/client/channel_manager.cpp
+  src/client/mesh.cpp
 )
 target_include_directories(rosewire_client_core PUBLIC src)
 target_link_libraries(rosewire_client_core PUBLIC rosewire_core LibDataChannel::LibDataChannel)
@@ -114,6 +115,12 @@ target_link_libraries(rosewire-bigfiletest PRIVATE rosewire_client_core)
 add_executable(rosewire-channelsharetest tests/channelsharetest.cpp)
 target_link_libraries(rosewire-channelsharetest PRIVATE rosewire_client_core)
 
+add_executable(rosewire-meshtest tests/meshtest.cpp)
+target_link_libraries(rosewire-meshtest PRIVATE rosewire_client_core)
+
+add_executable(rosewire-automeshtest tests/automeshtest.cpp)
+target_link_libraries(rosewire-automeshtest PRIVATE rosewire_client_core)
+
 enable_testing()
 add_test(NAME selftest COMMAND rosewire-selftest)
 add_test(NAME nettest COMMAND rosewire-nettest)
@@ -121,8 +128,12 @@ add_test(NAME relaytest COMMAND rosewire-relaytest)
 add_test(NAME channeltest COMMAND rosewire-channeltest)
 add_test(NAME bigfiletest COMMAND rosewire-bigfiletest)
 add_test(NAME channelsharetest COMMAND rosewire-channelsharetest)
+add_test(NAME meshtest COMMAND rosewire-meshtest)
+add_test(NAME automeshtest COMMAND rosewire-automeshtest)
 set_tests_properties(nettest PROPERTIES TIMEOUT 120)
 set_tests_properties(relaytest PROPERTIES TIMEOUT 150)
 set_tests_properties(channeltest PROPERTIES TIMEOUT 150)
 set_tests_properties(bigfiletest PROPERTIES TIMEOUT 120)
 set_tests_properties(channelsharetest PROPERTIES TIMEOUT 120)
+set_tests_properties(meshtest PROPERTIES TIMEOUT 120)
+set_tests_properties(automeshtest PROPERTIES TIMEOUT 120)

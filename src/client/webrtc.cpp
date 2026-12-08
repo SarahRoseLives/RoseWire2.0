@@ -234,6 +234,7 @@ void NetworkClient::maybeStartRtcOffer(const std::string& peerId, uint64_t now) 
     if (peerId == identity_.idHex()) return;
     if (cfg_.forceRelay) return;
     if (noDirectIds_.count(peerId)) return;
+    if (!selectedPeers_.count(peerId)) return;
     if (webrtcLinkForPeer(peerId)) return;
     if (!(identity_.idHex() < peerId)) return; // lower id offers, higher answers
     {

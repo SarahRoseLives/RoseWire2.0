@@ -351,6 +351,7 @@ void App::drawLeftPanel(NetState& st) {
             ImGui::PushID(id.c_str());
             std::string label = channelPrefix(ch) + ch.manifest.name;
             if (isBuiltinChannel(ch.manifest.id)) label += "  [pinned]";
+            if (ch.meshActive) label += " [mesh]";
             if (!ch.joined) label += " (pending)";
             bool sel = id == selectedChannel_;
             if (ImGui::Selectable(label.c_str(), sel)) {
@@ -457,6 +458,10 @@ void App::drawCenterPanel(NetState& st) {
                                                               : channel->manifest.topic.c_str());
     ImGui::SameLine(ImGui::GetWindowWidth() - 210.0f);
     ImGui::TextDisabled("%zu members", channel->roster.members.size());
+    if (channel->meshActive) {
+        ImGui::SameLine();
+        ImGui::TextColored(hexColor("#fbbf24"), "mesh gossip");
+    }
     ImGui::SameLine();
     if (ImGui::SmallButton("Manage")) showChannelManager_ = true;
 

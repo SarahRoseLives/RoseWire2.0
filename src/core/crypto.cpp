@@ -116,6 +116,43 @@ std::vector<uint8_t> hashBlob(const std::vector<uint8_t>& data) {
     return hashBlob(data.data(), data.size());
 }
 
+Key32 deriveChannelKey(const Key32& channelId) {
+    static const char* domain = "RoseWire-channel-mesh-key-v1";
+    std::vector<uint8_t> input(domain, domain + std::strlen(domain));
+    input.insert(input.end(), channelId.begin(), channelId.end());
+    auto h = hashBlob(input.data(), input.size());
+    Key32 key{};
+    std::memcpy(key.data(), h.data(), key.size());
+    return key;
+}
+
+std::vector<uint8_t> sealChannelPayload(const Key32& key,
+                                        const std::vector<uint8_t>& plaintext) {
+    std::array<uint8_t, crypto_secretbox_NONCEBYTES> nonce{};
+    randombytes_buf(nonce.data(), nonce.size());
+    std::vector<uint8_t> cipher(plaintext.size() + crypto_secretbox_MACBYTES);
+    if (crypto_secretbox_easy(cipher.data(), plaintext.data(), plaintext.size(),
+                              nonce.data(), key.data()) != 0)
+        return {};
+    std::vector<uint8_t> out(nonce.size() + cipher.size());
+    std::memcpy(out.data(), nonce.data(), nonce.size());
+    std::memcpy(out.data() + nonce.size(), cipher.data(), cipher.size());
+    return out;
+}
+
+std::optional<std::vector<uint8_t>> openChannelPayload(const Key32& key,
+                                                       const std::vector<uint8_t>& blob) {
+    if (blob.size() < crypto_secretbox_NONCEBYTES + crypto_secretbox_MACBYTES)
+        return std::nullopt;
+    const uint8_t* nonce = blob.data();
+    const uint8_t* cipher = blob.data() + crypto_secretbox_NONCEBYTES;
+    size_t cipherLen = blob.size() - crypto_secretbox_NONCEBYTES;
+    std::vector<uint8_t> plain(cipherLen - crypto_secretbox_MACBYTES);
+    if (crypto_secretbox_open_easy(plain.data(), cipher, cipherLen, nonce, key.data()) != 0)
+        return std::nullopt;
+    return plain;
+}
+
 // ---------------------------------------------------------------------------
 // HandshakeHello
 // ---------------------------------------------------------------------------

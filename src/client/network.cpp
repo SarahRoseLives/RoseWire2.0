@@ -343,6 +343,16 @@ void NetworkClient::searchChannelFiles(const std::string& channelIdHex,
     if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
 }
 
+void NetworkClient::requestMeshPeers(const std::string& channelIdHex) {
+    Conn* bc = nullptr;
+    for (auto& [fd, conn] : conns_)
+        if (conn->kind == Conn::Bootstrap && conn->registered) bc = conn.get();
+    if (!bc || !bc->registered) return;
+    Writer w = message(Msg::MeshPeersReq);
+    writeKey32(w, channelKeyFromHex(channelIdHex));
+    sendPayload(*bc, w.take());
+}
+
 void NetworkClient::setChannelShare(const std::string& channelIdHex,
                                     const std::string& root) {
     std::lock_guard<std::mutex> lk(cmdMu_);
@@ -621,6 +631,8 @@ void NetworkClient::drainCommands() {
                 t.route = pit != state_.peers.end() ? routeLabel(pit->second.route) : "Pending";
                 state_.transfers.insert(state_.transfers.begin(), t);
             }
+            onDemandPeers_.insert(peerId);
+            wanted_.insert(peerId);
             Writer w = message(Msg::FileRequest);
             w.u64(id);
             writeKey32(w, entry.id);
@@ -685,6 +697,8 @@ void NetworkClient::drainCommands() {
                 t.route = pit != state_.peers.end() ? routeLabel(pit->second.route) : "Pending";
                 state_.transfers.insert(state_.transfers.begin(), t);
             }
+            onDemandPeers_.insert(peerId);
+            wanted_.insert(peerId);
             Writer w = message(Msg::ChannelFileRequest);
             w.u64(id);
             writeKey32(w, channelKeyFromHex(channelId));
@@ -922,6 +936,10 @@ void NetworkClient::tick(uint64_t now) {
     std::vector<std::string> wanted(wanted_.begin(), wanted_.end());
     for (auto& id : wanted) {
         if (id == identity_.idHex()) { wanted_.erase(id); continue; }
+        if (!selectedPeers_.count(id) && !onDemandPeers_.count(id)) {
+            wanted_.erase(id);
+            continue;
+        }
         if (routes_.count(id)) { wanted_.erase(id); continue; }
         auto pit = state_.peers.find(id);
         if (pit == state_.peers.end()) { wanted_.erase(id); continue; }
@@ -968,8 +986,30 @@ void NetworkClient::tick(uint64_t now) {
     maybeRetryPendingPublicCreates(now);
     retryPendingChannelJoins(now);
 
+    if (now - lastMeshPresence_ > 5000) {
+        lastMeshPresence_ = now;
+        std::vector<std::string> ids;
+        {
+            std::lock_guard<std::mutex> lk(stateMu_);
+            for (auto& ch : state_.channels)
+                if (ch.joined) ids.push_back(channelIdHex(ch.manifest.id));
+        }
+        for (auto& id : ids) sendMeshPresence(id);
+    }
+    if (now - lastMeshPeers_ > 10000) {
+        lastMeshPeers_ = now;
+        std::vector<std::string> ids;
+        {
+            std::lock_guard<std::mutex> lk(stateMu_);
+            for (auto& ch : state_.channels)
+                if (ch.joined) ids.push_back(channelIdHex(ch.manifest.id));
+        }
+        for (auto& id : ids) requestMeshPeers(id);
+    }
+
     pumpUploads(now);
     pumpPings(now);
+    updateMeshModes(now);
 
     // Mark offline peers that are no longer in the directory and have no route.
     if (now - lastPeerListRefresh_ > 5000) {
@@ -981,6 +1021,91 @@ void NetworkClient::tick(uint64_t now) {
                 p.route = RouteKind::Offline;
             }
         }
+    }
+}
+
+void NetworkClient::updateMeshModes(uint64_t now) {
+    MeshConfig mc;
+    mc.ttl = cfg_.meshTtl;
+    mc.fanout = cfg_.meshFanout;
+
+    struct Decision {
+        std::string id;
+        Key32 channelKey{};
+        bool active = false;
+        std::vector<Key32> neighbors;
+    };
+    std::vector<Decision> decisions;
+
+    {
+        std::lock_guard<std::mutex> lk(stateMu_);
+        std::string self = identity_.idHex();
+        for (auto& ch : state_.channels) {
+            if (!ch.joined) continue;
+            std::string id = channelIdHex(ch.manifest.id);
+            std::vector<Key32> onlineMembers;
+            for (auto& key : ch.roster.members) {
+                std::string pid = channelIdHex(key);
+                if (pid == self) continue;
+                auto pit = state_.peers.find(pid);
+                if (pit != state_.peers.end() &&
+                    (pit->second.online || pit->second.route != RouteKind::Offline))
+                    onlineMembers.push_back(key);
+            }
+            auto mpIt = meshPeers_.find(id);
+            if (mpIt != meshPeers_.end()) {
+                for (auto& key : mpIt->second) {
+                    if (std::memcmp(key.data(), identity_.pk.data(), 32) == 0) continue;
+                    if (std::find_if(onlineMembers.begin(), onlineMembers.end(), [&](const Key32& k) {
+                            return std::memcmp(k.data(), key.data(), 32) == 0;
+                        }) != onlineMembers.end()) continue;
+                    std::string pid = channelIdHex(key);
+                    auto pit = state_.peers.find(pid);
+                    if (pit != state_.peers.end() &&
+                        (pit->second.online || pit->second.route != RouteKind::Offline))
+                        onlineMembers.push_back(key);
+                }
+            }
+            std::vector<Key32> candidates;
+            for (auto& key : onlineMembers) {
+                if (selectedPeers_.count(channelIdHex(key))) candidates.push_back(key);
+            }
+            auto mit = meshRooms_.find(id);
+            bool wasActive = ch.meshActive;
+            bool active = mit != meshRooms_.end() && mit->second->active;
+            if (!active && onlineMembers.size() >= cfg_.meshEnter) active = true;
+            else if (active && onlineMembers.size() <= cfg_.meshLeave) active = false;
+            ch.meshActive = active;
+            if (active != wasActive)
+                logInfo("channel #%s %s gossip mode", ch.manifest.name.c_str(),
+                        active ? "entered" : "left");
+            if (!active) {
+                if (mit != meshRooms_.end()) {
+                    mit->second->active = false;
+                    mit->second->room.setNeighbors({});
+                }
+                continue;
+            }
+            if (mit == meshRooms_.end()) {
+                auto cm = std::make_unique<ChannelMesh>(ch.manifest.id, identity_.pk, mc);
+                mit = meshRooms_.emplace(id, std::move(cm)).first;
+            }
+            auto& cm = *mit->second;
+            cm.active = true;
+            bool refresh = now - cm.lastRefresh > 10000 || cm.room.neighbors().empty();
+            if (refresh) {
+                cm.lastRefresh = now;
+                decisions.push_back({id, ch.manifest.id, true,
+                                     cm.room.selectNeighbors(candidates, cfg_.meshDegree)});
+            }
+        }
+    }
+
+    for (auto& d : decisions) {
+        auto mit = meshRooms_.find(d.id);
+        if (mit == meshRooms_.end()) continue;
+        mit->second->room.setNeighbors(d.neighbors);
+        for (auto& n : d.neighbors) wanted_.insert(channelIdHex(n));
     }
 }
 
@@ -1164,6 +1289,49 @@ void NetworkClient::sendRegister() {
     sendPayload(*c, w.take());
 }
 
+void NetworkClient::sendMeshPresence(const std::string& channelIdHex) {
+    Conn* bc = nullptr;
+    for (auto& [fd, conn] : conns_)
+        if (conn->kind == Conn::Bootstrap && conn->registered) bc = conn.get();
+    if (!bc) return;
+    Writer w = message(Msg::MeshPresence);
+    writeKey32(w, channelKeyFromHex(channelIdHex));
+    w.u8(0);
+    sendPayload(*bc, w.take());
+}
+
+void NetworkClient::handleMeshPeers(Reader& r) {
+    Key32 channel = readKey32(r);
+    uint16_t count = r.u16();
+    if (!r.ok()) return;
+    std::string id = idHexOf(channel);
+    std::vector<Key32> peers;
+    peers.reserve(count);
+    for (uint16_t i = 0; i < count; ++i) {
+        PeerInfo p;
+        if (!readPeer(r, p)) break;
+        Key32 key{};
+        auto raw = hexDecode(p.id);
+        std::memcpy(key.data(), raw.data(), std::min<size_t>(raw.size(), 32));
+        peers.push_back(key);
+        std::lock_guard<std::mutex> lk(stateMu_);
+        NetPeer& np = ensurePeerLocked(p.id);
+        np.nickname = p.nickname.empty() ? shortId(p.id) : p.nickname;
+        np.host = p.host;
+        np.port = p.port;
+        np.relayCapable = p.relayCapable;
+        np.listed = true;
+        np.online = true;
+        np.lastSeen = p.lastSeen;
+        if (np.color.empty()) np.color = peerColor(p.id);
+    }
+    {
+        std::lock_guard<std::mutex> lk(stateMu_);
+        state_.meshPeerCounts[id] = peers.size();
+    }
+    meshPeers_[id] = std::move(peers);
+}
+
 void NetworkClient::handleBootstrap(Conn& c, const std::vector<uint8_t>& payload) {
     Reader r(payload);
     uint16_t type = r.u16();
@@ -1216,6 +1384,7 @@ void NetworkClient::handleBootstrap(Conn& c, const std::vector<uint8_t>& payload
     case Msg::ChannelPublishOk: handleChannelPublishOk(r); break;
     case Msg::ChannelPublishFail: handleChannelPublishFail(r); break;
     case Msg::ChannelDirectory: handleChannelDirectory(r); break;
+    case Msg::MeshPeers: handleMeshPeers(r); break;
     case Msg::Bye: c.closing = true; break;
     default: break;
     }
@@ -1225,6 +1394,9 @@ void NetworkClient::handlePeerList(Reader& r) {
     uint16_t count = r.u16();
     std::set<std::string> listed;
     std::string self = identity_.idHex();
+    std::vector<PeerInfo> peers;
+    peers.reserve(count);
+
     for (uint16_t i = 0; i < count && r.ok(); ++i) {
         PeerInfo p;
         if (!readPeer(r, p)) break;
@@ -1251,7 +1423,39 @@ void NetworkClient::handlePeerList(Reader& r) {
             if (np.note.empty()) np.note = noDirect ? "relay path" : "discovered";
             if (np.color.empty()) np.color = peerColor(p.id);
         }
+        peers.push_back(p);
+    }
+
+    // Scope automatic connections: a full mesh is useful for small rooms but
+    // does not scale. Deterministic hashing gives every client a different
+    // connected subset while keeping selection stable across peer-list refreshes.
+    if (cfg_.maxPeerConnections > 0 && peers.size() > cfg_.maxPeerConnections) {
+        std::string selfId = identity_.idHex();
+        uint32_t threshold = uint32_t((uint64_t(cfg_.maxPeerConnections) * 100u) /
+                                      std::max<size_t>(peers.size(), 1));
+        std::vector<PeerInfo> selected;
+        selected.reserve(cfg_.maxPeerConnections + 4);
+        std::pair<uint32_t, const PeerInfo*> fallback{0xffffffffu, nullptr};
+        for (auto& p : peers) {
+            std::string a = selfId;
+            std::string b = p.id;
+            if (b < a) std::swap(a, b);
+            auto h = hashBlob(reinterpret_cast<const uint8_t*>((a + "|" + b).data()),
+                              a.size() + 1 + b.size());
+            uint32_t score = uint32_t(h[0]) | (uint32_t(h[1]) << 8) |
+                             (uint32_t(h[2]) << 16) | (uint32_t(h[3]) << 24);
+            if (score < fallback.first) fallback = {score, &p};
+            if ((score % 100u) < threshold) selected.push_back(p);
+        }
+        if (selected.empty() && fallback.second) selected.push_back(*fallback.second);
+        peers = std::move(selected);
+    }
+
+    selectedPeers_.clear();
+    for (auto& p : peers) selectedPeers_.insert(p.id);
+    for (auto& p : peers) {
         wanted_.insert(p.id);
+        bool noDirect = noDirectIds_.count(p.id) > 0;
         if (noDirect) {
             auto rit = routes_.find(p.id);
             if (rit != routes_.end()) {
@@ -1266,6 +1470,7 @@ void NetworkClient::handlePeerList(Reader& r) {
             startDirectConnect(p.id, p, nowMs());
         }
     }
+
     {
         std::lock_guard<std::mutex> lk(stateMu_);
         for (auto& [id, p] : state_.peers) {
@@ -2007,6 +2212,7 @@ void NetworkClient::handleApp(Channel& ch, const std::vector<uint8_t>& plain) {
     case Msg::ChannelFileIndexReq: handleChannelFileIndexReq(ch, r); break;
     case Msg::ChannelFileSearchReq: handleChannelFileSearchReq(ch, r); break;
     case Msg::ChannelFileSearchRes: handleChannelFileSearchRes(ch, r); break;
+    case Msg::MeshChat: handleMeshChat(ch, r); break;
     case Msg::ChannelFileIndexBegin: handleChannelFileIndexBegin(ch, r); break;
     case Msg::ChannelFileIndex: handleChannelFileIndex(ch, r); break;
     case Msg::ChannelFileIndexEnd: handleChannelFileIndexEnd(ch, r); break;

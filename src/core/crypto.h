@@ -31,6 +31,13 @@ std::vector<uint8_t> randomBytes(size_t n);
 std::vector<uint8_t> hashBlob(const void* data, size_t n);
 std::vector<uint8_t> hashBlob(const std::vector<uint8_t>& data);
 
+// Derive a channel-wide mesh key and seal/open a mesh payload with it.
+Key32 deriveChannelKey(const Key32& channelId);
+std::vector<uint8_t> sealChannelPayload(const Key32& key,
+                                        const std::vector<uint8_t>& plaintext);
+std::optional<std::vector<uint8_t>> openChannelPayload(const Key32& key,
+                                                       const std::vector<uint8_t>& blob);
+
 // Authenticated ephemeral X25519 handshake that yields per-direction
 // XSalsa20-Poly1305 keys. Both peers exchange a HELLO containing their
 // long-term Ed25519 key, an ephemeral X25519 key, and a signature over the

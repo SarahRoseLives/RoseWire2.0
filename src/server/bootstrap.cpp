@@ -235,6 +235,8 @@ private:
         case Msg::RtcSignal: return handleRtcSignal(c, r);
         case Msg::ChannelPublish: return handleChannelPublish(c, r);
         case Msg::ChannelDirectoryRequest: return handleChannelDirectory(c, r);
+        case Msg::MeshPresence: return handleMeshPresence(c, r);
+        case Msg::MeshPeersReq: return handleMeshPeers(c, r);
         default:
             if (!c.registered) sendError(c, "register first");
             return;
@@ -507,6 +509,61 @@ private:
         sendPayload(c, w.data());
     }
 
+    void handleMeshPresence(Client& c, Reader& r) {
+        Key32 channel = readKey32(r);
+        uint8_t action = r.u8();
+        if (!r.ok() || !c.registered || c.id.empty()) return;
+        std::string id = channelIdHex(channel);
+        if (action == 0) {
+            meshRooms_[id][c.id] = nowMs();
+        } else {
+            auto it = meshRooms_.find(id);
+            if (it != meshRooms_.end()) {
+                it->second.erase(c.id);
+                if (it->second.empty()) meshRooms_.erase(it);
+            }
+        }
+    }
+
+    void handleMeshPeers(Client& c, Reader& r) {
+        Key32 channel = readKey32(r);
+        if (!r.ok() || !c.registered) return;
+        std::string id = channelIdHex(channel);
+        uint64_t now = nowMs();
+        auto it = meshRooms_.find(id);
+        if (it != meshRooms_.end()) {
+            for (auto pit = it->second.begin(); pit != it->second.end();) {
+                if (now - pit->second > 20000) pit = it->second.erase(pit);
+                else ++pit;
+            }
+        }
+        Writer w = message(Msg::MeshPeers);
+        writeKey32(w, channel);
+        std::vector<Client*> peers;
+        if (it != meshRooms_.end()) {
+            for (auto& [pid, seen] : it->second) {
+                auto byIt = byId_.find(pid);
+                if (byIt == byId_.end()) continue;
+                auto cit = clients_.find(byIt->second);
+                if (cit == clients_.end() || cit->second->closing) continue;
+                peers.push_back(cit->second.get());
+            }
+        }
+        w.u16(uint16_t(std::min<size_t>(peers.size(), 65535)));
+        for (auto* p : peers) {
+            PeerInfo info;
+            info.id = p->id;
+            info.nickname = p->nickname;
+            info.host = p->ip;
+            info.port = p->listenPort;
+            info.relayCapable = p->relayCapable;
+            info.online = true;
+            info.lastSeen = p->lastHeard;
+            writePeer(w, info);
+        }
+        sendPayload(c, w.data());
+    }
+
     void handleRtcSignal(Client& c, Reader& r) {
         Key32 from = readKey32(r);
         Key32 to = readKey32(r);
@@ -602,6 +659,11 @@ private:
             if (c.registered) {
                 auto bi = byId_.find(c.id);
                 if (bi != byId_.end() && bi->second == c.fd) byId_.erase(bi);
+                for (auto mit = meshRooms_.begin(); mit != meshRooms_.end();) {
+                    mit->second.erase(c.id);
+                    if (mit->second.empty()) mit = meshRooms_.erase(mit);
+                    else ++mit;
+                }
                 logInfo("peer %s disconnected", shortId(c.id).c_str());
             }
             close(c.fd);
@@ -617,6 +679,7 @@ private:
     std::map<Circuit, int> relays_;
     std::map<std::string, ChannelManifest> channels_;
     std::unordered_map<std::string, std::string> channelNames_;
+    std::unordered_map<std::string, std::unordered_map<std::string, uint64_t>> meshRooms_;
     std::string channelsPath_;
 };
 

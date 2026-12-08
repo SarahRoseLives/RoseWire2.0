@@ -3,6 +3,7 @@
 #include "core/crypto.h"
 #include "core/channel.h"
 #include "core/protocol.h"
+#include "client/mesh.h"
 
 #include <sodium.h>
 
@@ -42,6 +43,12 @@ struct ClientConfig {
     uint16_t rtcPortBegin = 0; // 0 = libdatachannel default
     uint16_t rtcPortEnd = 0;
     std::vector<std::string> noDirectNames; // disable direct links to these handles
+    uint16_t meshEnter = 32;   // auto-switch to gossip above this many online peers
+    uint16_t meshLeave = 24;   // switch back to pairwise below this many
+    uint8_t meshDegree = 12;   // P2P neighbors in a mesh channel
+    uint8_t meshFanout = 6;    // forwarding fanout
+    uint8_t meshTtl = 8;       // mesh hop limit
+    size_t maxPeerConnections = 32; // 0 = unlimited; auto-discovery picks this many
 };
 
 enum class RouteKind { Offline, Connecting, Direct, PeerRelay, BootstrapRelay };
@@ -106,6 +113,7 @@ struct ChannelState {
     uint32_t unread = 0;
     uint64_t lastRead = 0;
     std::vector<ChatMessage> messages;
+    bool meshActive = false;
     std::vector<ChannelFileHit> fileSearchResults;
     std::string fileSearchQuery;
     uint64_t fileSearchId = 0;
@@ -160,6 +168,7 @@ struct NetState {
     std::vector<ChannelManifest> directory;
     std::vector<ChannelJoinRequestInfo> joinRequests;
     std::map<std::string, std::string> channelShareRoots;
+    std::map<std::string, size_t> meshPeerCounts;
     std::string lastInviteCode;
     std::string lastInviteChannel;
     std::vector<NetTransfer> transfers;
@@ -203,6 +212,7 @@ public:
                             const std::string& fileIdHex);
     void requestChannelFiles(const std::string& channelIdHex);
     void searchChannelFiles(const std::string& channelIdHex, const std::string& query);
+    void requestMeshPeers(const std::string& channelIdHex);
     void setChannelShare(const std::string& channelIdHex, const std::string& root);
     void rescanChannelShare(const std::string& channelIdHex);
     void setNickname(const std::string& nickname);
@@ -318,6 +328,14 @@ private:
         SharedIndex index;
     };
 
+    struct ChannelMesh {
+        ChannelMesh(Key32 channelId, Key32 localId, MeshConfig config)
+            : room(channelId, localId, config) {}
+        MeshRoom room;
+        bool active = false;
+        uint64_t lastRefresh = 0;
+    };
+
     struct Download {
         std::string peerId;
         uint64_t channelId = 0;
@@ -409,6 +427,10 @@ private:
     void handleChannelFileSearchReq(Channel& ch, Reader& r);
     void handleChannelFileSearchRes(Channel& ch, Reader& r);
     void handleChannelFileRequest(Channel& ch, Reader& r);
+    void handleMeshChat(Channel& ch, Reader& r);
+    void handleMeshPeers(Reader& r);
+    void sendMeshPresence(const std::string& channelIdHex);
+    void deliverChannelChatBody(const Key32& id, const std::string& senderId, Reader& r);
     void handlePresence(Channel& ch, Reader& r);
     void sendFileIndex(const std::string& peerId);
     void sendChannelFileSummaries(const std::string& peerId);
@@ -417,6 +439,7 @@ private:
     void sendPresence(const std::string& peerId);
     void pumpUploads(uint64_t now);
     void pumpPings(uint64_t now);
+    void updateMeshModes(uint64_t now);
 
     // ---- channels --------------------------------------------------------
     void loadChannelStore();
@@ -503,6 +526,12 @@ private:
     Identity identity_;
     SharedIndex shared_;
     std::map<std::string, ChannelShare> channelShares_;
+    std::map<std::string, std::unique_ptr<ChannelMesh>> meshRooms_;
+    std::unordered_map<std::string, std::vector<Key32>> meshPeers_;
+    std::unordered_set<std::string> selectedPeers_;
+    std::unordered_set<std::string> onDemandPeers_;
+    uint64_t lastMeshPresence_ = 0;
+    uint64_t lastMeshPeers_ = 0;
     std::string channelSharesPath_;
     NetState state_;
     std::mutex stateMu_;

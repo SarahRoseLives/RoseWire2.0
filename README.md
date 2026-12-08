@@ -424,6 +424,34 @@ ctest --test-dir build --output-on-failure
   SCTP message fragmentation, backpressure, and whole-file verification
 - `channelsharetest` — per-channel share roots, channel-scoped indexes, remote
   clearing, and channel-scoped file transfer
+- `meshtest` — 100-node signed gossip simulation with TTL, fanout, dedup, and
+  tamper rejection
+- `automeshtest` — live 3-client auto-switch to gossip, bootstrap-assisted
+  presence discovery, encrypted mesh chat, and delivery through forwarding
+
+## Gossip mesh status
+
+Auto gossip is now wired into live channel chat: at more than 32 online room
+members the client selects 12 neighbors and gossips encrypted messages with
+fanout 6 and TTL 8; it returns to pairwise chat below 24 online members. The
+bootstrap tracks active channel presence and returns room peers on request.
+Automatic discovery is capped at 32 outbound peer connections, selected by a
+symmetric pair hash so both ends agree on the edge; mesh neighbors are selected
+from the connected subset. Explicit file requests add that peer to an on-demand
+connection set, so a transfer can target a peer outside the auto-selected
+subset. The signed envelope, neighbor selection, dedup, and 100-node
+simulation are covered by `meshtest`; live auto-switching, presence, scoped
+connections, and forwarding are covered by `automeshtest`.
+
+Current mesh caveats:
+- The channel payload key is deterministically derived from the channel ID, so
+  a member who knows the ID can derive it. Random epoch-key distribution and
+  rotation are still pending.
+- Inbound connections are not yet symmetrically budgeted; clients can still
+  receive more links than the outgoing cap.
+- Channel search requests to peers outside the connected subset still need
+  bootstrap/mesh forwarding; explicit file transfers now use on-demand links.
+  No anti-entropy repair or live 100-client load test yet.
 
 ## Limitations / roadmap
 
