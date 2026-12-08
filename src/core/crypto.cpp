@@ -202,6 +202,21 @@ Key32 deriveChannelKey(const Key32& channelId) {
     return key;
 }
 
+Key32 deriveHostedEpochKey(const Key32& channelKey, uint64_t epoch,
+                           const std::string& saltHex) {
+    static const char* domain = "RoseWire-hosted-room-key-v1";
+    std::vector<uint8_t> input(domain, domain + std::strlen(domain));
+    input.insert(input.end(), channelKey.begin(), channelKey.end());
+    uint64_t e = epoch;
+    for (int i = 0; i < 8; ++i) input.push_back(uint8_t((e >> (8 * (7 - i))) & 0xff));
+    auto salt = hexDecode(saltHex);
+    input.insert(input.end(), salt.begin(), salt.end());
+    auto h = hashBlob(input.data(), input.size());
+    Key32 key{};
+    std::memcpy(key.data(), h.data(), key.size());
+    return key;
+}
+
 std::vector<uint8_t> sealChannelPayload(const Key32& key,
                                         const std::vector<uint8_t>& plaintext) {
     std::array<uint8_t, crypto_secretbox_NONCEBYTES> nonce{};

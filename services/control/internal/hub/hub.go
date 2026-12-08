@@ -3,12 +3,14 @@ package hub
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"log"
 	"net"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -21,15 +23,22 @@ import (
 )
 
 type Server struct {
-	store *store.Store
-	auth  *auth.Manager
-	mu    sync.Mutex
-	rooms map[string]*room
+	store          *store.Store
+	auth           *auth.Manager
+	enterThreshold int
+	leaveThreshold int
+	mu             sync.Mutex
+	rooms          map[string]*room
 }
 
 type room struct {
 	mu      sync.Mutex
 	clients map[*client]struct{}
+	mode    string
+	seq     uint64
+	epoch   uint64
+	salt    string
+	epochs  map[uint64]string
 	history []chatMessage
 }
 
@@ -40,6 +49,26 @@ type client struct {
 	deviceID  uuid.UUID
 	handle    string
 	senderID  string
+	ip        string
+	lastCheck time.Time
+}
+
+type memberInfo struct {
+	AccountID string `json:"account_id"`
+	DeviceID  string `json:"device_id"`
+	Handle    string `json:"handle"`
+	SenderID  string `json:"sender_id"`
+}
+
+type roomStateMessage struct {
+	Type     string       `json:"type"`
+	Room     string       `json:"room"`
+	Mode     string       `json:"mode"`
+	Sequence uint64       `json:"sequence"`
+	Epoch    uint64       `json:"epoch"`
+	Salt     string       `json:"salt"`
+	Online   int          `json:"online"`
+	Members  []memberInfo `json:"members"`
 }
 
 type chatMessage struct {
@@ -49,22 +78,13 @@ type chatMessage struct {
 	Sender   string `json:"sender"`
 	Cipher   string `json:"cipher"`
 	TS       uint64 `json:"ts"`
+	Epoch    uint64 `json:"epoch"`
+	Salt     string `json:"salt"`
 }
 
 type challengeMessage struct {
 	Type      string `json:"type"`
 	Challenge string `json:"challenge"`
-}
-
-type readyMessage struct {
-	Type   string `json:"type"`
-	Room   string `json:"room"`
-	Online int    `json:"online"`
-}
-
-type presenceMessage struct {
-	Type   string `json:"type"`
-	Online int    `json:"online"`
 }
 
 type errorMessage struct {
@@ -86,10 +106,22 @@ type clientMessage struct {
 	ID     string `json:"id"`
 	Cipher string `json:"cipher"`
 	TS     uint64 `json:"ts"`
+	Epoch  uint64 `json:"epoch"`
+	Salt   string `json:"salt"`
 }
 
-func New(st *store.Store, manager *auth.Manager) *Server {
-	return &Server{store: st, auth: manager, rooms: make(map[string]*room)}
+func New(st *store.Store, manager *auth.Manager, enter, leave int) *Server {
+	if enter <= 0 {
+		enter = 30
+	}
+	if leave <= 0 || leave >= enter {
+		leave = 24
+	}
+	return &Server{
+		store: st, auth: manager,
+		enterThreshold: enter, leaveThreshold: leave,
+		rooms: make(map[string]*room),
+	}
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -98,7 +130,8 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid room", http.StatusBadRequest)
 		return
 	}
-	if banned, err := s.store.IsIPBanned(r.Context(), requestIP(r)); err == nil && banned {
+	ip := requestIP(r)
+	if banned, err := s.store.IsIPBanned(r.Context(), ip); err == nil && banned {
 		http.Error(w, "network address banned", http.StatusForbidden)
 		return
 	}
@@ -117,7 +150,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err := writeJSON(conn, challengeMessage{Type: "challenge", Challenge: hex.EncodeToString(challenge)}); err != nil {
 		return
 	}
-
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	_, data, err := conn.Read(ctx)
 	cancel()
@@ -135,25 +167,35 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.conn = conn
+	c.ip = ip
 
 	rm := s.room(channelID)
-	rm.mu.Lock()
-	rm.clients[c] = struct{}{}
-	online := len(rm.clients)
-	history := append([]chatMessage(nil), rm.history...)
-	rm.mu.Unlock()
-
-	if err := c.send(readyMessage{Type: "ready", Room: channelID, Online: online}); err != nil {
-		s.leave(channelID, rm, c)
+	state, history := s.join(channelID, rm, c)
+	defer s.leave(channelID, rm, c)
+	if err := c.send(state); err != nil {
 		return
 	}
 	for _, msg := range history {
 		_ = c.send(msg)
 	}
-	s.broadcast(channelID, rm, presenceMessage{Type: "presence", Online: online})
 
-	defer func() {
-		s.leave(channelID, rm, c)
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				if err := s.validateCurrent(c); err != nil {
+					log.Printf("hosted membership revoked for %s: %v", c.senderID, err)
+					_ = c.conn.Close(websocket.StatusPolicyViolation, "membership revoked")
+					return
+				}
+			}
+		}
 	}()
 
 	for {
@@ -168,9 +210,31 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !validChat(cm) {
 			continue
 		}
+		rm.mu.Lock()
+		if rm.mode != "hosted" {
+			rm.mu.Unlock()
+			continue
+		}
+		if _, member := rm.clients[c]; !member {
+			rm.mu.Unlock()
+			continue
+		}
+		epoch, salt := cm.Epoch, cm.Salt
+		if salt == "" || rm.epochs[epoch] != salt {
+			rm.mu.Unlock()
+			continue
+		}
+		rm.mu.Unlock()
+		if time.Since(c.lastCheck) > 30*time.Second {
+			if err := s.validateCurrent(c); err != nil {
+				log.Printf("hosted membership revoked for %s: %v", c.senderID, err)
+				return
+			}
+			c.lastCheck = time.Now()
+		}
 		msg := chatMessage{
 			Type: "chat", ID: cm.ID, SenderID: c.senderID, Sender: c.handle,
-			Cipher: cm.Cipher, TS: cm.TS,
+			Cipher: cm.Cipher, TS: cm.TS, Epoch: epoch, Salt: salt,
 		}
 		rm.mu.Lock()
 		rm.history = append(rm.history, msg)
@@ -222,19 +286,41 @@ func (s *Server) authenticate(ctx context.Context, r *http.Request, am authMessa
 	}
 	return &client{
 		accountID: accountID, deviceID: deviceID, handle: acct.Handle,
-		senderID: hex.EncodeToString(cert.DevicePub),
+		senderID: hex.EncodeToString(cert.DevicePub), lastCheck: time.Now(),
 	}, nil
 }
 
-func (s *Server) room(id string) *room {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rm := s.rooms[id]
-	if rm == nil {
-		rm = &room{clients: make(map[*client]struct{})}
-		s.rooms[id] = rm
+func (s *Server) validateCurrent(c *client) error {
+	acct, err := s.store.FindAccountByID(context.Background(), c.accountID)
+	if err != nil || acct.Status != "active" {
+		return errors.New("account is not active")
 	}
-	return rm
+	device, err := s.store.DeviceByID(context.Background(), c.deviceID)
+	if err != nil || device.Status != "active" || device.AccountID != c.accountID {
+		return errors.New("device is not active")
+	}
+	if banned, err := s.store.IsIPBanned(context.Background(), c.ip); err == nil && banned {
+		return errors.New("network address is banned")
+	}
+	return nil
+}
+
+func (s *Server) join(channelID string, rm *room, c *client) (roomStateMessage, []chatMessage) {
+	rm.mu.Lock()
+	rm.clients[c] = struct{}{}
+	rm.seq++
+	rm.epoch++
+	rm.salt = newSalt()
+	rm.epochs[rm.epoch] = rm.salt
+	s.updateModeLocked(rm)
+	state := rm.stateLocked(channelID)
+	var history []chatMessage
+	if rm.mode == "hosted" {
+		history = append(history, rm.history...)
+	}
+	rm.mu.Unlock()
+	s.broadcastState(channelID, rm)
+	return state, history
 }
 
 func (s *Server) leave(channelID string, rm *room, c *client) {
@@ -244,8 +330,13 @@ func (s *Server) leave(channelID string, rm *room, c *client) {
 		return
 	}
 	delete(rm.clients, c)
+	rm.seq++
+	rm.epoch++
+	rm.salt = newSalt()
+	rm.epochs[rm.epoch] = rm.salt
 	online := len(rm.clients)
 	empty := online == 0
+	s.updateModeLocked(rm)
 	rm.mu.Unlock()
 	_ = c.conn.Close(websocket.StatusNormalClosure, "left")
 	if empty {
@@ -256,7 +347,63 @@ func (s *Server) leave(channelID string, rm *room, c *client) {
 		s.mu.Unlock()
 		return
 	}
-	s.broadcast(channelID, rm, presenceMessage{Type: "presence", Online: online})
+	s.broadcastState(channelID, rm)
+}
+
+func (s *Server) updateModeLocked(rm *room) {
+	if rm.mode == "" {
+		rm.mode = "p2p"
+	}
+	online := len(rm.clients)
+	if rm.mode == "p2p" && online >= s.enterThreshold {
+		rm.mode = "hosted"
+	} else if rm.mode == "hosted" && online <= s.leaveThreshold {
+		rm.mode = "p2p"
+	}
+}
+
+func (rm *room) stateLocked(channelID string) roomStateMessage {
+	members := make([]memberInfo, 0, len(rm.clients))
+	for c := range rm.clients {
+		members = append(members, memberInfo{
+			AccountID: c.accountID.String(), DeviceID: c.deviceID.String(),
+			Handle: c.handle, SenderID: c.senderID,
+		})
+	}
+	sort.Slice(members, func(i, j int) bool { return members[i].Handle < members[j].Handle })
+	return roomStateMessage{
+		Type: "room_state", Room: channelID, Mode: rm.mode,
+		Sequence: rm.seq, Epoch: rm.epoch, Salt: rm.salt,
+		Online: len(rm.clients), Members: members,
+	}
+}
+
+func (s *Server) broadcastState(channelID string, rm *room) {
+	rm.mu.Lock()
+	state := rm.stateLocked(channelID)
+	clients := make([]*client, 0, len(rm.clients))
+	for c := range rm.clients {
+		clients = append(clients, c)
+	}
+	rm.mu.Unlock()
+	for _, c := range clients {
+		_ = c.send(state)
+	}
+}
+
+func (s *Server) room(id string) *room {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rm := s.rooms[id]
+	if rm == nil {
+		salt := newSalt()
+		rm = &room{
+			clients: make(map[*client]struct{}), mode: "p2p", seq: 1, epoch: 1, salt: salt,
+			epochs: map[uint64]string{1: salt},
+		}
+		s.rooms[id] = rm
+	}
+	return rm
 }
 
 func (s *Server) broadcast(channelID string, rm *room, msg any) {
@@ -301,6 +448,14 @@ func writeJSON(conn *websocket.Conn, v any) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	return conn.Write(ctx, websocket.MessageText, data)
+}
+
+func newSalt() string {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(raw)
 }
 
 func validRoomID(id string) bool {

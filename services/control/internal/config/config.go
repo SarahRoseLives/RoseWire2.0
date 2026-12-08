@@ -24,6 +24,8 @@ type Config struct {
 	DeviceCertTTL   time.Duration
 	RegisterPerHour int
 	LoginPerHour    int
+	RoomHostEnter   int
+	RoomHostLeave   int
 }
 
 func Load() (Config, error) {
@@ -41,6 +43,8 @@ func Load() (Config, error) {
 		DeviceCertTTL:   durationEnv("DEVICE_CERT_TTL", 7*24*time.Hour),
 		RegisterPerHour: intEnv("REGISTER_PER_HOUR", 20),
 		LoginPerHour:    intEnv("LOGIN_PER_HOUR", 120),
+		RoomHostEnter:   intEnv("ROOM_HOST_ENTER", 30),
+		RoomHostLeave:   nonNegativeIntEnv("ROOM_HOST_LEAVE", 24),
 	}
 	if cfg.DatabaseURL == "" {
 		return Config{}, fmt.Errorf("DATABASE_URL is required")
@@ -59,6 +63,9 @@ func Load() (Config, error) {
 	}
 	if cfg.AccessTTL <= 0 || cfg.RefreshTTL <= 0 || cfg.DeviceCertTTL <= 0 {
 		return Config{}, fmt.Errorf("token and certificate TTLs must be positive")
+	}
+	if cfg.RoomHostLeave >= cfg.RoomHostEnter {
+		return Config{}, fmt.Errorf("ROOM_HOST_LEAVE must be below ROOM_HOST_ENTER")
 	}
 	return cfg, nil
 }
@@ -89,6 +96,18 @@ func intEnv(key string, fallback int) int {
 	}
 	n, err := strconv.Atoi(v)
 	if err != nil || n <= 0 {
+		return fallback
+	}
+	return n
+}
+
+func nonNegativeIntEnv(key string, fallback int) int {
+	v := os.Getenv(key)
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 {
 		return fallback
 	}
 	return n

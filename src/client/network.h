@@ -38,8 +38,6 @@ struct ClientConfig {
     std::string accountDeviceCert;
     std::string accountSigningKey; // control-service Ed25519 public key, hex
     std::string hostedRoomUrl = "wss://rosewire.network/v2/rooms";
-    uint16_t hostedEnter = 30;
-    uint16_t hostedLeave = 24;
     std::string nickname = "anonymous";
     uint16_t listenPort = 0;
     bool forceRelay = false;
@@ -129,6 +127,11 @@ struct ChannelState {
     bool hostedActive = false;
     bool hostedConnecting = false;
     int hostedOnline = 0;
+    uint64_t hostedSequence = 0;
+    uint64_t hostedEpoch = 0;
+    std::string hostedSalt;
+    Key32 hostedKey{};
+    bool hostedKeyValid = false;
     std::string hostedError;
     Key32 meshKey{};
     uint64_t meshEpoch = 0;
@@ -570,7 +573,6 @@ private:
     std::map<std::string, ChannelShare> channelShares_;
     std::map<std::string, std::unique_ptr<ChannelMesh>> meshRooms_;
     std::map<std::string, std::unique_ptr<HostedRoomClient>> hostedRooms_;
-    std::map<std::string, Key32> hostedKeys_;
     std::map<std::string, uint64_t> hostedRetryAt_;
     std::deque<std::string> activeMeshRooms_;
     std::unordered_map<std::string, std::vector<Key32>> meshPeers_;

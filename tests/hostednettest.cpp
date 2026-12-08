@@ -46,16 +46,16 @@ int main() {
         return 1;
     }
     ClientConfig cfg;
-    cfg.bootstrapHost = "rosewire.network";
-    cfg.bootstrapPort = 9447;
+    const char* bootHost = std::getenv("ROSEWIRE_BOOTSTRAP_HOST");
+    const char* bootPort = std::getenv("ROSEWIRE_BOOTSTRAP_PORT");
+    cfg.bootstrapHost = bootHost ? bootHost : "rosewire.network";
+    cfg.bootstrapPort = bootPort ? uint16_t(std::atoi(bootPort)) : 9447;
     cfg.shareDir = (root / "share").string();
     cfg.downloadDir = (root / "dl").string();
     cfg.configDir = (root / "cfg").string();
     cfg.nickname = account.info().handle;
     cfg.stunServer = "none";
     cfg.hostedRoomUrl = base;
-    cfg.hostedEnter = 1;
-    cfg.hostedLeave = 0;
     cfg.accountId = account.info().accountId;
     cfg.accountDeviceId = account.info().deviceId;
     cfg.accountDeviceCert = account.info().deviceCert;

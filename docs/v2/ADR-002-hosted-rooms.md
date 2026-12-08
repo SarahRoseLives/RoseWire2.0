@@ -19,9 +19,12 @@ The desired behavior is:
 
 ## Decision
 
-Account-bound public channels auto-promote at `hostedEnter = 30` active users
-and demote at `hostedLeave = 24`. The client counts itself plus online channel
-members. Private channels stay P2P.
+Account-bound public channels keep a room-control WebSocket open even while
+P2P. The control service counts connected members and owns the transport mode:
+it promotes at `ROOM_HOST_ENTER=30` and demotes at `ROOM_HOST_LEAVE=24`. It
+publishes a versioned `room_state` containing mode, sequence, epoch, epoch salt,
+online count, and the active-member snapshot. Clients obey the server state and
+never choose a transport mode independently. Private channels stay P2P.
 
 The hosted data path is a WebSocket endpoint in the control service:
 
@@ -43,8 +46,11 @@ The hosted hub does not receive plaintext chat.
   authenticated sender ID and handle to the outer envelope.
 - The hub keeps the last 200 encrypted messages in memory and replays them to
   new connections.
-- No room key is sent to the hub. Channel key rotation/recovery limitations from
-  the mesh design still apply.
+- No raw room key is sent to the hub. The server publishes a rotating epoch
+  salt; clients derive the hosted epoch key from the channel key and salt.
+  Server-driven epoch rotation revokes future hosted ciphertext from a removed
+  member unless a remaining member leaks the salt/key. P2P key recovery and
+  private-room key escrow are still future work.
 
 The client verifies the WSS server through TLS. The hub verifies the connecting
 device certificate, active account/device status, IP-ban status, and a challenge
@@ -52,24 +58,22 @@ signature.
 
 ## Client transition behavior
 
-- At or above 30 active users, an account-bound public channel starts a hosted
-  connection.
-- While hosted is connecting or active, mesh activation is disabled for that
-  channel.
-- Once authenticated, the channel shows `hosted (N)` and a system message in the
-  chat timeline.
-- If active users drop to 24 or fewer, the client closes the hosted connection
-  and returns to P2P with a demotion system message.
+- Every joined account-bound public channel keeps a room-control connection.
+- The server promotes at 30 active members and demotes at 24, broadcasting a new
+  sequence/epoch and membership snapshot.
+- While hosted, mesh activation is disabled and chat goes through the hub.
+- The client shows `hosted (N)` and server-authored promotion/demotion system
+  messages.
 - If the hub fails or is unavailable, the client falls back to P2P/mesh and
   retries after a delay.
 
 ## Limitations
 
-- Promotion/demotion is client-coordinated rather than a globally ordered room
-  mode. A message gap can occur during a transition.
+- Room state and history are in-memory in a single control process. A transition
+  still creates a brief message gap for in-flight P2P/hosted messages.
 - The hub's history is in-memory only. Restarting the control service clears it.
-- The hub does not validate channel membership; it currently accepts any active
-  account joining a room ID. Room-scoped authorization is future work.
+- Active membership is the set of authenticated control connections. Durable
+  room membership, private hosted rooms, and room-scoped roles are future work.
 - Late joiners need to observe the room size before switching to hosted mode.
 - Hosted rooms have no durable search or server-side content moderation because
   the payload is encrypted.

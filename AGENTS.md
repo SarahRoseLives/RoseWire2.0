@@ -71,8 +71,10 @@ service:
 ```sh
 ROSEWIRE_ACCOUNT_URL=http://127.0.0.1:8080 ./build/rosewire-accounttest
 ROSEWIRE_ACCOUNT_URL=https://rosewire.network ./build/rosewire-hostedroomtest
-ROSEWIRE_ACCOUNT_URL=https://rosewire.network ./build/rosewire-hostednettest
 ```
+
+`rosewire-hostednettest` requires `ROOM_HOST_ENTER=1 ROOM_HOST_LEAVE=0` on the
+control service plus a local account-bound bootstrap.
 
 The auto-mesh test takes ~10 seconds because bootstrap presence refreshes on a
 timer. `automeshtest` now creates a public room and exercises random channel
@@ -118,9 +120,12 @@ reports delivery, latency percentiles, and RSS.
   rechecked every 60 seconds so bans close connected clients.
 - **P2P account binding**: v2 HELLO carries account ID and device certificate;
   peers verify the control-service signature and use the certified handle.
-  Account-bound clients reject unbound peers. Live bans are only enforced at
-  bootstrap admission/recheck and not yet pushed to established P2P links.
-- **v1/v2 boundary**: channels and mesh still use raw v1 identities.
+  Account-bound clients reject unbound peers. The bootstrap broadcasts an
+  `AccountBan` notice after its 60-second recheck; connected clients close links
+  to the banned peer. Direct links made entirely outside bootstrap can persist.
+- **v1/v2 boundary**: channels and mesh still use raw v1 identities. Account
+  bans are propagated to connected bootstrap links with an `AccountBan` notice;
+  established P2P links not connected through bootstrap may persist.
 - **Admin boundary**: network administration is account-key based. The service
   operator sets `ADMIN_KEY` to a device public key; only sessions authenticated
   with that device key get the `admin` capability and see network account
@@ -155,12 +160,15 @@ reports delivery, latency percentiles, and RSS.
 - **Account identity**: account-bound clients use the certified account handle;
   local nickname editing and re-registration are disabled. Duplicate Register
   messages are rejected without dropping an authenticated connection.
-- **Hosted rooms**: account-bound public channels auto-promote at 30 active
-  users (`hostedEnter`) and return to P2P at 24 (`hostedLeave`). The control
-  service hosts a WebSocket hub at `/v2/rooms/{channelId}/ws`; it verifies a
-  device certificate + challenge, fans out channel-key-sealed ciphertext, and
-  keeps a 200-message in-memory history. The client shows a hosted badge and
-  promotion/demotion system messages. Private channels remain P2P.
+- **Hosted rooms**: account-bound public channels keep a lightweight room-control
+  WebSocket at `/v2/rooms/{channelId}/ws` even while P2P. The server owns the
+  mode and publishes versioned `room_state` (sequence, epoch, epoch salt,
+  online count, active member snapshot). It promotes at `ROOM_HOST_ENTER=30`
+  and demotes at `ROOM_HOST_LEAVE=24`; clients never choose transport mode
+  locally. The hub verifies device certificate + challenge, enforces current
+  membership on every hosted message, rechecks account/device/IP status every
+  30 seconds, fans out epoch-key-sealed ciphertext, and keeps 200 in-memory
+  messages. Private channels remain P2P.
 - **Mesh**: fallback/P2P mode above 32 online room members; 12 neighbors,
   fanout 6, TTL 8. Up to four active mesh rooms; a fifth pauses the oldest.
   Paused rooms require explicit activation. Auto-discovery is capped at 32
@@ -181,9 +189,10 @@ reports delivery, latency percentiles, and RSS.
 - No Windows client/build yet.
 - `rosewire-headless` is still v1 and cannot authenticate to an
   account-bound bootstrap.
-- Hosted rooms are client-coordinated and in-memory only; durable history,
-  room-scoped moderation, donation privileges, and automated open-signup abuse
-  controls are not implemented yet. Message gaps can occur during transitions.
+- Hosted room state/history is in-memory only; durable history, private hosted
+  room membership, room-scoped moderation, donation privileges, and automated
+  open-signup abuse controls are not implemented yet. Message gaps can occur
+  during transitions.
 - Inbound connection budget is incomplete.
 - No live WebRTC/TURN 100-client load test or concurrent file-transfer load test.
 - No public-launch legal/privacy/abuse docs, packaging, code signing, TLS

@@ -103,9 +103,10 @@ against the pinned control-service key, checks the account ID and device key,
 and uses the certificate's handle. If a client has an account binding, it
 rejects peers without one.
 
-This authenticates the account binding. It does not provide a live ban check:
-an established direct link can outlive a ban until it reconnects. Hosted rooms
-will enforce status through the hub.
+This authenticates the account binding. The bootstrap rechecks accounts every
+60 seconds and broadcasts an `AccountBan` notice to connected peers, which close
+their direct links. A direct link made entirely outside bootstrap can outlive a
+ban until it reconnects. Hosted rooms enforce status through the hub.
 
 ### Bootstrap admission
 
@@ -225,5 +226,6 @@ GET  /v2/admin/audit
 - Hosted rooms and server fan-out.
 - Group E2E keys/MLS.
 - Donations/privileges.
-- Live account-status/revocation propagation to established P2P links.
+- Live account-status propagation when both peers are disconnected from
+  bootstrap.
 - Account deletion and multi-device management.

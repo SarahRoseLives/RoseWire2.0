@@ -42,9 +42,9 @@ servers, testing, and NAT/load experiments.
 - Pinned `#RoseWire` channel: **not auto-joined**; join and leave explicitly.
 - Per-channel file shares, on-demand channel indexes, channel-scoped search and
   peer browsing, chunk/whole-file BLAKE2b verification.
-- Automatic hosted-room promotion for account-bound public channels at 30
-  active users, with WebSocket ciphertext fan-out and a visible promotion
-  message. Falling to 24 active users returns the channel to P2P.
+- Server-authoritative hosted-room promotion for account-bound public channels
+  at 30 active users, with versioned room state, membership snapshots, epoch
+  key rotation, WebSocket ciphertext fan-out, and visible transition messages.
 - Automatic gossip mesh above 32 online room members: 12 neighbors, fanout 6,
   TTL 8, deduplication, random creator-signed channel keys, bootstrap-assisted
   search, and anti-entropy replay. Mesh remains as P2P fallback where hosted
@@ -195,10 +195,13 @@ choose a share folder for the current channel, then use the channel's
 **Search Files** tab or the peer browser. Channel share paths persist in
 `<config>/channel_shares.conf`.
 
-Account-bound public channels automatically promote to a hosted room at 30
-active users. The channel header shows **hosted (N)**, and the chat timeline gets
-a promotion message. If activity drops to 24, the client returns to P2P and
-shows a demotion message. Private channels stay P2P.
+Account-bound public channels maintain a room-control WebSocket even while P2P.
+The control service owns the transport mode and publishes `room_state`:
+sequence, current epoch, epoch salt, mode, online count, and the active member
+snapshot. It promotes at 30 active members and demotes at 24. Clients obey the
+server state; they do not independently choose a mode. The channel header shows
+**hosted (N)** and the chat timeline gets promotion/demotion messages. Private
+channels stay P2P.
 
 Legacy/mesh behavior still exists: above 32 online members, non-account or
 fallback rooms switch to gossip mesh. The four most recent active mesh rooms stay
@@ -247,8 +250,10 @@ Account/hosted integration tests, requiring a running control service:
 ```sh
 ROSEWIRE_ACCOUNT_URL=https://rosewire.network ./build/rosewire-accounttest
 ROSEWIRE_ACCOUNT_URL=https://rosewire.network ./build/rosewire-hostedroomtest
-ROSEWIRE_ACCOUNT_URL=https://rosewire.network ./build/rosewire-hostednettest
 ```
+
+`rosewire-hostednettest` needs a control service configured with
+`ROOM_HOST_ENTER=1 ROOM_HOST_LEAVE=0` and a local account-bound bootstrap.
 
 ## Security model, briefly
 
@@ -257,12 +262,18 @@ ROSEWIRE_ACCOUNT_URL=https://rosewire.network ./build/rosewire-hostednettest
 - Relays and TURN see ciphertext.
 - Public rooms are open; shared file names/transfers are visible to members.
 - v2 accounts are operator-issued and direct P2P handshakes verify the account
-  binding, but live bans are not yet pushed to established P2P links. Account
+  binding. Bootstrap-connected peers receive an `AccountBan` notice after the
+  60-second account recheck and close links to the banned peer. A direct link
+  between peers that are both disconnected from bootstrap can persist. Account
   bans also ban IPs observed on that account's sessions, which can affect users
   behind the same NAT. Channels and mesh still use raw Ed25519 identities.
 - The hosted-room hub sees account/room metadata and encrypted chat payloads,
-  not plaintext. It keeps a short in-memory ciphertext history; it does not
-  currently persist rooms or enforce room membership beyond account validity.
+  not plaintext. It enforces active room membership on hosted messages and
+  rechecks account/device/IP status periodically. It keeps a short in-memory
+  ciphertext history.
+- Hosted chat rotates a server-versioned epoch salt. Clients derive the epoch
+  key from the channel key and salt; the server never gets the channel key.
+  P2P links also receive bootstrap `AccountBan` notices after account rechecks.
 - Mesh/room keys are random and creator-signed, but epoch persistence/rotation
   and recovery when every key holder is offline are incomplete.
 - Network admins can ban accounts; there is no room-scoped moderation, durable
@@ -274,9 +285,12 @@ ROSEWIRE_ACCOUNT_URL=https://rosewire.network ./build/rosewire-hostednettest
 - Room-owner moderation, durable hosted-room history, donation privileges, and
   automated abuse controls are not implemented yet. Network admin controls are
   account-key based, not room-scoped.
-- Hosted promotion/demotion is client-coordinated; message gaps can occur during
-  a transition, and a late joiner must observe the room size before switching.
-- No live ban/revocation propagation to already-established P2P links.
+- Hosted room state/history is in memory only. Restarting the control service
+  resets hosted history and reissues room state on reconnect.
+- Hosted rooms are public-only; private room membership/key escrow is future
+  work. Transition message gaps are still possible during a mode change.
+- Live ban propagation to P2P depends on the 60-second bootstrap recheck; a
+  direct link made entirely outside bootstrap can persist.
 - No public-launch privacy/terms/abuse/security docs or operator tooling.
 - Bootstrap transport is plaintext; TLS and stronger rate limits are pending.
 - Inbound connection budgeting is incomplete.

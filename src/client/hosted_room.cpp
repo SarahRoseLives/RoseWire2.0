@@ -90,16 +90,25 @@ bool HostedRoomClient::start(std::string& err) {
                         {"signature", hexEncode(impl->identity.sign(challenge))},
                     };
                     impl->sendJson(auth);
-                } else if (type == "ready") {
+                } else if (type == "room_state") {
                     impl->ready.store(true);
                     HostedRoomClient::Event ev;
-                    ev.type = EventType::Ready;
+                    ev.type = EventType::State;
+                    ev.mode = j.value("mode", "p2p");
+                    ev.sequence = j.value("sequence", uint64_t(0));
+                    ev.epoch = j.value("epoch", uint64_t(0));
+                    ev.salt = j.value("salt", "");
                     ev.online = j.value("online", 0);
-                    impl->push(std::move(ev));
-                } else if (type == "presence") {
-                    HostedRoomClient::Event ev;
-                    ev.type = EventType::Presence;
-                    ev.online = j.value("online", 0);
+                    if (j.contains("members") && j["members"].is_array()) {
+                        for (const auto& m : j["members"]) {
+                            Member member;
+                            member.accountId = m.value("account_id", "");
+                            member.deviceId = m.value("device_id", "");
+                            member.handle = m.value("handle", "");
+                            member.senderId = m.value("sender_id", "");
+                            ev.members.push_back(std::move(member));
+                        }
+                    }
                     impl->push(std::move(ev));
                 } else if (type == "chat") {
                     HostedRoomClient::Event ev;
@@ -108,6 +117,8 @@ bool HostedRoomClient::start(std::string& err) {
                     ev.senderId = j.value("sender_id", "");
                     ev.senderName = j.value("sender", "");
                     ev.ts = j.value("ts", uint64_t(0));
+                    ev.chatEpoch = j.value("epoch", uint64_t(0));
+                    ev.chatSalt = j.value("salt", "");
                     ev.sealed = hexDecode(j.value("cipher", ""));
                     if (!ev.id.empty() && !ev.sealed.empty()) impl->push(std::move(ev));
                 } else if (type == "auth_error") {
@@ -165,13 +176,16 @@ void HostedRoomClient::stop() {
 bool HostedRoomClient::ready() const { return impl_ && impl_->ready.load(); }
 
 bool HostedRoomClient::sendChat(const std::string& id, uint64_t ts,
-                                const std::vector<uint8_t>& sealed) {
+                                const std::vector<uint8_t>& sealed,
+                                uint64_t epoch, const std::string& salt) {
     if (!ready()) return false;
     json msg = {
         {"type", "chat"},
         {"id", id},
         {"ts", ts},
         {"cipher", hexEncode(sealed)},
+        {"epoch", epoch},
+        {"salt", salt},
     };
     return impl_->sendJson(msg);
 }

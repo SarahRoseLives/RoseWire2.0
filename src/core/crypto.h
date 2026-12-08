@@ -54,6 +54,11 @@ std::vector<uint8_t> hashBlob(const std::vector<uint8_t>& data);
 
 // Derive a channel-wide mesh key and seal/open a mesh payload with it.
 Key32 deriveChannelKey(const Key32& channelId);
+
+// Derive the server-versioned hosted-room epoch key from the channel key and
+// the server-provided epoch salt. The server never receives the channel key.
+Key32 deriveHostedEpochKey(const Key32& channelKey, uint64_t epoch,
+                           const std::string& saltHex);
 std::vector<uint8_t> sealChannelPayload(const Key32& key,
                                         const std::vector<uint8_t>& plaintext);
 std::optional<std::vector<uint8_t>> openChannelPayload(const Key32& key,

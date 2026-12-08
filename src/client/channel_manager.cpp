@@ -867,6 +867,10 @@ void NetworkClient::doSendChannelChat(const std::string& channelId, const std::s
     std::vector<std::string> members;
     bool joined = false;
     bool paused = false;
+    bool hosted = false;
+    Key32 hostedKey{};
+    uint64_t hostedEpoch = 0;
+    std::string hostedSalt;
     Key32 channelKey = deriveChannelKey(id);
     {
         std::lock_guard<std::mutex> lk(stateMu_);
@@ -875,6 +879,12 @@ void NetworkClient::doSendChannelChat(const std::string& channelId, const std::s
             joined = true;
             paused = ch->meshPaused;
             if (ch->meshKeyValid) channelKey = ch->meshKey;
+            hosted = ch->hostedActive && ch->hostedKeyValid;
+            if (hosted) {
+                hostedKey = ch->hostedKey;
+                hostedEpoch = ch->hostedEpoch;
+                hostedSalt = ch->hostedSalt;
+            }
             members = channelMemberIdsLocked(*ch);
             if (!paused) {
                 ch->messages.push_back(m);
@@ -907,12 +917,14 @@ void NetworkClient::doSendChannelChat(const std::string& channelId, const std::s
     auto inner = w.take();
 
     auto hit = hostedRooms_.find(channelId);
-    if (hit != hostedRooms_.end() && hit->second) {
-        if (hit->second->ready()) {
-            auto sealed = sealChannelPayload(channelKey, inner);
+    if (hosted) {
+        if (hit != hostedRooms_.end() && hit->second && hit->second->ready()) {
+            auto sealed = sealChannelPayload(hostedKey, inner);
             if (sealed.empty()) return;
-            if (hit->second->sendChat(m.id, m.ts, sealed)) return;
+            if (hit->second->sendChat(m.id, m.ts, sealed, hostedEpoch, hostedSalt)) return;
         }
+        pushToast("Hosted room is unavailable; message not sent");
+        return;
     }
 
     auto mit = meshRooms_.find(channelId);

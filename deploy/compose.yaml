@@ -28,6 +28,8 @@ services:
       ADMIN_TOKEN: ${ADMIN_TOKEN:-dev-admin-token-change-me}
       ADMIN_KEY: ${ADMIN_KEY:-}
       SERVICE_TOKEN: ${SERVICE_TOKEN:-dev-service-token-change-me}
+      ROOM_HOST_ENTER: ${ROOM_HOST_ENTER:-30}
+      ROOM_HOST_LEAVE: ${ROOM_HOST_LEAVE:-24}
       RECOVERY_PEPPER: ${RECOVERY_PEPPER:-dev-recovery-pepper-change-me}
       SIGNING_KEY_FILE: /data/account_signing.key
     ports:

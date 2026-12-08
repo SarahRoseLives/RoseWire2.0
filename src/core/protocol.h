@@ -92,6 +92,9 @@ enum class Msg : uint16_t {
     MeshSearchResult = 143,
     MeshDigest = 150,
     MeshWant = 151,
+
+    // Bootstrap notice that an account/device is no longer authorized.
+    AccountBan = 160,
 };
 
 struct PeerInfo {

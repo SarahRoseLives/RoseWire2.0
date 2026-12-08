@@ -389,6 +389,12 @@ private:
             if (!check.ok) {
                 logWarn("closing %s: account no longer authorized: %s",
                         shortId(c->id).c_str(), check.error.c_str());
+                Writer w = message(Msg::AccountBan);
+                writeKey32(w, hexToKey(c->id));
+                auto frame = makeFrame(w.data());
+                for (auto& [fd, peer] : clients_) {
+                    if (peer->registered && !peer->closing) append(peer.get(), frame);
+                }
                 c->closing = true;
             }
         }

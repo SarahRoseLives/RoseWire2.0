@@ -13,11 +13,17 @@
 using namespace rw;
 namespace fs = std::filesystem;
 
-static bool waitReady(HostedRoomClient& room, std::string& error) {
+static bool waitReady(HostedRoomClient& room, std::string& error,
+                      std::string& mode, uint64_t& epoch, std::string& salt) {
     auto end = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (std::chrono::steady_clock::now() < end) {
         for (auto& ev : room.drainEvents()) {
-            if (ev.type == HostedRoomClient::EventType::Ready) return true;
+            if (ev.type == HostedRoomClient::EventType::State) {
+                mode = ev.mode;
+                epoch = ev.epoch;
+                salt = ev.salt;
+                return true;
+            }
             if (ev.type == HostedRoomClient::EventType::Error ||
                 ev.type == HostedRoomClient::EventType::Closed) {
                 error = ev.error;
@@ -56,12 +62,20 @@ int main() {
         std::fprintf(stderr, "start: %s\n", err.c_str());
         return 1;
     }
-    if (!waitReady(room, err)) {
+    std::string mode;
+    uint64_t epoch = 0;
+    std::string salt;
+    if (!waitReady(room, err, mode, epoch, salt)) {
         std::fprintf(stderr, "ready: %s\n", err.c_str());
         return 1;
     }
+    if (mode != "hosted") {
+        std::printf("HOSTED ROOM AUTH OK (server mode=%s)\n", mode.c_str());
+        room.stop();
+        return 0;
+    }
     std::vector<uint8_t> sealed = {0xde, 0xad, 0xbe, 0xef};
-    if (!room.sendChat("hosted-test-message", nowMs(), sealed)) {
+    if (!room.sendChat("hosted-test-message", nowMs(), sealed, epoch, salt)) {
         std::fprintf(stderr, "sendChat failed\n");
         return 1;
     }

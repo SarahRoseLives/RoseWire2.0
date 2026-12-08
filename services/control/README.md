@@ -44,10 +44,16 @@ The control service also hosts the WebSocket room hub:
 GET /v2/rooms/{channelId}/ws
 ```
 
-Clients authenticate with a device-certificate challenge. The hub validates
-account/device status and IP bans, then fans out channel-key-sealed chat
-ciphertext. It keeps the last 200 ciphertext messages in memory. It does not
-receive plaintext or room keys.
+Clients authenticate with a device-certificate challenge and keep a control
+connection even while the room is P2P. The server owns the transport mode and
+publishes versioned room state, the active-member snapshot, and a rotating epoch
+salt. Hosted chat is accepted only from current members, rechecked periodically
+for account/device/IP status, and fanned out as epoch-key-sealed ciphertext. The
+last 200 messages are kept in memory. The server never receives the channel key
+or plaintext.
+
+Room promotion/demotion thresholds use `ROOM_HOST_ENTER` (default 30) and
+`ROOM_HOST_LEAVE` (default 24).
 
 In production nginx must proxy `/v2/rooms/` with WebSocket upgrade headers and
 long read/send timeouts.

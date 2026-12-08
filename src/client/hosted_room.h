@@ -3,9 +3,7 @@
 #include "core/crypto.h"
 
 #include <cstdint>
-#include <deque>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -13,16 +11,30 @@ namespace rw {
 
 class HostedRoomClient {
 public:
-    enum class EventType { Ready, Closed, Error, Chat, Presence };
+    enum class EventType { State, Closed, Error, Chat };
+
+    struct Member {
+        std::string accountId;
+        std::string deviceId;
+        std::string handle;
+        std::string senderId;
+    };
 
     struct Event {
         EventType type = EventType::Error;
+        std::string mode;
+        uint64_t sequence = 0;
+        uint64_t epoch = 0;
+        std::string salt;
         int online = 0;
+        std::vector<Member> members;
         std::string error;
         std::string id;
         std::string senderId;
         std::string senderName;
         uint64_t ts = 0;
+        uint64_t chatEpoch = 0;
+        std::string chatSalt;
         std::vector<uint8_t> sealed;
     };
 
@@ -36,7 +48,8 @@ public:
     bool start(std::string& err);
     void stop();
     bool ready() const;
-    bool sendChat(const std::string& id, uint64_t ts, const std::vector<uint8_t>& sealed);
+    bool sendChat(const std::string& id, uint64_t ts, const std::vector<uint8_t>& sealed,
+                  uint64_t epoch, const std::string& salt);
     std::vector<Event> drainEvents();
 
 private:

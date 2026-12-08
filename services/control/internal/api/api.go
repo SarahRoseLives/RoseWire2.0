@@ -39,7 +39,7 @@ func New(cfg config.Config, st *store.Store, manager *auth.Manager) *Server {
 		store:   st,
 		auth:    manager,
 		limiter: newLimiter(),
-		hub:     hub.New(st, manager),
+		hub:     hub.New(st, manager, cfg.RoomHostEnter, cfg.RoomHostLeave),
 	}
 }
 
