@@ -28,7 +28,7 @@ void usage(const char* argv0) {
     std::printf(
         "RoseWire v0.1 — encrypted P2P chat & file sharing\n"
         "Usage: %s [options]\n"
-        "  --bootstrap <host:port>  Bootstrap/rendezvous server (default 127.0.0.1:9447)\n"
+        "  --bootstrap <host:port>  Bootstrap/rendezvous server (default rosewire.network:9447)\n"
         "  --port <port>            Listening port for direct P2P (default: random)\n"
         "  --share <dir>            Shared directory (default ~/RoseWire/shared)\n"
         "  --downloads <dir>        Download directory (default ~/RoseWire/downloads)\n"
@@ -83,7 +83,7 @@ const char* pickFont() {
 
 int main(int argc, char** argv) {
     ClientConfig cfg;
-    std::string bootstrap = "127.0.0.1:9447";
+    std::string bootstrap = "rosewire.network:9447";
     cfg.configDir = defaultConfigDir();
     cfg.shareDir = expandHome("~/RoseWire/shared");
     cfg.downloadDir = expandHome("~/RoseWire/downloads");

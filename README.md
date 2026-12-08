@@ -131,7 +131,7 @@ channel metadata and rosters persist, but message history is per-session.
 
 | Option | Meaning |
 | --- | --- |
-| `--bootstrap host:port` | Bootstrap/signalling server (default `127.0.0.1:9447`) |
+| `--bootstrap host:port` | Bootstrap/signalling server (default `rosewire.network:9447`) |
 | `--port <n>` | TCP listening port for direct links (default: OS-assigned) |
 | `--share <dir>` | Directory to index and share |
 | `--downloads <dir>` | Download directory |

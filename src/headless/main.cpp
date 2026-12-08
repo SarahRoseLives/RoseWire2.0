@@ -20,7 +20,8 @@ namespace {
 void usage(const char* argv0) {
     std::printf(
         "RoseWire headless peer (no GUI)\n"
-        "Usage: %s --bootstrap host:port --nick NAME [options]\n"
+        "Usage: %s [--bootstrap host:port] --nick NAME [options]\n"
+        "  --bootstrap <host:port> bootstrap server (default rosewire.network:9447)\n"
         "  --share <dir>          shared directory\n"
         "  --downloads <dir>      download directory\n"
         "  --config <dir>         identity/config directory\n"
@@ -57,7 +58,7 @@ uint64_t nowMsLocal() { return nowMs(); }
 
 int main(int argc, char** argv) {
     ClientConfig cfg;
-    std::string bootstrap;
+    std::string bootstrap = "rosewire.network:9447";
     std::string say, getPeer, getFile;
     std::string createPublic, createPrivate, joinPublic, importCode, invitePeer;
     int seconds = 0;
@@ -110,7 +111,7 @@ int main(int argc, char** argv) {
         else { std::fprintf(stderr, "unknown option: %s\n", a.c_str()); usage(argv[0]); return 2; }
     }
 
-    if (bootstrap.empty()) { usage(argv[0]); return 2; }
+    if (bootstrap.empty()) bootstrap = "rosewire.network:9447";
     if (cfg.nickname.empty()) cfg.nickname = "peer";
     if (cfg.configDir.empty()) cfg.configDir = defaultConfigDir();
     if (cfg.shareDir.empty()) cfg.shareDir = expandHome("~/RoseWire/shared");

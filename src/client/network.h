@@ -26,7 +26,7 @@ class DataChannel;
 namespace rw {
 
 struct ClientConfig {
-    std::string bootstrapHost = "127.0.0.1";
+    std::string bootstrapHost = "rosewire.network";
     uint16_t bootstrapPort = 9447;
     std::string shareDir;
     std::string downloadDir;

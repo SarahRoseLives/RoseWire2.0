@@ -843,17 +843,28 @@ void App::drawPeerBrowser(NetState& st) {
         bool open = ImGui::TreeNodeEx("##folder", tflags, "%s (%zu)", folder.c_str(),
                                       entries.size());
         if (open) {
-            for (const FileEntry* f : entries) {
-                ImGui::PushID(static_cast<const void*>(f->id.data()));
-                std::string label = truncate(f->name, 46);
-                ImGui::TextUnformatted(label.c_str());
-                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", f->name.c_str());
-                ImGui::SameLine();
-                ImGui::TextDisabled("(%s)", humanBytes(f->size).c_str());
-                ImGui::SameLine(ImGui::GetWindowWidth() - 70.0f);
-                if (ImGui::SmallButton("Get"))
-                    net_.requestChannelFile(peer.id, chId, hexEncode(f->id.data(), 32));
-                ImGui::PopID();
+            const ImGuiTableFlags tableFlags = ImGuiTableFlags_RowBg |
+                                               ImGuiTableFlags_BordersInnerH |
+                                               ImGuiTableFlags_SizingStretchProp;
+            if (ImGui::BeginTable("##peerfiles", 3, tableFlags)) {
+                ImGui::TableSetupColumn("File", ImGuiTableColumnFlags_WidthStretch, 3.0f);
+                ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, 80.0f);
+                ImGui::TableSetupColumn("Get", ImGuiTableColumnFlags_WidthFixed, 52.0f);
+                for (const FileEntry* f : entries) {
+                    ImGui::PushID(static_cast<const void*>(f->id.data()));
+                    ImGui::TableNextRow();
+                    ImGui::TableSetColumnIndex(0);
+                    std::string label = truncate(f->name, 46);
+                    ImGui::TextUnformatted(label.c_str());
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", f->name.c_str());
+                    ImGui::TableSetColumnIndex(1);
+                    ImGui::TextDisabled("(%s)", humanBytes(f->size).c_str());
+                    ImGui::TableSetColumnIndex(2);
+                    if (ImGui::SmallButton("Get"))
+                        net_.requestChannelFile(peer.id, chId, hexEncode(f->id.data(), 32));
+                    ImGui::PopID();
+                }
+                ImGui::EndTable();
             }
             ImGui::TreePop();
         }
