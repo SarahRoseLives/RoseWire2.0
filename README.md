@@ -429,6 +429,32 @@ ctest --test-dir build --output-on-failure
 - `automeshtest` — live 3-client auto-switch to gossip, bootstrap-assisted
   presence discovery, encrypted mesh chat, and delivery through forwarding
 
+## Load test
+
+`rosewire-loadtest` starts a local bootstrap and N full clients, auto-joins the
+built-in channel, waits for mesh readiness, has each client send messages, and
+reports readiness, delivery, missing messages, latency percentiles, and RSS.
+
+```sh
+./build/rosewire-loadtest --clients 100 --messages 5 --wait 90
+```
+
+`--webrtc` enables WebRTC; the default is TCP-only for repeatable local load
+tests.
+
+Measured on this 4-core development machine (TCP-only, scoped mesh):
+
+| Clients | Messages/client | Missing | p50 | p95 | Peak RSS |
+|---:|---:|---:|---:|---:|---:|
+| 30 | 1 | 0 | 89 ms | 241 ms | 18 MB |
+| 50 | 1 | 0 | 59 ms | 228 ms | 41 MB |
+| 100 | 1 | 0 | 694 ms | 706 ms | 100 MB |
+| 100 | 5 | 0 | 616 ms | 1051 ms | 110 MB |
+
+These are local TCP-only results, not WebRTC/TURN/file-transfer benchmarks.
+Latency varies between runs; the 100-client/5-message pass also reached p99
+1734 ms with zero missing messages.
+
 ## Gossip mesh status
 
 Auto gossip is now wired into live channel chat: at more than 32 online room

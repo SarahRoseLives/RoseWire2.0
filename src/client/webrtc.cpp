@@ -208,6 +208,7 @@ void NetworkClient::attachRtcCallbacks(int linkId, std::shared_ptr<rtc::DataChan
 }
 
 void NetworkClient::startRtcOffer(const std::string& peerId, uint64_t now) {
+    if (!cfg_.enableWebrtc) return;
     if (cfg_.forceRelay) return;
     if (webrtcLinkForPeer(peerId)) return;
     int id = createWebRtcLink(peerId, true);
@@ -231,6 +232,7 @@ void NetworkClient::startRtcOffer(const std::string& peerId, uint64_t now) {
 }
 
 void NetworkClient::maybeStartRtcOffer(const std::string& peerId, uint64_t now) {
+    if (!cfg_.enableWebrtc) return;
     if (peerId == identity_.idHex()) return;
     if (cfg_.forceRelay) return;
     if (noDirectIds_.count(peerId)) return;
@@ -249,6 +251,7 @@ void NetworkClient::maybeStartRtcOffer(const std::string& peerId, uint64_t now) 
 
 void NetworkClient::handleRtcSignal(const std::string& fromId, uint8_t kind,
                                     const std::string& mid, const std::string& payload) {
+    if (!cfg_.enableWebrtc) return;
     if (fromId == identity_.idHex()) return;
     if (kind == 0) { // offer
         if (noDirectIds_.count(fromId)) {

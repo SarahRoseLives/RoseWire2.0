@@ -35,6 +35,7 @@ struct ClientConfig {
     uint16_t listenPort = 0;
     bool forceRelay = false;
     bool webrtcOnly = false;  // disable TCP direct links (useful for NAT tests)
+    bool enableWebrtc = true; // false for TCP-only load tests
     std::string stunServer = "stun:stun.l.google.com:19302";
     std::string turnServer = "turn:turn.rosewire.network:3478";
     std::string turnUser;

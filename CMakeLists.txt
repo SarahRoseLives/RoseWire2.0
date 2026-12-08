@@ -121,6 +121,9 @@ target_link_libraries(rosewire-meshtest PRIVATE rosewire_client_core)
 add_executable(rosewire-automeshtest tests/automeshtest.cpp)
 target_link_libraries(rosewire-automeshtest PRIVATE rosewire_client_core)
 
+add_executable(rosewire-loadtest tests/loadtest.cpp)
+target_link_libraries(rosewire-loadtest PRIVATE rosewire_client_core)
+
 enable_testing()
 add_test(NAME selftest COMMAND rosewire-selftest)
 add_test(NAME nettest COMMAND rosewire-nettest)
