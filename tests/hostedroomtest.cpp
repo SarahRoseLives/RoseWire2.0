@@ -1,5 +1,6 @@
 #include "client/account.h"
 #include "client/hosted_room.h"
+#include "core/channel.h"
 #include "core/crypto.h"
 #include "core/util.h"
 
@@ -56,8 +57,18 @@ int main() {
     if (!base.empty() && base.back() == '/') base.pop_back();
     base += "/v2/rooms";
     std::string channel = hexEncode(randomBytes(32));
+    ChannelManifest manifest;
+    manifest.id = channelKeyFromHex(channel);
+    manifest.name = "hosted-test";
+    manifest.topic = "test";
+    manifest.isPrivate = false;
+    manifest.creator = identity.pk;
+    manifest.admins.push_back(identity.pk);
+    manifest.createdAt = nowMs();
+    signChannelManifest(manifest, identity);
     HostedRoomClient room(base, channel, identity, account.info().accountId,
-                          account.info().deviceId, account.info().deviceCert);
+                          account.info().deviceId, account.info().deviceCert,
+                          hexEncode(encodeChannelManifest(manifest)));
     if (!room.start(err)) {
         std::fprintf(stderr, "start: %s\n", err.c_str());
         return 1;
@@ -69,8 +80,22 @@ int main() {
         std::fprintf(stderr, "ready: %s\n", err.c_str());
         return 1;
     }
+    std::vector<RoomMember> members;
+    std::string myRole;
+    if (!account.listRoomMembers(channel, members, myRole, err)) {
+        std::fprintf(stderr, "room member list: %s\n", err.c_str());
+        room.stop();
+        return 1;
+    }
+    if (myRole != "owner" || members.empty()) {
+        std::fprintf(stderr, "expected owner role, got %s (%zu members)\n",
+                     myRole.c_str(), members.size());
+        room.stop();
+        return 1;
+    }
     if (mode != "hosted") {
-        std::printf("HOSTED ROOM AUTH OK (server mode=%s)\n", mode.c_str());
+        std::printf("HOSTED ROOM AUTH OK (server mode=%s, owner=%s, members=%zu)\n",
+                    mode.c_str(), myRole.c_str(), members.size());
         room.stop();
         return 0;
     }

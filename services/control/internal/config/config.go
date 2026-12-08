@@ -26,6 +26,8 @@ type Config struct {
 	LoginPerHour    int
 	RoomHostEnter   int
 	RoomHostLeave   int
+	RoomHistoryDays int
+	RoomHistoryMax  int
 }
 
 func Load() (Config, error) {
@@ -45,6 +47,8 @@ func Load() (Config, error) {
 		LoginPerHour:    intEnv("LOGIN_PER_HOUR", 120),
 		RoomHostEnter:   intEnv("ROOM_HOST_ENTER", 30),
 		RoomHostLeave:   nonNegativeIntEnv("ROOM_HOST_LEAVE", 24),
+		RoomHistoryDays: intEnv("ROOM_HISTORY_DAYS", 7),
+		RoomHistoryMax:  intEnv("ROOM_HISTORY_MAX", 1000),
 	}
 	if cfg.DatabaseURL == "" {
 		return Config{}, fmt.Errorf("DATABASE_URL is required")
@@ -66,6 +70,9 @@ func Load() (Config, error) {
 	}
 	if cfg.RoomHostLeave >= cfg.RoomHostEnter {
 		return Config{}, fmt.Errorf("ROOM_HOST_LEAVE must be below ROOM_HOST_ENTER")
+	}
+	if cfg.RoomHistoryDays <= 0 || cfg.RoomHistoryMax <= 0 {
+		return Config{}, fmt.Errorf("room history limits must be positive")
 	}
 	return cfg, nil
 }

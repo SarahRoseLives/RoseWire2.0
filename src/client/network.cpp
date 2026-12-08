@@ -1308,9 +1308,15 @@ void NetworkClient::updateHostedModes(uint64_t now) {
     }
     for (auto& s : starts) {
         std::string err;
+        std::string manifestHex;
+        {
+            std::lock_guard<std::mutex> lk(stateMu_);
+            if (auto* ch = findChannelLocked(s.channelId))
+                manifestHex = hexEncode(encodeChannelManifest(ch->manifest));
+        }
         auto room = std::make_unique<HostedRoomClient>(
             cfg_.hostedRoomUrl, s.channelId, identity_, cfg_.accountId,
-            cfg_.accountDeviceId, cfg_.accountDeviceCert);
+            cfg_.accountDeviceId, cfg_.accountDeviceCert, manifestHex);
         if (!room->start(err)) {
             std::lock_guard<std::mutex> lk(stateMu_);
             if (auto* ch = findChannelLocked(s.channelId)) ch->hostedError = err;

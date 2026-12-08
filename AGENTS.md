@@ -167,8 +167,10 @@ reports delivery, latency percentiles, and RSS.
   and demotes at `ROOM_HOST_LEAVE=24`; clients never choose transport mode
   locally. The hub verifies device certificate + challenge, enforces current
   membership on every hosted message, rechecks account/device/IP status every
-  30 seconds, fans out epoch-key-sealed ciphertext, and keeps 200 in-memory
-  messages. Private channels remain P2P.
+  30 seconds, fans out epoch-key-sealed ciphertext, and persists room state,
+  epoch history, membership/roles, and up to 1,000 ciphertext messages/7 days in
+  PostgreSQL. Room owners/moderators use Channel Settings in the C++ client to
+  ban/unban members and change roles. Private channels remain P2P.
 - **Mesh**: fallback/P2P mode above 32 online room members; 12 neighbors,
   fanout 6, TTL 8. Up to four active mesh rooms; a fifth pauses the oldest.
   Paused rooms require explicit activation. Auto-discovery is capped at 32
@@ -189,10 +191,10 @@ reports delivery, latency percentiles, and RSS.
 - No Windows client/build yet.
 - `rosewire-headless` is still v1 and cannot authenticate to an
   account-bound bootstrap.
-- Hosted room state/history is in-memory only; durable history, private hosted
-  room membership, room-scoped moderation, donation privileges, and automated
-  open-signup abuse controls are not implemented yet. Message gaps can occur
-  during transitions.
+- Hosted room state/history and durable membership are implemented, but active
+  presence is still connection-based. Private hosted rooms, content moderation,
+  donation privileges, and automated open-signup abuse controls are not
+  implemented yet.
 - Inbound connection budget is incomplete.
 - No live WebRTC/TURN 100-client load test or concurrent file-transfer load test.
 - No public-launch legal/privacy/abuse docs, packaging, code signing, TLS

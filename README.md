@@ -13,9 +13,10 @@ servers, testing, and NAT/load experiments.
 > login, recovery codes, sessions, bans, account-bound bootstrap/P2P admission,
 > and key-identified in-client admin. Account-bound public channels
 > automatically promote to hosted WebSocket rooms above 30 active users and
-> return to P2P below 24. Channels and mesh are otherwise still v1. Room-scoped
-> moderation, durable room history, file-transfer load, and public-launch abuse
-> controls are unfinished. Do not treat this as public-launch ready.
+> return to P2P below 24. Durable room membership/roles and Room Owner controls
+> are in the C++ client. Channels and mesh are otherwise still v1. Private
+> hosted rooms, file-transfer load, and public-launch abuse controls are
+> unfinished. Do not treat this as public-launch ready.
 
 ![RoseWire](docs/screenshot.png)
 
@@ -269,24 +270,27 @@ ROSEWIRE_ACCOUNT_URL=https://rosewire.network ./build/rosewire-hostedroomtest
   behind the same NAT. Channels and mesh still use raw Ed25519 identities.
 - The hosted-room hub sees account/room metadata and encrypted chat payloads,
   not plaintext. It enforces active room membership on hosted messages and
-  rechecks account/device/IP status periodically. It keeps a short in-memory
-  ciphertext history.
+  rechecks account/device/IP status periodically. Hosted ciphertext history is
+  persisted with a 7-day/1,000-message default retention.
 - Hosted chat rotates a server-versioned epoch salt. Clients derive the epoch
   key from the channel key and salt; the server never gets the channel key.
   P2P links also receive bootstrap `AccountBan` notices after account rechecks.
 - Mesh/room keys are random and creator-signed, but epoch persistence/rotation
   and recovery when every key holder is offline are incomplete.
-- Network admins can ban accounts; there is no room-scoped moderation, durable
-  hosted history, or content moderation yet. Block/mute stays local.
+- Network admins can ban accounts; room owners/moderators can remove/ban room
+  members. There is no content moderation because hosted content is encrypted.
+  Block/mute stays local.
 
 ## Known gaps
 
 - Windows build/package and code signing are not done.
-- Room-owner moderation, durable hosted-room history, donation privileges, and
-  automated abuse controls are not implemented yet. Network admin controls are
-  account-key based, not room-scoped.
-- Hosted room state/history is in memory only. Restarting the control service
-  resets hosted history and reissues room state on reconnect.
+- Room-owner moderation is available from the C++ client's Channel Settings for
+  account-bound public rooms. Donation privileges, private hosted rooms, and
+  automated abuse controls are not implemented yet.
+- Hosted room state, sequence, epochs, ciphertext history, durable membership,
+  and room roles are persisted in PostgreSQL. History retention is 7 days or
+  1,000 messages per room by default. Active presence is still connection-based;
+  private hosted rooms are future work.
 - Hosted rooms are public-only; private room membership/key escrow is future
   work. Transition message gaps are still possible during a mode change.
 - Live ban propagation to P2P depends on the 60-second bootstrap recheck; a

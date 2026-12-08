@@ -1,4 +1,5 @@
 #pragma once
+#include "client/account.h"
 #include "client/network.h"
 
 #include <imgui.h>
@@ -101,6 +102,11 @@ private:
     bool searchPending_ = false;
     std::string meshSearchChannel_;
     std::string inviteTargetPeer_;
+    std::string roomMembersChannel_;
+    std::string myRoomRole_;
+    std::string roomModError_;
+    std::vector<RoomMember> roomMembers_;
+    bool roomMembersLoaded_ = false;
 
     struct Toast {
         std::string text;

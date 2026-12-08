@@ -1143,6 +1143,93 @@ void App::drawChannelManagerDialog(NetState& st) {
     ImGui::EndDisabled();
     ImGui::TextDisabled("Only members of this channel can search these files.");
 
+    if (account_ && accountBound() && !ch->manifest.isPrivate) {
+        ImGui::Separator();
+        ImGui::Text("Hosted room moderation");
+        if (roomMembersChannel_ != id) {
+            roomMembersChannel_ = id;
+            roomMembersLoaded_ = false;
+            roomMembers_.clear();
+            myRoomRole_.clear();
+            roomModError_.clear();
+        }
+        if (!roomMembersLoaded_) {
+            std::string err;
+            if (account_->listRoomMembers(id, roomMembers_, myRoomRole_, err)) {
+                roomMembersLoaded_ = true;
+                roomModError_.clear();
+            } else {
+                roomModError_ = err;
+            }
+        }
+        if (!roomModError_.empty()) {
+            ImGui::TextColored(hexColor("#f87171"), "%s", roomModError_.c_str());
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Retry")) {
+                roomMembersLoaded_ = false;
+                roomModError_.clear();
+            }
+        } else if (roomMembersLoaded_) {
+            bool canMod = account_->isAdmin() || myRoomRole_ == "owner" ||
+                         myRoomRole_ == "moderator";
+            ImGui::TextDisabled("Your room role: %s", myRoomRole_.empty() ? "member" : myRoomRole_.c_str());
+            if (ImGui::Button("Refresh members")) roomMembersLoaded_ = false;
+            ImGui::SameLine();
+            ImGui::TextDisabled("%zu durable members", roomMembers_.size());
+            if (ImGui::BeginTable("##roommembers", 4,
+                                  ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH |
+                                      ImGuiTableFlags_SizingStretchProp)) {
+                ImGui::TableSetupColumn("Member", ImGuiTableColumnFlags_WidthStretch, 2.0f);
+                ImGui::TableSetupColumn("Role", ImGuiTableColumnFlags_WidthFixed, 80.0f);
+                ImGui::TableSetupColumn("Status", ImGuiTableColumnFlags_WidthFixed, 70.0f);
+                ImGui::TableSetupColumn("", ImGuiTableColumnFlags_WidthFixed, 150.0f);
+                ImGui::TableHeadersRow();
+                for (auto& member : roomMembers_) {
+                    ImGui::TableNextRow();
+                    ImGui::TableSetColumnIndex(0);
+                    ImGui::TextUnformatted(("@" + member.handle).c_str());
+                    ImGui::TableSetColumnIndex(1);
+                    ImGui::TextDisabled("%s", member.role.c_str());
+                    ImGui::TableSetColumnIndex(2);
+                    ImGui::TextDisabled("%s", member.status.c_str());
+                    ImGui::TableSetColumnIndex(3);
+                    if (!canMod || member.accountId == account_->info().accountId ||
+                        (member.role == "owner" && !account_->isAdmin()))
+                        continue;
+                    if (member.status == "banned") {
+                        if (ImGui::SmallButton(("Unban##" + member.accountId).c_str())) {
+                            std::string err;
+                            if (account_->unbanRoomMember(id, member.accountId, err)) roomMembersLoaded_ = false;
+                            else roomModError_ = err;
+                        }
+                    } else {
+                        if (ImGui::SmallButton(("Ban##" + member.accountId).c_str())) {
+                            std::string err;
+                            if (account_->banRoomMember(id, member.accountId, "room moderator action", err))
+                                roomMembersLoaded_ = false;
+                            else roomModError_ = err;
+                        }
+                        ImGui::SameLine();
+                        if (member.role == "moderator") {
+                            if (ImGui::SmallButton(("Demote##" + member.accountId).c_str())) {
+                                std::string err;
+                                if (account_->setRoomMemberRole(id, member.accountId, "member", err))
+                                    roomMembersLoaded_ = false;
+                                else roomModError_ = err;
+                            }
+                        } else if (ImGui::SmallButton(("Make mod##" + member.accountId).c_str())) {
+                            std::string err;
+                            if (account_->setRoomMemberRole(id, member.accountId, "moderator", err))
+                                roomMembersLoaded_ = false;
+                            else roomModError_ = err;
+                        }
+                    }
+                }
+                ImGui::EndTable();
+            }
+        }
+    }
+
     ImGui::Separator();
     ImGui::Text("Members (%zu)", ch->roster.members.size());
     ImGui::BeginChild("##members", ImVec2(0, 180), true);

@@ -30,6 +30,8 @@ services:
       SERVICE_TOKEN: ${SERVICE_TOKEN:-dev-service-token-change-me}
       ROOM_HOST_ENTER: ${ROOM_HOST_ENTER:-30}
       ROOM_HOST_LEAVE: ${ROOM_HOST_LEAVE:-24}
+      ROOM_HISTORY_DAYS: ${ROOM_HISTORY_DAYS:-7}
+      ROOM_HISTORY_MAX: ${ROOM_HISTORY_MAX:-1000}
       RECOVERY_PEPPER: ${RECOVERY_PEPPER:-dev-recovery-pepper-change-me}
       SIGNING_KEY_FILE: /data/account_signing.key
     ports:

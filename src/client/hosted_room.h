@@ -39,7 +39,8 @@ public:
     };
 
     HostedRoomClient(std::string baseUrl, std::string channelId, Identity identity,
-                     std::string accountId, std::string deviceId, std::string deviceCert);
+                     std::string accountId, std::string deviceId, std::string deviceCert,
+                     std::string manifestHex);
     ~HostedRoomClient();
 
     HostedRoomClient(const HostedRoomClient&) = delete;

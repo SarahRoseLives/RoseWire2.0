@@ -29,6 +29,15 @@ struct ManagedAccount {
     std::string createdAt;
 };
 
+struct RoomMember {
+    std::string accountId;
+    std::string handle;
+    std::string role;
+    std::string status;
+    std::string joinedAt;
+    std::string lastSeen;
+};
+
 struct AuditEntry {
     std::string actor;
     std::string action;
@@ -65,6 +74,14 @@ public:
     bool banAccount(const std::string& accountId, const std::string& reason, std::string& err);
     bool unbanAccount(const std::string& accountId, std::string& err);
     bool listAudit(std::vector<AuditEntry>& out, std::string& err);
+    bool listRoomMembers(const std::string& roomId, std::vector<RoomMember>& out,
+                         std::string& myRole, std::string& err);
+    bool banRoomMember(const std::string& roomId, const std::string& accountId,
+                       const std::string& reason, std::string& err);
+    bool unbanRoomMember(const std::string& roomId, const std::string& accountId,
+                         std::string& err);
+    bool setRoomMemberRole(const std::string& roomId, const std::string& accountId,
+                           const std::string& role, std::string& err);
 
 private:
     bool refreshSession(std::string& err);

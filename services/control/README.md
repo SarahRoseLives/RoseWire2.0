@@ -48,12 +48,23 @@ Clients authenticate with a device-certificate challenge and keep a control
 connection even while the room is P2P. The server owns the transport mode and
 publishes versioned room state, the active-member snapshot, and a rotating epoch
 salt. Hosted chat is accepted only from current members, rechecked periodically
-for account/device/IP status, and fanned out as epoch-key-sealed ciphertext. The
-last 200 messages are kept in memory. The server never receives the channel key
-or plaintext.
+for account/device/IP status, and fanned out as epoch-key-sealed ciphertext.
+Room state, epoch salts, and history are persisted in PostgreSQL. The server
+never receives the channel key or plaintext.
 
 Room promotion/demotion thresholds use `ROOM_HOST_ENTER` (default 30) and
-`ROOM_HOST_LEAVE` (default 24).
+`ROOM_HOST_LEAVE` (default 24). Hosted room state, epoch salts, ciphertext
+history, durable membership, and roles are persisted in PostgreSQL.
+`ROOM_HISTORY_DAYS` defaults to 7 and `ROOM_HISTORY_MAX` to 1,000 messages/room.
+
+Room member APIs used by the C++ client:
+
+```text
+GET  /v2/rooms/{roomId}/members
+POST /v2/rooms/{roomId}/members/{accountId}/ban
+POST /v2/rooms/{roomId}/members/{accountId}/unban
+POST /v2/rooms/{roomId}/members/{accountId}/role
+```
 
 In production nginx must proxy `/v2/rooms/` with WebSocket upgrade headers and
 long read/send timeouts.

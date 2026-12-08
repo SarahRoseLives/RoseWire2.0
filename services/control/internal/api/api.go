@@ -22,6 +22,7 @@ import (
 	"rosewire.network/control/internal/auth"
 	"rosewire.network/control/internal/config"
 	"rosewire.network/control/internal/hub"
+	"rosewire.network/control/internal/roommanifest"
 	"rosewire.network/control/internal/store"
 )
 
@@ -39,7 +40,7 @@ func New(cfg config.Config, st *store.Store, manager *auth.Manager) *Server {
 		store:   st,
 		auth:    manager,
 		limiter: newLimiter(),
-		hub:     hub.New(st, manager, cfg.RoomHostEnter, cfg.RoomHostLeave),
+		hub:     hub.New(st, manager, cfg.RoomHostEnter, cfg.RoomHostLeave, cfg.RoomHistoryDays, cfg.RoomHistoryMax),
 	}
 }
 
@@ -60,6 +61,10 @@ func (s *Server) PublicHandler() http.Handler {
 	mux.HandleFunc("GET /v2/manage/audit", s.manageAudit)
 	mux.HandleFunc("POST /v2/service/verify-device", s.serviceAuth(s.verifyDevice))
 	mux.Handle("GET /v2/rooms/{room}/ws", s.hub)
+	mux.HandleFunc("GET /v2/rooms/{room}/members", s.roomMembers)
+	mux.HandleFunc("POST /v2/rooms/{room}/members/{account}/ban", s.roomBan)
+	mux.HandleFunc("POST /v2/rooms/{room}/members/{account}/unban", s.roomUnban)
+	mux.HandleFunc("POST /v2/rooms/{room}/members/{account}/role", s.roomRole)
 	return withHeaders(s.ipBanMiddleware(mux))
 }
 
@@ -731,6 +736,147 @@ func (s *Server) verifyDevice(w http.ResponseWriter, r *http.Request) {
 		"device_id":  device.ID.String(),
 		"status":     acct.Status,
 	})
+}
+
+func (s *Server) roomContext(w http.ResponseWriter, r *http.Request, needMod bool) (store.AuthSession, uuid.UUID, string, bool) {
+	session, ok := s.requireSession(w, r, false)
+	if !ok {
+		return store.AuthSession{}, uuid.Nil, "", false
+	}
+	roomID, err := roommanifest.NormalizeRoomID(r.PathValue("room"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_room", "invalid room")
+		return store.AuthSession{}, uuid.Nil, "", false
+	}
+	isNetworkAdmin := s.adminKeyMatches(hex.EncodeToString(session.DevicePub))
+	if isNetworkAdmin {
+		return session, uuid.Nil, roomID, true
+	}
+	role, status, err := s.store.RoomMembership(r.Context(), roomID, session.AccountID)
+	if err != nil || status != "active" {
+		writeError(w, http.StatusForbidden, "not_a_member", "active room membership required")
+		return store.AuthSession{}, uuid.Nil, "", false
+	}
+	if needMod && role != "owner" && role != "moderator" {
+		writeError(w, http.StatusForbidden, "forbidden", "room owner or moderator required")
+		return store.AuthSession{}, uuid.Nil, "", false
+	}
+	return session, session.AccountID, roomID, true
+}
+
+func (s *Server) roomMembers(w http.ResponseWriter, r *http.Request) {
+	session, _, roomID, ok := s.roomContext(w, r, false)
+	if !ok {
+		return
+	}
+	members, err := s.store.ListRoomMembers(r.Context(), roomID, 500)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "could not list room members")
+		return
+	}
+	role, _, _ := s.store.RoomMembership(r.Context(), roomID, session.AccountID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"room_id": roomID,
+		"role":    role,
+		"members": members,
+	})
+}
+
+type roomModerationRequest struct {
+	Reason string `json:"reason"`
+	Role   string `json:"role"`
+}
+
+func (s *Server) roomBan(w http.ResponseWriter, r *http.Request) {
+	session, _, roomID, ok := s.roomContext(w, r, true)
+	if !ok {
+		return
+	}
+	target, err := uuid.Parse(r.PathValue("account"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_account", "invalid account")
+		return
+	}
+	var req roomModerationRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if req.Reason == "" {
+		req.Reason = "room moderator action"
+	}
+	if !s.adminKeyMatches(hex.EncodeToString(session.DevicePub)) {
+		targetRole, _, _ := s.store.RoomMembership(r.Context(), roomID, target)
+		if targetRole == "owner" {
+			writeError(w, http.StatusForbidden, "forbidden", "cannot ban the room owner")
+			return
+		}
+	}
+	if err := s.store.BanRoomMember(r.Context(), roomID, target, session.AccountID, req.Reason); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "account not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "internal", "could not ban room member")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) roomUnban(w http.ResponseWriter, r *http.Request) {
+	session, _, roomID, ok := s.roomContext(w, r, true)
+	if !ok {
+		return
+	}
+	target, err := uuid.Parse(r.PathValue("account"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_account", "invalid account")
+		return
+	}
+	if err := s.store.UnbanRoomMember(r.Context(), roomID, target, session.AccountID); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "could not unban room member")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) roomRole(w http.ResponseWriter, r *http.Request) {
+	session, _, roomID, ok := s.roomContext(w, r, true)
+	if !ok {
+		return
+	}
+	target, err := uuid.Parse(r.PathValue("account"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_account", "invalid account")
+		return
+	}
+	var req roomModerationRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	isNetworkAdmin := s.adminKeyMatches(hex.EncodeToString(session.DevicePub))
+	if req.Role == "owner" && !isNetworkAdmin {
+		role, _, _ := s.store.RoomMembership(r.Context(), roomID, session.AccountID)
+		if role != "owner" {
+			writeError(w, http.StatusForbidden, "forbidden", "room owner required")
+			return
+		}
+	}
+	if !isNetworkAdmin {
+		targetRole, _, _ := s.store.RoomMembership(r.Context(), roomID, target)
+		if targetRole == "owner" {
+			writeError(w, http.StatusForbidden, "forbidden", "cannot change the room owner role")
+			return
+		}
+	}
+	if err := s.store.SetRoomRole(r.Context(), roomID, target, session.AccountID, req.Role); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "room member not found")
+			return
+		}
+		writeError(w, http.StatusBadRequest, "invalid_role", "could not update room role")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) adminKeyMatches(devicePubHex string) bool {

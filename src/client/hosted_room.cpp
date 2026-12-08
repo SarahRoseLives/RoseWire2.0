@@ -24,6 +24,7 @@ struct HostedRoomClient::Impl {
     std::string accountId;
     std::string deviceId;
     std::string deviceCert;
+    std::string manifestHex;
     std::shared_ptr<rtc::WebSocket> ws;
     std::atomic<bool> ready{false};
     std::atomic<bool> stopped{false};
@@ -50,7 +51,8 @@ struct HostedRoomClient::Impl {
 
 HostedRoomClient::HostedRoomClient(std::string baseUrl, std::string channelId,
                                    Identity identity, std::string accountId,
-                                   std::string deviceId, std::string deviceCert)
+                                   std::string deviceId, std::string deviceCert,
+                                   std::string manifestHex)
     : impl_(std::make_shared<Impl>()) {
     impl_->baseUrl = std::move(baseUrl);
     while (!impl_->baseUrl.empty() && impl_->baseUrl.back() == '/') impl_->baseUrl.pop_back();
@@ -59,6 +61,7 @@ HostedRoomClient::HostedRoomClient(std::string baseUrl, std::string channelId,
     impl_->accountId = std::move(accountId);
     impl_->deviceId = std::move(deviceId);
     impl_->deviceCert = std::move(deviceCert);
+    impl_->manifestHex = std::move(manifestHex);
 }
 
 HostedRoomClient::~HostedRoomClient() { stop(); }
@@ -87,6 +90,7 @@ bool HostedRoomClient::start(std::string& err) {
                         {"device_id", impl->deviceId},
                         {"device_cert", impl->deviceCert},
                         {"device_public_key", impl->identity.idHex()},
+                        {"manifest", impl->manifestHex},
                         {"signature", hexEncode(impl->identity.sign(challenge))},
                     };
                     impl->sendJson(auth);

@@ -388,6 +388,64 @@ bool AccountClient::listAudit(std::vector<AuditEntry>& out, std::string& err) {
     }
 }
 
+bool AccountClient::listRoomMembers(const std::string& roomId,
+                                    std::vector<RoomMember>& out, std::string& myRole,
+                                    std::string& err) {
+    out.clear();
+    myRole.clear();
+    std::string response;
+    if (!adminRequest("GET", "/v2/rooms/" + urlEncode(roomId) + "/members", "", response, err))
+        return false;
+    try {
+        auto j = json::parse(response);
+        myRole = j.value("role", "");
+        if (!j.contains("members") || !j["members"].is_array()) {
+            err = "account server returned no room members";
+            return false;
+        }
+        for (const auto& m : j["members"]) {
+            RoomMember member;
+            member.accountId = m.value("account_id", "");
+            member.handle = m.value("handle", "");
+            member.role = m.value("role", "");
+            member.status = m.value("status", "");
+            member.joinedAt = m.value("joined_at", "");
+            member.lastSeen = m.value("last_seen", "");
+            if (!member.accountId.empty()) out.push_back(std::move(member));
+        }
+        return true;
+    } catch (const std::exception& e) {
+        err = std::string("invalid room member list: ") + e.what();
+        return false;
+    }
+}
+
+bool AccountClient::banRoomMember(const std::string& roomId, const std::string& accountId,
+                                  const std::string& reason, std::string& err) {
+    json body = {{"reason", reason}};
+    std::string response;
+    return adminRequest("POST", "/v2/rooms/" + urlEncode(roomId) + "/members/" +
+                                   urlEncode(accountId) + "/ban",
+                        body.dump(), response, err);
+}
+
+bool AccountClient::unbanRoomMember(const std::string& roomId, const std::string& accountId,
+                                    std::string& err) {
+    std::string response;
+    return adminRequest("POST", "/v2/rooms/" + urlEncode(roomId) + "/members/" +
+                                   urlEncode(accountId) + "/unban",
+                        "{}", response, err);
+}
+
+bool AccountClient::setRoomMemberRole(const std::string& roomId, const std::string& accountId,
+                                      const std::string& role, std::string& err) {
+    json body = {{"role", role}};
+    std::string response;
+    return adminRequest("POST", "/v2/rooms/" + urlEncode(roomId) + "/members/" +
+                                   urlEncode(accountId) + "/role",
+                        body.dump(), response, err);
+}
+
 bool AccountClient::logout(std::string& err) {
     if (haveSession_ && !accessToken_.empty()) {
         std::string response;

@@ -44,8 +44,9 @@ The hosted hub does not receive plaintext chat.
 - The hub receives and fans out ciphertext only.
 - The hub authenticates the sender's account/device certificate and adds the
   authenticated sender ID and handle to the outer envelope.
-- The hub keeps the last 200 encrypted messages in memory and replays them to
-  new connections.
+- The hub keeps hosted room state, epoch salts, and ciphertext history in
+  PostgreSQL. It replays up to 1,000 messages from the last 7 days to new
+  connections.
 - No raw room key is sent to the hub. The server publishes a rotating epoch
   salt; clients derive the hosted epoch key from the channel key and salt.
   Server-driven epoch rotation revokes future hosted ciphertext from a removed
@@ -69,11 +70,11 @@ signature.
 
 ## Limitations
 
-- Room state and history are in-memory in a single control process. A transition
-  still creates a brief message gap for in-flight P2P/hosted messages.
-- The hub's history is in-memory only. Restarting the control service clears it.
-- Active membership is the set of authenticated control connections. Durable
-  room membership, private hosted rooms, and room-scoped roles are future work.
+- Room state and history are durable in PostgreSQL. A transition still creates a
+  brief message gap for in-flight P2P/hosted messages.
+- Durable room membership and owner/moderator roles are persisted. Active
+  presence is still the set of authenticated control connections. Private
+  hosted rooms and content moderation are future work.
 - Late joiners need to observe the room size before switching to hosted mode.
 - Hosted rooms have no durable search or server-side content moderation because
   the payload is encrypted.
