@@ -115,6 +115,12 @@ struct ChannelState {
     uint64_t lastRead = 0;
     std::vector<ChatMessage> messages;
     bool meshActive = false;
+    bool meshPaused = false;
+    Key32 meshKey{};
+    uint64_t meshEpoch = 0;
+    bool meshKeyValid = false;
+    Key32 meshKeySigner{};
+    std::vector<uint8_t> meshKeySignature;
     std::vector<ChannelFileHit> fileSearchResults;
     std::string fileSearchQuery;
     uint64_t fileSearchId = 0;
@@ -196,6 +202,7 @@ public:
     void createChannel(const std::string& name, const std::string& topic, bool isPrivate);
     void joinPublicChannel(const std::string& channelIdHex);
     void leaveChannel(const std::string& channelIdHex);
+    void activateChannel(const std::string& channelIdHex);
     void sendChannelChat(const std::string& channelIdHex, const std::string& text,
                          const std::string& fileFolder = {}, const std::string& fileName = {},
                          const std::string& fileOwnerId = {},
@@ -335,6 +342,7 @@ private:
         MeshRoom room;
         bool active = false;
         uint64_t lastRefresh = 0;
+        uint64_t lastAntiEntropy = 0;
     };
 
     struct Download {
@@ -431,6 +439,19 @@ private:
     void handleMeshChat(Channel& ch, Reader& r);
     void handleMeshPeers(Reader& r);
     void sendMeshPresence(const std::string& channelIdHex);
+    void sendChannelKey(const std::string& peerId, const std::string& channelIdHex);
+    void requestChannelKey(const std::string& peerId, const std::string& channelIdHex);
+    void syncChannelKeys(const std::string& peerId);
+    void handleChannelKeyReq(Channel& ch, Reader& r);
+    void handleChannelKey(Channel& ch, Reader& r);
+    void handleMeshSearchForward(Reader& r);
+    void handleMeshSearchResult(Reader& r);
+    void updateMeshAntiEntropy(uint64_t now);
+    void sendMeshDigest(const std::string& peerId, const std::string& channelIdHex);
+    void sendMeshWant(const std::string& peerId, const std::string& channelIdHex,
+                      const std::vector<Key32>& ids);
+    void handleMeshDigest(Channel& ch, Reader& r);
+    void handleMeshWant(Channel& ch, Reader& r);
     void deliverChannelChatBody(const Key32& id, const std::string& senderId, Reader& r);
     void handlePresence(Channel& ch, Reader& r);
     void sendFileIndex(const std::string& peerId);
@@ -528,6 +549,7 @@ private:
     SharedIndex shared_;
     std::map<std::string, ChannelShare> channelShares_;
     std::map<std::string, std::unique_ptr<ChannelMesh>> meshRooms_;
+    std::deque<std::string> activeMeshRooms_;
     std::unordered_map<std::string, std::vector<Key32>> meshPeers_;
     std::unordered_set<std::string> selectedPeers_;
     std::unordered_set<std::string> onDemandPeers_;
@@ -590,6 +612,7 @@ private:
             CreateChannel,
             JoinPublic,
             LeaveChannel,
+            ActivateChannel,
             InviteMember,
             RemoveMember,
             GenerateInvite,

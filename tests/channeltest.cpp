@@ -115,8 +115,17 @@ int main() {
                first.manifest.name == "RoseWire" &&
                rosterHasMember(first.roster, channelKeyFromHex(n.state().localId));
     };
+    CHECK(waitFor([&] {
+        std::lock_guard<std::mutex> lk(na.mutex());
+        return !na.state().channels.empty() &&
+               channelIdHex(na.state().channels.front().manifest.id) == builtinId &&
+               !na.state().channels.front().joined;
+    }, 8000), "built-in RoseWire channel is pinned but not auto-joined");
+    na.joinPublicChannel(builtinId);
+    nb.joinPublicChannel(builtinId);
+    nc.joinPublicChannel(builtinId);
     CHECK(waitFor([&] { return builtinJoined(na) && builtinJoined(nb) && builtinJoined(nc); }, 8000),
-          "built-in RoseWire channel auto-joined and pinned");
+          "built-in RoseWire channel joins on request");
     bool lobbySync = waitFor([&] {
         std::lock_guard<std::mutex> lk(na.mutex());
         for (auto& ch : na.state().channels) {
@@ -139,8 +148,8 @@ int main() {
     }, 8000);
     CHECK(lobbyChat, "built-in channel chat is delivered");
     na.leaveChannel(builtinId);
-    std::this_thread::sleep_for(std::chrono::milliseconds(400));
-    CHECK(builtinJoined(na), "built-in channel cannot be left");
+    CHECK(waitFor([&] { return !builtinJoined(na); }, 8000),
+          "built-in channel can be left while remaining pinned");
     nb.createChannel("RoseWire", "reserved", false);
     std::this_thread::sleep_for(std::chrono::milliseconds(800));
     {

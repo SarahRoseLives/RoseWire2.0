@@ -92,6 +92,13 @@ int main() {
     }
     CHECK(missing == 0, "gossip reaches all 100 nodes");
     CHECK(duplicated == 0, "gossip deduplicates");
+    auto recent = rooms[0].recentIds(8);
+    CHECK(!recent.empty(), "recent message cache populated");
+    CHECK(rooms[0].findRecent(msg.messageId) != nullptr, "recent message lookup");
+    std::vector<Key32> unknown{msg.messageId};
+    CHECK(rooms[99].missingIds(unknown).empty(), "anti-entropy missing set after delivery");
+    MeshRoom fresh(channelId, ids[99].pk, cfg);
+    CHECK(fresh.missingIds(unknown).size() == 1, "anti-entropy detects a missing message");
 
     MeshMessage tampered = msg;
     tampered.ciphertext[0] ^= 0x7f;

@@ -82,6 +82,14 @@ enum class Msg : uint16_t {
     MeshPresence = 130,
     MeshPeersReq = 131,
     MeshPeers = 132,
+    ChannelKeyReq = 133,
+    ChannelKey = 134,
+    MeshSearchReq = 140,
+    MeshSearchForward = 141,
+    MeshSearchRes = 142,
+    MeshSearchResult = 143,
+    MeshDigest = 150,
+    MeshWant = 151,
 };
 
 struct PeerInfo {

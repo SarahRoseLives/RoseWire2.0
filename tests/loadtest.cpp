@@ -123,6 +123,7 @@ int main(int argc, char** argv) {
     auto started = std::chrono::steady_clock::now();
     std::string builtin = channelIdHex(builtinChannelManifest().id);
     bool useMesh = clients > 32;
+    for (auto& n : nets) n->joinPublicChannel(builtin);
 
     auto isReady = [&](NetworkClient& n) {
         std::lock_guard<std::mutex> lk(n.mutex());

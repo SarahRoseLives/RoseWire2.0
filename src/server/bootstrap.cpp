@@ -237,6 +237,8 @@ private:
         case Msg::ChannelDirectoryRequest: return handleChannelDirectory(c, r);
         case Msg::MeshPresence: return handleMeshPresence(c, r);
         case Msg::MeshPeersReq: return handleMeshPeers(c, r);
+        case Msg::MeshSearchReq: return handleMeshSearchReq(c, r);
+        case Msg::MeshSearchRes: return handleMeshSearchRes(c, r);
         default:
             if (!c.registered) sendError(c, "register first");
             return;
@@ -562,6 +564,47 @@ private:
             writePeer(w, info);
         }
         sendPayload(c, w.data());
+    }
+
+    void handleMeshSearchReq(Client& c, Reader& r) {
+        Key32 channel = readKey32(r);
+        uint64_t searchId = r.u64();
+        auto cipher = r.bytes();
+        if (!r.ok() || !c.registered || cipher.empty()) return;
+        std::string id = channelIdHex(channel);
+        auto it = meshRooms_.find(id);
+        if (it == meshRooms_.end()) return;
+        Writer w = message(Msg::MeshSearchForward);
+        writeKey32(w, channel);
+        w.u64(searchId);
+        writeKey32(w, hexToKey(c.id));
+        w.bytes(cipher);
+        auto frame = makeFrame(w.data());
+        for (auto& [pid, _] : it->second) {
+            if (pid == c.id) continue;
+            auto byIt = byId_.find(pid);
+            if (byIt == byId_.end()) continue;
+            auto cit = clients_.find(byIt->second);
+            if (cit == clients_.end() || cit->second->closing) continue;
+            append(cit->second.get(), frame);
+        }
+    }
+
+    void handleMeshSearchRes(Client& c, Reader& r) {
+        Key32 channel = readKey32(r);
+        uint64_t searchId = r.u64();
+        Key32 requester = readKey32(r);
+        auto cipher = r.bytes();
+        if (!r.ok() || !c.registered || cipher.empty()) return;
+        std::string requesterId = channelIdHex(requester);
+        Client* target = findClient(requesterId);
+        if (!target) return;
+        Writer w = message(Msg::MeshSearchResult);
+        writeKey32(w, channel);
+        w.u64(searchId);
+        writeKey32(w, hexToKey(c.id));
+        w.bytes(cipher);
+        sendPayload(*target, w.data());
     }
 
     void handleRtcSignal(Client& c, Reader& r) {

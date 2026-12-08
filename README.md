@@ -449,11 +449,11 @@ Measured on this 4-core development machine (TCP-only, scoped mesh):
 | 30 | 1 | 0 | 89 ms | 241 ms | 18 MB |
 | 50 | 1 | 0 | 59 ms | 228 ms | 41 MB |
 | 100 | 1 | 0 | 694 ms | 706 ms | 100 MB |
-| 100 | 5 | 0 | 616 ms | 1051 ms | 110 MB |
+| 100 | 5 | 0 | 298 ms | 620 ms | 186 MB |
 
 These are local TCP-only results, not WebRTC/TURN/file-transfer benchmarks.
-Latency varies between runs; the 100-client/5-message pass also reached p99
-1734 ms with zero missing messages.
+Latency varies between runs; repeated 100-client/5-message passes ranged from
+p95 ~620 ms to ~1.05 s with zero missing messages.
 
 ## Gossip mesh status
 
@@ -465,19 +465,27 @@ Automatic discovery is capped at 32 outbound peer connections, selected by a
 symmetric pair hash so both ends agree on the edge; mesh neighbors are selected
 from the connected subset. Explicit file requests add that peer to an on-demand
 connection set, so a transfer can target a peer outside the auto-selected
-subset. The signed envelope, neighbor selection, dedup, and 100-node
+subset. Channel search in a mesh room uses an encrypted bootstrap fan-out to
+active room peers; they return encrypted matches without exposing plaintext
+queries to the bootstrap.
+
+`#RoseWire` is pinned but no longer auto-joined. Up to four mesh rooms can be
+active at once; opening a fifth pauses the oldest active room. Paused rooms do
+not auto-resume and must be explicitly activated. New channels receive a
+random creator-signed mesh key, distributed pairwise; built-in/legacy rooms
+fall back to the channel-ID-derived key. The signed envelope, neighbor selection, dedup, and 100-node
 simulation are covered by `meshtest`; live auto-switching, presence, scoped
 connections, and forwarding are covered by `automeshtest`.
 
 Current mesh caveats:
-- The channel payload key is deterministically derived from the channel ID, so
-  a member who knows the ID can derive it. Random epoch-key distribution and
-  rotation are still pending.
+- Random channel keys are creator-signed and distributed pairwise, but epoch
+  persistence/rotation and recovery when every key holder is offline are still
+  pending. Built-in/legacy rooms still use the channel-ID-derived fallback.
 - Inbound connections are not yet symmetrically budgeted; clients can still
   receive more links than the outgoing cap.
-- Channel search requests to peers outside the connected subset still need
-  bootstrap/mesh forwarding; explicit file transfers now use on-demand links.
-  No anti-entropy repair or live 100-client load test yet.
+- Anti-entropy runs every five seconds against a mesh neighbor and replays
+  missing recent messages, but has not been tested under live packet loss.
+- No live 100-client WebRTC/TURN or concurrent file-transfer load test yet.
 
 ## Limitations / roadmap
 

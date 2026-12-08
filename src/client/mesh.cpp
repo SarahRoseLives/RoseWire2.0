@@ -140,7 +140,7 @@ MeshMessage MeshRoom::createMessage(const Identity& sender,
     msg.ttl = cfg_.ttl;
     msg.ciphertext = ciphertext;
     signMeshMessage(msg, sender);
-    remember(msg.messageId);
+    rememberMessage(msg);
     return msg;
 }
 
@@ -149,7 +149,7 @@ MeshReceiveResult MeshRoom::receive(const MeshMessage& msg, const Key32& /*from*
     if (std::memcmp(msg.channelId.data(), channelId_.data(), 32) != 0) return out;
     if (msg.ttl > kMaxMeshTtl || !verifyMeshMessage(msg)) return out;
     if (hasSeen(msg.messageId)) return out;
-    remember(msg.messageId);
+    rememberMessage(msg);
     out.accepted = true;
     out.deliver = true;
     if (msg.ttl > 1 && cfg_.fanout > 0) {
@@ -183,6 +183,30 @@ bool MeshRoom::hasSeen(const Key32& messageId) const {
     return seen_.count(keyHex(messageId)) != 0;
 }
 
+std::vector<Key32> MeshRoom::recentIds(size_t max) const {
+    std::vector<Key32> ids;
+    ids.reserve(std::min(max, recentOrder_.size()));
+    size_t start = recentOrder_.size() > max ? recentOrder_.size() - max : 0;
+    for (size_t i = start; i < recentOrder_.size(); ++i) {
+        auto it = recent_.find(recentOrder_[i]);
+        if (it == recent_.end()) continue;
+        ids.push_back(it->second.messageId);
+    }
+    return ids;
+}
+
+std::vector<Key32> MeshRoom::missingIds(const std::vector<Key32>& ids) const {
+    std::vector<Key32> missing;
+    for (auto& id : ids)
+        if (!hasSeen(id) && missing.size() < 256) missing.push_back(id);
+    return missing;
+}
+
+const MeshMessage* MeshRoom::findRecent(const Key32& messageId) const {
+    auto it = recent_.find(keyHex(messageId));
+    return it == recent_.end() ? nullptr : &it->second;
+}
+
 void MeshRoom::remember(const Key32& messageId) {
     std::string id = keyHex(messageId);
     if (!seen_.insert(id).second) return;
@@ -190,6 +214,18 @@ void MeshRoom::remember(const Key32& messageId) {
     while (seenOrder_.size() > cfg_.seenLimit) {
         seen_.erase(seenOrder_.front());
         seenOrder_.pop_front();
+    }
+}
+
+void MeshRoom::rememberMessage(const MeshMessage& msg) {
+    remember(msg.messageId);
+    std::string id = keyHex(msg.messageId);
+    if (recent_.count(id)) return;
+    recent_[id] = msg;
+    recentOrder_.push_back(id);
+    while (recentOrder_.size() > 1000) {
+        recent_.erase(recentOrder_.front());
+        recentOrder_.pop_front();
     }
 }
 

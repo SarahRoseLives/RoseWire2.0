@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <thread>
 
@@ -97,33 +98,79 @@ int main() {
     CHECK(nb.start(cb, b, err), ("B start: " + err).c_str());
     CHECK(nc.start(cc, c, err), ("C start: " + err).c_str());
 
-    std::string builtinId = channelIdHex(builtinChannelManifest().id);
+    std::string chName = "auto-mesh-" + randomHex(2);
+    na.createChannel(chName, "auto mesh key test", false);
+    std::string chId;
+    CHECK(waitFor([&] {
+        std::lock_guard<std::mutex> lk(na.mutex());
+        for (auto& ch : na.state().channels)
+            if (ch.manifest.name == chName && ch.joined) {
+                chId = channelIdHex(ch.manifest.id);
+                return true;
+            }
+        return false;
+    }, 15000), "A creates public mesh channel");
+
+    nb.requestChannelDirectory();
+    nc.requestChannelDirectory();
+    auto seenDir = [&](NetworkClient& n) {
+        return waitFor([&] {
+            std::lock_guard<std::mutex> lk(n.mutex());
+            for (auto& m : n.state().directory)
+                if (channelIdHex(m.id) == chId) return true;
+            return false;
+        }, 12000);
+    };
+    CHECK(seenDir(nb) && seenDir(nc), "B and C see the public channel");
+    nb.joinPublicChannel(chId);
+    nc.joinPublicChannel(chId);
+    auto joined = [&](NetworkClient& n) {
+        return waitFor([&] {
+            std::lock_guard<std::mutex> lk(n.mutex());
+            for (auto& ch : n.state().channels)
+                if (channelIdHex(ch.manifest.id) == chId && ch.joined) return true;
+            return false;
+        }, 12000);
+    };
+    CHECK(joined(na) && joined(nb) && joined(nc), "all clients join the mesh channel");
+
     auto meshReady = [&](NetworkClient& n) {
         return waitFor([&] {
             std::lock_guard<std::mutex> lk(n.mutex());
             for (auto& ch : n.state().channels)
-                if (channelIdHex(ch.manifest.id) == builtinId && ch.meshActive)
+                if (channelIdHex(ch.manifest.id) == chId && ch.meshActive)
                     return true;
             return false;
-        }, 15000);
+        }, 20000);
     };
     CHECK(meshReady(na) && meshReady(nb) && meshReady(nc), "all clients enter mesh mode");
     auto presenceReady = [&](NetworkClient& n) {
         return waitFor([&] {
             std::lock_guard<std::mutex> lk(n.mutex());
-            auto it = n.state().meshPeerCounts.find(builtinId);
+            auto it = n.state().meshPeerCounts.find(chId);
             return it != n.state().meshPeerCounts.end() && it->second >= 2;
-        }, 15000);
+        }, 20000);
     };
     CHECK(presenceReady(na) && presenceReady(nb) && presenceReady(nc),
           "bootstrap presence discovery sees room peers");
 
-    na.sendChannelChat(builtinId, "mesh hello");
+    {
+        std::ofstream out(base / "b" / "share" / "mesh-search.txt");
+        out << "searchable mesh file\n";
+    }
+    nb.setChannelShare(chId, (base / "b" / "share").string());
+    CHECK(waitFor([&] {
+        std::lock_guard<std::mutex> lk(nb.mutex());
+        auto it = nb.state().channelShareRoots.find(chId);
+        return it != nb.state().channelShareRoots.end();
+    }, 12000), "B installs a channel share");
+
+    na.sendChannelChat(chId, "mesh hello");
     auto got = [&](NetworkClient& n) {
         return waitFor([&] {
             std::lock_guard<std::mutex> lk(n.mutex());
             for (auto& ch : n.state().channels)
-                if (channelIdHex(ch.manifest.id) == builtinId)
+                if (channelIdHex(ch.manifest.id) == chId)
                     for (auto& m : ch.messages)
                         if (m.text == "mesh hello") return true;
             return false;
@@ -131,6 +178,15 @@ int main() {
     };
     CHECK(got(nb), "B receives mesh chat");
     CHECK(got(nc), "C receives mesh chat");
+
+    na.searchChannelFiles(chId, "mesh-search");
+    CHECK(waitFor([&] {
+        std::lock_guard<std::mutex> lk(na.mutex());
+        for (auto& ch : na.state().channels)
+            if (channelIdHex(ch.manifest.id) == chId)
+                return !ch.fileSearchResults.empty();
+        return false;
+    }, 15000), "mesh-wide channel search returns a result");
 
     na.stop(); nb.stop(); nc.stop();
     kill(pid, SIGTERM);

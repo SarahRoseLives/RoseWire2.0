@@ -85,6 +85,9 @@ private:
     std::string selectedPeer_;
     std::string requestedFilesChannel_;
     uint64_t requestedFilesAt_ = 0;
+    uint64_t searchChangedAt_ = 0;
+    bool searchPending_ = false;
+    std::string meshSearchChannel_;
     std::string inviteTargetPeer_;
 
     struct Toast {

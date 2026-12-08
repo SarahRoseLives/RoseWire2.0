@@ -39,6 +39,27 @@ std::vector<uint8_t> b64Decode(const std::string& text) {
     return out;
 }
 
+std::vector<uint8_t> channelKeySigningBytes(const Key32& channelId, uint64_t epoch,
+                                            const Key32& key) {
+    static const char* domain = "RoseWire-channel-key-v1";
+    Writer w;
+    w.raw(domain, std::strlen(domain));
+    writeKey32(w, channelId);
+    w.u64(epoch);
+    writeKey32(w, key);
+    return w.take();
+}
+
+void installRandomChannelKey(ChannelState& ch, const Identity& creator) {
+    auto raw = randomBytes(32);
+    std::memcpy(ch.meshKey.data(), raw.data(), 32);
+    ch.meshEpoch = 1;
+    ch.meshKeySigner = creator.pk;
+    ch.meshKeyValid = true;
+    ch.meshKeySignature = creator.sign(
+        channelKeySigningBytes(ch.manifest.id, ch.meshEpoch, ch.meshKey));
+}
+
 std::string peerColorLocal(const std::string& id) {
     uint32_t h = 2166136261u;
     for (unsigned char c : id) { h ^= c; h *= 16777619u; }
@@ -317,7 +338,11 @@ void NetworkClient::ensureBuiltinChannel() {
             state.manifest = manifest;
             state.roster.channelId = manifest.id;
             state.roster.members.push_back(identity_.pk);
-            state.joined = true;
+            state.joined = false;
+            state.pending = false;
+            state.meshKey = deriveChannelKey(manifest.id);
+            state.meshEpoch = 1;
+            state.meshKeyValid = true;
             state_.channels.insert(state_.channels.begin(), std::move(state));
             changed = true;
         } else {
@@ -326,14 +351,14 @@ void NetworkClient::ensureBuiltinChannel() {
                 ch.manifest = manifest;
                 changed = true;
             }
-            if (!ch.joined) {
-                ch.joined = true;
-                ch.pending = false;
-                ch.joinToken.clear();
-                changed = true;
-            }
             if (!rosterHasMember(ch.roster, identity_.pk)) {
                 ch.roster.members.push_back(identity_.pk);
+                changed = true;
+            }
+            if (!ch.meshKeyValid) {
+                ch.meshKey = deriveChannelKey(ch.manifest.id);
+                ch.meshEpoch = 1;
+                ch.meshKeyValid = true;
                 changed = true;
             }
             if (existing != 0) {
@@ -567,6 +592,110 @@ void NetworkClient::retryPendingChannelJoins(uint64_t now) {
 // Commands
 // ---------------------------------------------------------------------------
 
+void NetworkClient::sendChannelKey(const std::string& peerId,
+                                   const std::string& channelIdHex) {
+    Key32 id{};
+    uint64_t epoch = 0;
+    Key32 key{}, signer{};
+    std::vector<uint8_t> sig;
+    {
+        std::lock_guard<std::mutex> lk(stateMu_);
+        auto* ch = findChannelLocked(channelIdHex);
+        if (!ch || !ch->joined || !ch->meshKeyValid) return;
+        if (!rosterHasMember(ch->roster, channelKeyFromHex(peerId))) return;
+        id = ch->manifest.id;
+        epoch = ch->meshEpoch;
+        key = ch->meshKey;
+        signer = ch->meshKeySigner;
+        sig = ch->meshKeySignature;
+    }
+    Writer w = message(Msg::ChannelKey);
+    writeKey32(w, id);
+    w.u64(epoch);
+    writeKey32(w, key);
+    writeKey32(w, signer);
+    w.bytes(sig);
+    sendToPeer(peerId, w.take());
+}
+
+void NetworkClient::requestChannelKey(const std::string& peerId,
+                                      const std::string& channelIdHex) {
+    Writer w = message(Msg::ChannelKeyReq);
+    writeKey32(w, channelKeyFromHex(channelIdHex));
+    sendToPeer(peerId, w.take());
+}
+
+void NetworkClient::syncChannelKeys(const std::string& peerId) {
+    std::vector<std::string> sendIds;
+    std::vector<std::string> requestIds;
+    {
+        std::lock_guard<std::mutex> lk(stateMu_);
+        Key32 peer = channelKeyFromHex(peerId);
+        for (auto& ch : state_.channels) {
+            if (!ch.joined) continue;
+            if (!rosterHasMember(ch.roster, peer)) continue;
+            std::string id = channelIdHex(ch.manifest.id);
+            if (ch.meshKeyValid) sendIds.push_back(id);
+            else requestIds.push_back(id);
+        }
+    }
+    for (auto& id : sendIds) sendChannelKey(peerId, id);
+    for (auto& id : requestIds) requestChannelKey(peerId, id);
+}
+
+void NetworkClient::handleChannelKeyReq(Channel& ch, Reader& r) {
+    Key32 cid = readKey32(r);
+    if (!r.ok()) return;
+    std::string id = channelIdHex(cid);
+    Key32 key{}, signer{};
+    uint64_t epoch = 0;
+    std::vector<uint8_t> sig;
+    {
+        std::lock_guard<std::mutex> lk(stateMu_);
+        auto* channel = findChannelLocked(id);
+        if (!channel || !channel->joined || !channel->meshKeyValid) return;
+        if (!rosterHasMember(channel->roster, channelKeyFromHex(ch.peerId))) return;
+        key = channel->meshKey;
+        signer = channel->meshKeySigner;
+        epoch = channel->meshEpoch;
+        sig = channel->meshKeySignature;
+    }
+    Writer w = message(Msg::ChannelKey);
+    writeKey32(w, cid);
+    w.u64(epoch);
+    writeKey32(w, key);
+    writeKey32(w, signer);
+    w.bytes(sig);
+    sendOnChannel(ch, w.take());
+}
+
+void NetworkClient::handleChannelKey(Channel& ch, Reader& r) {
+    Key32 cid = readKey32(r);
+    uint64_t epoch = r.u64();
+    Key32 key = readKey32(r);
+    Key32 signer = readKey32(r);
+    auto sig = r.bytes();
+    if (!r.ok() || sig.size() != crypto_sign_BYTES) return;
+    std::string id = channelIdHex(cid);
+    bool builtin = isBuiltinChannel(cid);
+    {
+        std::lock_guard<std::mutex> lk(stateMu_);
+        auto* channel = findChannelLocked(id);
+        if (!channel || !channel->joined) return;
+        if (!rosterHasMember(channel->roster, channelKeyFromHex(ch.peerId))) return;
+        if (!builtin &&
+            (!isChannelAdmin(channel->manifest, signer) ||
+             !Identity::verify(signer, channelKeySigningBytes(cid, epoch, key), sig)))
+            return;
+        if (!builtin && epoch < channel->meshEpoch) return;
+        channel->meshKey = key;
+        channel->meshEpoch = epoch;
+        channel->meshKeyValid = true;
+        channel->meshKeySigner = signer;
+        channel->meshKeySignature = sig;
+    }
+}
+
 void NetworkClient::doCreateChannel(const std::string& name, const std::string& topic,
                                     bool isPrivate) {
     std::string norm = normalizeChannelName(name);
@@ -606,6 +735,7 @@ void NetworkClient::doCreateChannel(const std::string& name, const std::string& 
         ch.manifest = manifest;
         ch.roster = roster;
         ch.joined = true;
+        installRandomChannelKey(ch, identity_);
         {
             std::lock_guard<std::mutex> lk(stateMu_);
             state_.channels.push_back(std::move(ch));
@@ -639,6 +769,10 @@ void NetworkClient::doJoinPublic(const std::string& channelId) {
         }
         auto* existing = findChannelLocked(channelId);
         if (existing && existing->joined) already = true;
+    }
+    if (!found && isBuiltinChannel(channelKeyFromHex(channelId))) {
+        manifest = builtinChannelManifest();
+        found = true;
     }
     if (!found) {
         pushToast("Public channel not found in the directory");
@@ -675,10 +809,7 @@ void NetworkClient::doJoinPublic(const std::string& channelId) {
 
 void NetworkClient::doLeaveChannel(const std::string& channelId) {
     Key32 id = channelKeyFromHex(channelId);
-    if (isBuiltinChannel(id)) {
-        pushToast("The RoseWire channel is pinned");
-        return;
-    }
+    bool builtin = isBuiltinChannel(id);
     std::vector<std::string> members;
     std::string name;
     {
@@ -687,12 +818,22 @@ void NetworkClient::doLeaveChannel(const std::string& channelId) {
         if (!ch) return;
         name = ch->manifest.name;
         members = channelMemberIdsLocked(*ch);
-        auto it = std::find_if(state_.channels.begin(), state_.channels.end(),
-                               [&](const ChannelState& c) {
-                                   return channelIdHex(c.manifest.id) == channelId;
-                               });
-        if (it != state_.channels.end()) state_.channels.erase(it);
+        if (builtin) {
+            ch->joined = false;
+            ch->pending = false;
+            ch->meshActive = false;
+            ch->meshPaused = false;
+            ch->messages.clear();
+        } else {
+            auto it = std::find_if(state_.channels.begin(), state_.channels.end(),
+                                   [&](const ChannelState& c) {
+                                       return channelIdHex(c.manifest.id) == channelId;
+                                   });
+            if (it != state_.channels.end()) state_.channels.erase(it);
+        }
     }
+    activeMeshRooms_.erase(std::remove(activeMeshRooms_.begin(), activeMeshRooms_.end(), channelId),
+                           activeMeshRooms_.end());
     saveChannelStore();
     Writer w = message(Msg::ChannelLeave);
     writeKey32(w, id);
@@ -723,20 +864,30 @@ void NetworkClient::doSendChannelChat(const std::string& channelId, const std::s
 
     std::vector<std::string> members;
     bool joined = false;
+    bool paused = false;
+    Key32 channelKey = deriveChannelKey(id);
     {
         std::lock_guard<std::mutex> lk(stateMu_);
         auto* ch = findChannelLocked(channelId);
         if (ch && ch->joined) {
             joined = true;
+            paused = ch->meshPaused;
+            if (ch->meshKeyValid) channelKey = ch->meshKey;
             members = channelMemberIdsLocked(*ch);
-            ch->messages.push_back(m);
-            if (ch->messages.size() > 1000)
-                ch->messages.erase(ch->messages.begin(),
-                                   ch->messages.begin() + (ch->messages.size() - 1000));
+            if (!paused) {
+                ch->messages.push_back(m);
+                if (ch->messages.size() > 1000)
+                    ch->messages.erase(ch->messages.begin(),
+                                       ch->messages.begin() + (ch->messages.size() - 1000));
+            }
         }
     }
     if (!joined) {
         pushToast("Join the channel before sending");
+        return;
+    }
+    if (paused) {
+        pushToast("Channel is paused; activate it before sending");
         return;
     }
 
@@ -755,8 +906,7 @@ void NetworkClient::doSendChannelChat(const std::string& channelId, const std::s
 
     auto mit = meshRooms_.find(channelId);
     if (mit != meshRooms_.end() && mit->second->active) {
-        Key32 key = deriveChannelKey(id);
-        auto sealed = sealChannelPayload(key, inner);
+        auto sealed = sealChannelPayload(channelKey, inner);
         if (sealed.empty()) return;
         MeshMessage meshMsg = mit->second->room.createMessage(identity_, sealed);
         auto encoded = encodeMeshMessage(meshMsg);
@@ -1070,12 +1220,14 @@ void NetworkClient::handleChannelPublishOk(Reader& r) {
             state.roster.channelId = manifest->id;
             state.roster.members.push_back(identity_.pk);
             state.joined = true;
+            installRandomChannelKey(state, identity_);
             state_.channels.push_back(std::move(state));
         } else {
             ch->manifest = *manifest;
             ch->joined = true;
             if (!rosterHasMember(ch->roster, identity_.pk))
                 ch->roster.members.push_back(identity_.pk);
+            if (!ch->meshKeyValid) installRandomChannelKey(*ch, identity_);
         }
         bool inDir = false;
         for (auto& m : state_.directory) {
@@ -1179,6 +1331,7 @@ void NetworkClient::handleChannelPresence(Channel& conn, Reader& r) {
     if (changed) {
         saveChannelStore();
         sendChannelFileSummaries(conn.peerId);
+        syncChannelKeys(conn.peerId);
     }
 }
 
@@ -1201,6 +1354,7 @@ void NetworkClient::handleChannelMembers(Channel& conn, Reader& r) {
     if (changed) {
         saveChannelStore();
         sendChannelFileSummaries(conn.peerId);
+        syncChannelKeys(conn.peerId);
     }
 }
 
@@ -1233,7 +1387,10 @@ void NetworkClient::handleChannelRoster(Channel& conn, Reader& r) {
     }
     if (changed) {
         saveChannelStore();
-        if (!removed) sendChannelFileSummaries(conn.peerId);
+        if (!removed) {
+            sendChannelFileSummaries(conn.peerId);
+            syncChannelKeys(conn.peerId);
+        }
     }
     if (removed) pushToast("Removed from #" + name);
 }
@@ -1456,8 +1613,13 @@ void NetworkClient::handleMeshChat(Channel& ch, Reader& r) {
     auto result = mit->second->room.receive(*decoded, from);
     if (!result.deliver) return;
 
-    auto plain = openChannelPayload(deriveChannelKey(decoded->channelId),
-                                    decoded->ciphertext);
+    Key32 channelKey = deriveChannelKey(decoded->channelId);
+    {
+        std::lock_guard<std::mutex> lk(stateMu_);
+        auto* channel = findChannelLocked(id);
+        if (channel && channel->meshKeyValid) channelKey = channel->meshKey;
+    }
+    auto plain = openChannelPayload(channelKey, decoded->ciphertext);
     if (!plain) return;
     Reader body(*plain);
     uint16_t type = body.u16();

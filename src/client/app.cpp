@@ -352,7 +352,8 @@ void App::drawLeftPanel(NetState& st) {
             std::string label = channelPrefix(ch) + ch.manifest.name;
             if (isBuiltinChannel(ch.manifest.id)) label += "  [pinned]";
             if (ch.meshActive) label += " [mesh]";
-            if (!ch.joined) label += " (pending)";
+            if (ch.meshPaused) label += " [paused]";
+            if (!ch.joined && !isBuiltinChannel(ch.manifest.id)) label += " (pending)";
             bool sel = id == selectedChannel_;
             if (ImGui::Selectable(label.c_str(), sel)) {
                 selectedChannel_ = id;
@@ -370,8 +371,12 @@ void App::drawLeftPanel(NetState& st) {
                 ImGui::SameLine(ImGui::GetWindowWidth() - 38.0f);
                 ImGui::TextColored(hexColor("#e05a7a"), "%u", ch.unread);
             }
-            if (!ch.joined)
-                ImGui::TextDisabled("   waiting for admin approval");
+            if (!ch.joined) {
+                if (isBuiltinChannel(ch.manifest.id))
+                    ImGui::TextDisabled("   not joined — select to join");
+                else
+                    ImGui::TextDisabled("   waiting for admin approval");
+            }
             ImGui::PopID();
         }
     }
@@ -461,17 +466,27 @@ void App::drawCenterPanel(NetState& st) {
     if (channel->meshActive) {
         ImGui::SameLine();
         ImGui::TextColored(hexColor("#fbbf24"), "mesh gossip");
+    } else if (channel->meshPaused) {
+        ImGui::SameLine();
+        ImGui::TextColored(hexColor("#fbbf24"), "paused");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Activate")) net_.activateChannel(id);
     }
     ImGui::SameLine();
     if (ImGui::SmallButton("Manage")) showChannelManager_ = true;
 
     if (!channel->joined) {
         ImGui::Separator();
-        ImGui::TextColored(hexColor("#fbbf24"),
-                           "Private channel pending: waiting for an admin to approve your request.");
-        if (ImGui::Button("Cancel request")) {
-            net_.leaveChannel(id);
-            showChannelManager_ = false;
+        if (isBuiltinChannel(channel->manifest.id)) {
+            ImGui::TextDisabled("Pinned public channel. Join to participate.");
+            if (ImGui::Button("Join #RoseWire")) net_.joinPublicChannel(id);
+        } else {
+            ImGui::TextColored(hexColor("#fbbf24"),
+                               "Private channel pending: waiting for an admin to approve your request.");
+            if (ImGui::Button("Cancel request")) {
+                net_.leaveChannel(id);
+                showChannelManager_ = false;
+            }
         }
         ImGui::End();
         return;
@@ -573,6 +588,67 @@ void App::drawChat(NetState& st, ChannelState& channel) {
 }
 
 void App::drawSearch(NetState& st, ChannelState& channel) {
+
+    if (channel.meshActive) {
+        std::string cid = channelIdHex(channel.manifest.id);
+        ImGui::SetNextItemWidth(-1.0f);
+        std::string hint = "Search mesh files in #" + channel.manifest.name;
+        if (ImGui::InputTextWithHint("##meshsearch", hint.c_str(), searchBuf_, sizeof searchBuf_)) {
+            searchPending_ = true;
+            searchChangedAt_ = nowMs();
+        }
+        if (meshSearchChannel_ != cid) {
+            meshSearchChannel_ = cid;
+            searchPending_ = true;
+            searchChangedAt_ = 0;
+        }
+        if (searchPending_ && nowMs() - searchChangedAt_ >= 300) {
+            net_.searchChannelFiles(cid, searchBuf_);
+            searchPending_ = false;
+        }
+        ImGui::Spacing();
+        ImGui::TextDisabled("%zu matching files in this mesh room.", channel.fileSearchResults.size());
+        const ImGuiTableFlags flags = ImGuiTableFlags_BordersInnerH |
+                                      ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_RowBg |
+                                      ImGuiTableFlags_ScrollY |
+                                      ImGuiTableFlags_SizingStretchProp;
+        if (ImGui::BeginTable("##meshsearchtable", 4, flags,
+                              ImVec2(0.0f, ImGui::GetContentRegionAvail().y))) {
+            ImGui::TableSetupColumn("File Name", ImGuiTableColumnFlags_WidthStretch, 3.0f);
+            ImGui::TableSetupColumn("Peer", ImGuiTableColumnFlags_WidthFixed, 150.0f);
+            ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, 80.0f);
+            ImGui::TableSetupColumn("Get", ImGuiTableColumnFlags_WidthFixed, 56.0f);
+            ImGui::TableSetupScrollFreeze(0, 1);
+            ImGui::TableHeadersRow();
+            int shown = 0;
+            for (auto& hit : channel.fileSearchResults) {
+                const auto& f = hit.file;
+                auto pit = st.peers.find(hit.peerId);
+                std::string peerName = pit != st.peers.end() ? pit->second.nickname
+                                                              : shortId(hit.peerId, 4, 4);
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::PushID((hit.peerId + hexEncode(f.id.data(), 8)).c_str());
+                ImGui::TextUnformatted(f.name.c_str());
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("/%s/%s", peerName.c_str(), f.relPath().c_str());
+                ImGui::TableSetColumnIndex(1);
+                ImGui::TextColored(hexColor(pit != st.peers.end() ? pit->second.color : "#ebe7f0"),
+                                   "@%s", peerName.c_str());
+                ImGui::TableSetColumnIndex(2);
+                ImGui::TextDisabled("%s", humanBytes(f.size).c_str());
+                ImGui::TableSetColumnIndex(3);
+                if (ImGui::SmallButton("Get"))
+                    net_.requestChannelFile(hit.peerId, cid, hexEncode(f.id.data(), 32));
+                ImGui::PopID();
+                ++shown;
+            }
+            if (shown == 0)
+                ImGui::TextDisabled("No matching files from active mesh peers.");
+            ImGui::EndTable();
+        }
+        return;
+    }
     std::string cid = channelIdHex(channel.manifest.id);
     uint64_t now = nowMs();
     bool needIndexes = requestedFilesChannel_ != cid;
@@ -1102,7 +1178,15 @@ void App::drawChannelManagerDialog(NetState& st) {
 
     ImGui::Separator();
     if (isBuiltinChannel(ch->manifest.id)) {
-        ImGui::TextDisabled("Built-in public channel — pinned and always joined.");
+        ImGui::TextDisabled("Built-in public channel — pinned, not auto-joined.");
+        if (!ch->joined) {
+            if (ImGui::Button("Join #RoseWire")) net_.joinPublicChannel(id);
+        } else {
+            if (ImGui::Button("Leave #RoseWire")) {
+                net_.leaveChannel(id);
+                showChannelManager_ = false;
+            }
+        }
     } else {
         if (ImGui::Button("Leave Channel")) {
             net_.leaveChannel(id);

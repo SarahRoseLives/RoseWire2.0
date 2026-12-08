@@ -6,6 +6,7 @@
 #include <deque>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -65,9 +66,13 @@ public:
     std::vector<Key32> forwardTargets(const MeshMessage& msg, const Key32& from) const;
 
     bool hasSeen(const Key32& messageId) const;
+    std::vector<Key32> recentIds(size_t max) const;
+    std::vector<Key32> missingIds(const std::vector<Key32>& ids) const;
+    const MeshMessage* findRecent(const Key32& messageId) const;
 
 private:
     void remember(const Key32& messageId);
+    void rememberMessage(const MeshMessage& msg);
 
     Key32 channelId_{};
     Key32 localId_{};
@@ -75,6 +80,8 @@ private:
     std::set<Key32> neighbors_;
     std::unordered_set<std::string> seen_;
     std::deque<std::string> seenOrder_;
+    std::unordered_map<std::string, MeshMessage> recent_;
+    std::deque<std::string> recentOrder_;
     uint64_t senderSeq_ = 0;
 };
 
