@@ -3,6 +3,8 @@ package store
 import (
 	"context"
 	"errors"
+	"net/netip"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -490,6 +492,14 @@ func (s *Store) Recover(ctx context.Context, in RecoverInput) (Account, Device, 
 	return a, d, nil
 }
 
+func normalizeIP(raw string) (string, bool) {
+	addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+	if err != nil {
+		return "", false
+	}
+	return addr.Unmap().String(), true
+}
+
 func (s *Store) BanAccount(ctx context.Context, accountID uuid.UUID, reason, actor, ip string) (string, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -511,10 +521,46 @@ func (s *Store) BanAccount(ctx context.Context, accountID uuid.UUID, reason, act
 		accountID); err != nil {
 		return "", err
 	}
+	// Ban every IP observed on this account's sessions. This can affect other
+	// accounts behind the same NAT; the operator sees the ban in the audit log.
+	rows, err := tx.Query(ctx,
+		`SELECT DISTINCT client_ip FROM sessions WHERE account_id=$1 AND client_ip <> ''`,
+		accountID)
+	if err != nil {
+		return "", err
+	}
+	var ips []string
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			rows.Close()
+			return "", err
+		}
+		if normalized, ok := normalizeIP(raw); ok {
+			ips = append(ips, normalized)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	for _, bannedIP := range ips {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO ip_bans(ip, reason, source_account_id, created_by)
+			VALUES($1::inet, $2, $3, $4)
+			ON CONFLICT (ip) DO UPDATE SET
+				reason=EXCLUDED.reason,
+				source_account_id=EXCLUDED.source_account_id,
+				created_by=EXCLUDED.created_by,
+				created_at=now()`,
+			bannedIP, reason, accountID, actor); err != nil {
+			return "", err
+		}
+	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO audit_log(actor, action, target, metadata, source_ip)
-		VALUES($1,'account.ban',$2,jsonb_build_object('handle',$3::text,'reason',$4::text),$5)`,
-		actor, accountID.String(), handle, reason, ip); err != nil {
+		VALUES($1,'account.ban',$2,jsonb_build_object('handle',$3::text,'reason',$4::text,'banned_ips',$5::int),$6)`,
+		actor, accountID.String(), handle, reason, len(ips), ip); err != nil {
 		return "", err
 	}
 	return handle, tx.Commit(ctx)
@@ -534,6 +580,10 @@ func (s *Store) UnbanAccount(ctx context.Context, accountID uuid.UUID, actor, ip
 		return "", ErrNotFound
 	}
 	if err != nil {
+		return "", err
+	}
+	if _, err := tx.Exec(ctx,
+		`DELETE FROM ip_bans WHERE source_account_id=$1`, accountID); err != nil {
 		return "", err
 	}
 	if _, err := tx.Exec(ctx, `
@@ -607,6 +657,17 @@ func (s *Store) AddAudit(ctx context.Context, actor, action, target, metadata, i
 		INSERT INTO audit_log(actor, action, target, metadata, source_ip)
 		VALUES($1,$2,$3,$4::jsonb,$5)`, actor, action, target, metadata, ip)
 	return err
+}
+
+func (s *Store) IsIPBanned(ctx context.Context, raw string) (bool, error) {
+	ip, ok := normalizeIP(raw)
+	if !ok {
+		return false, nil
+	}
+	var banned bool
+	err := s.pool.QueryRow(ctx,
+		`SELECT EXISTS(SELECT 1 FROM ip_bans WHERE ip=$1::inet)`, ip).Scan(&banned)
+	return banned, err
 }
 
 func (s *Store) SetRole(ctx context.Context, accountID uuid.UUID, role string) error {

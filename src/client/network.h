@@ -474,6 +474,7 @@ private:
     void saveChannelStore();
     void loadChannelShares();
     void saveChannelShares();
+    void updateSharedTotals();
     void ensureBuiltinChannel();
     ChannelState* findChannelLocked(const std::string& idHex);
     bool isChannelAdminLocked(const ChannelState& ch) const;

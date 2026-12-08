@@ -138,14 +138,19 @@ bool NetworkClient::start(const ClientConfig& cfg, const Identity& identity, std
     fs::create_directories(cfg.downloadDir, ec);
     ensureDirectory(cfg.downloadDir);
 
-    shared_.scan(cfg.shareDir);
-    state_.sharedCount = shared_.files.size();
-    state_.sharedBytes = shared_.totalBytes;
+    if (cfg_.accountId.empty()) {
+        // Legacy/headless clients still use the single global share. v2
+        // account-bound clients are channel-share only.
+        shared_.scan(cfg.shareDir);
+        state_.sharedCount = shared_.files.size();
+        state_.sharedBytes = shared_.totalBytes;
+    }
 
     channelsPath_ = cfg.configDir + "/channels.bin";
     channelSharesPath_ = cfg.configDir + "/channel_shares.conf";
     loadChannelStore();
     loadChannelShares();
+    updateSharedTotals();
     ensureBuiltinChannel();
     pushToast("RoseWire ready. Connecting to bootstrap " + cfg.bootstrapHost + ":" +
               std::to_string(cfg.bootstrapPort) + "...");
@@ -806,6 +811,7 @@ void NetworkClient::drainCommands() {
                 channelShares_[channelId] = std::move(cs);
             }
             saveChannelShares();
+            updateSharedTotals();
             {
                 std::lock_guard<std::mutex> lk(stateMu_);
                 if (cmd.b.empty()) state_.channelShareRoots.erase(channelId);
@@ -835,12 +841,17 @@ void NetworkClient::drainCommands() {
                         if (p.online || p.route != RouteKind::Offline) targets.push_back(pid);
                 }
                 for (auto& pid : targets) sendChannelFileSummaries(pid);
+                updateSharedTotals();
                 pushToast("Rescanned channel share (" +
                           std::to_string(it->second.index.files.size()) + " files)");
             }
             break;
         }
         case Command::Nick: {
+            if (!cfg_.accountId.empty()) {
+                pushToast("Account handles are fixed; local nickname changes are disabled.");
+                break;
+            }
             std::string nick = cmd.a.substr(0, 40);
             if (nick.empty()) break;
             cfg_.nickname = nick;
@@ -863,6 +874,23 @@ void NetworkClient::drainCommands() {
             break;
         }
         case Command::Rescan: {
+            if (!cfg_.accountId.empty()) {
+                size_t total = 0;
+                for (auto& [id, share] : channelShares_) {
+                    share.index.scan(share.root);
+                    total += share.index.files.size();
+                }
+                updateSharedTotals();
+                std::vector<std::string> targets;
+                {
+                    std::lock_guard<std::mutex> lk(stateMu_);
+                    for (auto& [pid, p] : state_.peers)
+                        if (p.online || p.route != RouteKind::Offline) targets.push_back(pid);
+                }
+                for (auto& pid : targets) sendChannelFileSummaries(pid);
+                pushToast("Rescanned channel shares (" + std::to_string(total) + " files)");
+                break;
+            }
             shared_.scan(cfg_.shareDir);
             {
                 std::lock_guard<std::mutex> lk(stateMu_);
@@ -2704,10 +2732,23 @@ void NetworkClient::sendPresence(const std::string& peerId) {
     sendToPeer(peerId, w.take());
 }
 
+void NetworkClient::updateSharedTotals() {
+    if (cfg_.accountId.empty()) return;
+    size_t count = 0;
+    uint64_t bytes = 0;
+    for (auto& [id, share] : channelShares_) {
+        count += share.index.files.size();
+        bytes += share.index.totalBytes;
+    }
+    std::lock_guard<std::mutex> lk(stateMu_);
+    state_.sharedCount = count;
+    state_.sharedBytes = bytes;
+}
+
 void NetworkClient::sendFileIndex(const std::string& peerId) {
-    // Once channel-scoped sharing is configured, do not leak the legacy global
-    // share into every route.
-    if (!channelShares_.empty()) return;
+    // Account-bound v2 clients use channel shares only. Once channel-scoped
+    // sharing is configured, do not leak the legacy global share either.
+    if (!cfg_.accountId.empty() || !channelShares_.empty()) return;
     Channel* ch = nullptr;
     if (!channelForPeer(peerId, ch)) return;
     const std::vector<FileEntry>& entries = shared_.files;
@@ -3218,6 +3259,16 @@ void NetworkClient::pushToast(const std::string& text) {
 }
 
 void NetworkClient::recomputeCounts() {
+    size_t sharedCount = shared_.files.size();
+    uint64_t sharedBytes = shared_.totalBytes;
+    if (!cfg_.accountId.empty()) {
+        sharedCount = 0;
+        sharedBytes = 0;
+        for (auto& [id, share] : channelShares_) {
+            sharedCount += share.index.files.size();
+            sharedBytes += share.index.totalBytes;
+        }
+    }
     std::lock_guard<std::mutex> lk(stateMu_);
     int d = 0, pr = 0, br = 0;
     for (auto& [id, p] : state_.peers) {
@@ -3228,8 +3279,8 @@ void NetworkClient::recomputeCounts() {
     state_.directCount = d;
     state_.peerRelayCount = pr;
     state_.bootstrapRelayCount = br;
-    state_.sharedCount = shared_.files.size();
-    state_.sharedBytes = shared_.totalBytes;
+    state_.sharedCount = sharedCount;
+    state_.sharedBytes = sharedBytes;
 }
 
 } // namespace rw

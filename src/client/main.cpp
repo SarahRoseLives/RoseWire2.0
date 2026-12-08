@@ -222,6 +222,7 @@ int main(int argc, char** argv) {
         cfg.accountDeviceId = account.info().deviceId;
         cfg.accountDeviceCert = account.info().deviceCert;
         cfg.accountSigningKey = account.info().serverSigningKey;
+        if (!account.info().handle.empty()) cfg.nickname = account.info().handle;
         if (!net.start(cfg, identity, err)) {
             std::fprintf(stderr, "failed to start RoseWire: %s\n", err.c_str());
             return false;

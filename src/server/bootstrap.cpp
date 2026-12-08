@@ -264,8 +264,9 @@ private:
 
     void handleRegister(Client& c, Reader& r) {
         if (c.registered) {
+            // Duplicate Register messages must not tear down a verified link.
+            // Account-bound handles cannot be changed by re-registering.
             sendError(c, "already registered");
-            c.closing = true;
             return;
         }
         Key32 key = readKey32(r);
@@ -334,7 +335,7 @@ private:
             return;
         }
         AccountVerifyResult check = verifier_.verify(
-            c.accountId, c.accountDeviceId, c.accountDeviceCert, c.id,
+            c.accountId, c.accountDeviceId, c.accountDeviceCert, c.id, c.ip,
             hexEncode(c.accountChallenge), hexEncode(signature));
         if (!check.ok) {
             logWarn("account verification failed for peer %s: %s",
@@ -379,7 +380,7 @@ private:
             if (!c->registered || c->accountId.empty() || c->accountChallenge.size() > 0)
                 continue;
             AccountVerifyResult check = verifier_.verify(
-                c->accountId, c->accountDeviceId, c->accountDeviceCert, c->id, "", "");
+                c->accountId, c->accountDeviceId, c->accountDeviceCert, c->id, c->ip, "", "");
             if (!check.reachable) {
                 logWarn("account check unavailable for %s: %s",
                         shortId(c->id).c_str(), check.error.c_str());

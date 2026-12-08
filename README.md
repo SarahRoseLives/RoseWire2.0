@@ -20,9 +20,13 @@ servers, testing, and NAT/load experiments.
 ## What works
 
 - Operator-controlled v2 accounts: permanent handles, device-bound login,
-  one-time recovery codes, revocable sessions, and server-enforced bans.
+  one-time recovery codes, revocable sessions, and server-enforced account + IP
+  bans.
 - Account-bound bootstrap admission using signed device certificates and a
   60-second ban recheck. Legacy clients can be rejected.
+- Account handles are fixed for v2 sessions; local nickname editing is disabled.
+- Account-bound clients use channel/room share roots only and ignore the legacy
+  global `--share` index.
 - Direct P2P handshakes carry and verify account/device certificates and the
   server-verified handle. Account-bound clients reject unbound peers.
 - Key-identified network administration: the operator's device key is configured
@@ -231,8 +235,9 @@ public-internet or file-transfer benchmarks.
 - Relays and TURN see ciphertext.
 - Public rooms are open; shared file names/transfers are visible to members.
 - v2 accounts are operator-issued and direct P2P handshakes verify the account
-  binding, but live bans are not yet pushed to established P2P links. Channels
-  and mesh still use raw Ed25519 identities.
+  binding, but live bans are not yet pushed to established P2P links. Account
+  bans also ban IPs observed on that account's sessions, which can affect users
+  behind the same NAT. Channels and mesh still use raw Ed25519 identities.
 - Network admins can ban accounts; there is no room-scoped moderation or
   content moderation yet.
 - Mesh keys are random and creator-signed, but epoch persistence/rotation and

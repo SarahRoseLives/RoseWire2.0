@@ -22,6 +22,7 @@ public:
     // empty challenge/signature; the account/device/cert checks still apply.
     AccountVerifyResult verify(const std::string& accountId, const std::string& deviceId,
                                const std::string& deviceCert, const std::string& devicePub,
+                               const std::string& clientIp,
                                const std::string& challengeHex,
                                const std::string& signatureHex) const;
 

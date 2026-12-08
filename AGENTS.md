@@ -124,6 +124,10 @@ reports delivery, latency percentiles, and RSS.
   controls. DB roles do not grant the client menu by themselves. The admin CLI
   still uses `ADMIN_TOKEN`. Never put the admin token in the desktop client.
   Room-owner moderation will use room-scoped roles on the same account model.
+- **Ban scope**: banning an account revokes its sessions, blocks the account
+  everywhere, and creates exact-IP bans for every IP recorded on its sessions.
+  Unbanning removes IP bans sourced from that account. IP bans can affect other
+  users behind the same NAT; use the audit log and unban path carefully.
 - **Deployed test environment**: `rosewire.network` runs PostgreSQL, nginx/TLS,
   `rosewire-control`, an account-bound `rosewire-bootstrap`, and coturn. The
   control public API is `https://rosewire.network`; admin API is loopback
@@ -143,7 +147,11 @@ reports delivery, latency percentiles, and RSS.
   auto-joined**; it can be joined/left.
 - **File shares**: one share root per channel is persisted in
   `<config>/channel_shares.conf`. Channel search and peer browsing are scoped to
-  the selected channel. Transfers are direct P2P/TURN.
+  the selected channel. Account-bound v2 clients are channel-share only and do
+  not expose the legacy global `--share` index. Transfers are direct P2P/TURN.
+- **Account identity**: account-bound clients use the certified account handle;
+  local nickname editing and re-registration are disabled. Duplicate Register
+  messages are rejected without dropping an authenticated connection.
 - **Mesh**: auto-switches above 32 online room members; 12 neighbors, fanout 6,
   TTL 8. Up to four active mesh rooms; a fifth pauses the oldest. Paused rooms
   require explicit activation. Auto-discovery is capped at 32 outbound peers

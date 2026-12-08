@@ -38,6 +38,7 @@ AccountVerifyResult AccountVerifier::verify(const std::string& accountId,
                                             const std::string& deviceId,
                                             const std::string& deviceCert,
                                             const std::string& devicePub,
+                                            const std::string& clientIp,
                                             const std::string& challengeHex,
                                             const std::string& signatureHex) const {
     AccountVerifyResult result;
@@ -55,6 +56,7 @@ AccountVerifyResult AccountVerifier::verify(const std::string& accountId,
         {"device_id", deviceId},
         {"device_cert", deviceCert},
         {"device_public_key", devicePub},
+        {"client_ip", clientIp},
         {"challenge", challengeHex},
         {"signature", signatureHex},
     };

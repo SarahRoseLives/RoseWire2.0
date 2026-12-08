@@ -120,6 +120,10 @@ std::string App::peerLabel(NetState& st, const std::string& peerId) {
     return "@" + shortId(peerId, 4, 4);
 }
 
+bool App::accountBound() const {
+    return account_ && !account_->info().accountId.empty();
+}
+
 void App::appToast(NetState& /*st*/, const std::string& text) {
     toasts_.push_back({text, nowMs() + 3400});
     if (toasts_.size() > 6) toasts_.pop_front();
@@ -130,7 +134,7 @@ void App::draw() {
     NetState& st = net_.state();
     collectToasts(st);
 
-    if (ImGui::IsKeyPressed(ImGuiKey_F2, false) && !editingNick_) {
+    if (!accountBound() && ImGui::IsKeyPressed(ImGuiKey_F2, false) && !editingNick_) {
         editingNick_ = true;
         std::snprintf(nickBuf_, sizeof nickBuf_, "%s", st.nickname.c_str());
     }
@@ -199,11 +203,14 @@ void App::drawMenuBar(NetState& st) {
     ImGui::TextColored(hexColor("#f06e8d"), "RoseWire");
 
     if (ImGui::BeginMenu("File")) {
-        if (ImGui::MenuItem("Set Local Nickname...", "F2")) {
+        if (accountBound()) {
+            ImGui::TextDisabled("Account handle: @%s", st.nickname.c_str());
+        } else if (ImGui::MenuItem("Set Local Nickname...", "F2")) {
             editingNick_ = true;
             std::snprintf(nickBuf_, sizeof nickBuf_, "%s", st.nickname.c_str());
         }
-        if (ImGui::MenuItem("Rescan Shared Directory")) net_.rescan();
+        if (ImGui::MenuItem(accountBound() ? "Rescan Channel Shares" : "Rescan Shared Directory"))
+            net_.rescan();
         ImGui::TextDisabled("%zu files • %s", st.sharedCount, humanBytes(st.sharedBytes).c_str());
         ImGui::Separator();
         if (ImGui::MenuItem("Clear Completed Transfers")) net_.clearCompletedTransfers();
@@ -282,12 +289,15 @@ void App::drawMenuBar(NetState& st) {
                            st.bootstrapOnline ? "[ONLINE]" : "[OFFLINE]");
         ImGui::SameLine();
         std::string handle = "@" + st.nickname;
-        if (ImGui::SmallButton(handle.c_str())) {
+        if (accountBound()) {
+            ImGui::TextColored(hexColor("#f06e8d"), "%s", handle.c_str());
+        } else if (ImGui::SmallButton(handle.c_str())) {
             editingNick_ = true;
             std::snprintf(nickBuf_, sizeof nickBuf_, "%s", st.nickname.c_str());
         }
         ImGui::SameLine();
-        ImGui::TextDisabled("| Sharing: %zu files", st.sharedCount);
+        ImGui::TextDisabled(accountBound() ? "| Channel files: %zu" : "| Sharing: %zu files",
+                            st.sharedCount);
         ImGui::SameLine();
         ImGui::TextColored(hexColor("#e05a7a"), "| Mesh: %d P2P / %d relay", st.directCount,
                            st.peerRelayCount + st.bootstrapRelayCount);

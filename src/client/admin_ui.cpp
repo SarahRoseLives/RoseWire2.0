@@ -151,7 +151,8 @@ void AdminUi::draw(bool* open) {
     }
     if (ImGui::BeginPopupModal("Ban account", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
         ImGui::Text("Ban @%s?", banHandle_.c_str());
-        ImGui::TextWrapped("Active sessions are revoked and the bootstrap will disconnect the account.");
+        ImGui::TextWrapped("Active sessions are revoked, the bootstrap will disconnect the account, "
+                           "and every IP observed on its sessions is banned.");
         ImGui::SetNextItemWidth(420);
         ImGui::InputTextWithHint("##banreason", "Reason (optional)", banReason_, sizeof banReason_);
         if (ImGui::Button("Ban", ImVec2(120, 0))) {

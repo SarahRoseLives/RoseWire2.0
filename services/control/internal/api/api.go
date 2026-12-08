@@ -56,7 +56,7 @@ func (s *Server) PublicHandler() http.Handler {
 	mux.HandleFunc("POST /v2/manage/accounts/unban", s.manageUnban)
 	mux.HandleFunc("GET /v2/manage/audit", s.manageAudit)
 	mux.HandleFunc("POST /v2/service/verify-device", s.serviceAuth(s.verifyDevice))
-	return withHeaders(mux)
+	return withHeaders(s.ipBanMiddleware(mux))
 }
 
 func (s *Server) AdminHandler() http.Handler {
@@ -601,6 +601,7 @@ type serviceDeviceRequest struct {
 	DeviceID        string `json:"device_id"`
 	DeviceCert      string `json:"device_cert"`
 	DevicePublicKey string `json:"device_public_key"`
+	ClientIP        string `json:"client_ip"`
 	Challenge       string `json:"challenge"`
 	Signature       string `json:"signature"`
 }
@@ -617,10 +618,41 @@ func (s *Server) serviceAuth(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+func (s *Server) ipBanMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		banned, err := s.store.IsIPBanned(r.Context(), clientIP(r))
+		if err != nil {
+			log.Printf("ip ban check: %v", err)
+			writeError(w, http.StatusServiceUnavailable, "unavailable", "could not check access")
+			return
+		}
+		if banned {
+			writeError(w, http.StatusForbidden, "ip_banned", "this network address is banned")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (s *Server) verifyDevice(w http.ResponseWriter, r *http.Request) {
 	var req serviceDeviceRequest
 	if !decodeJSON(w, r, &req) {
 		return
+	}
+	if req.ClientIP != "" {
+		banned, err := s.store.IsIPBanned(r.Context(), req.ClientIP)
+		if err != nil {
+			writeError(w, http.StatusServiceUnavailable, "unavailable", "could not check access")
+			return
+		}
+		if banned {
+			writeError(w, http.StatusForbidden, "ip_banned", "this network address is banned")
+			return
+		}
 	}
 	accountID, err := uuid.Parse(req.AccountID)
 	if err != nil {

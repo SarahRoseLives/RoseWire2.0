@@ -40,6 +40,7 @@ private:
     void drawToasts();
     void collectToasts(NetState& st);
     void drawAdmin();
+    bool accountBound() const;
 
     void drawCreateChannelDialog(NetState& st);
     void drawBrowseChannelsDialog(NetState& st);
