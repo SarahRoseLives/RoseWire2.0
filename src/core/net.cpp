@@ -12,6 +12,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -157,6 +158,49 @@ int finishConnect(int fd) {
         return -1;
     }
 #endif
+    // SO_ERROR is 0 both for an established connection and for a non-blocking
+    // connect still in progress (getpeername can also succeed prematurely on
+    // Windows). Only writability proves the handshake completed. Returning 0
+    // keeps the connection pending so the poll loop retries; otherwise Windows
+    // reports WSAENOTCONN when SSL/send touches a still-connecting socket.
+    fd_set wf;
+    FD_ZERO(&wf);
+#ifdef _WIN32
+    FD_SET((SOCKET)fd, &wf);
+#else
+    FD_SET(fd, &wf);
+#endif
+    struct timeval tv {};
+    tv.tv_sec = 0;
+    tv.tv_usec = 0;
+#ifdef _WIN32
+    int sel = select(0, nullptr, &wf, nullptr, &tv);
+#else
+    int sel = select(fd + 1, nullptr, &wf, nullptr, &tv);
+#endif
+    if (sel == 0) return 0;
+    if (sel < 0) {
+#ifdef _WIN32
+        return WSAGetLastError() == WSAEINTR ? 0 : -1;
+#else
+        return errno == EINTR ? 0 : -1;
+#endif
+    }
+    // Re-check after writability so a connection that failed while pending is
+    // not mistaken for a success.
+#ifdef _WIN32
+    len = sizeof soErr;
+    if (getsockopt((SOCKET)fd, SOL_SOCKET, SO_ERROR, (char*)&soErr, &len) != 0) return -1;
+#else
+    len = sizeof soErr;
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len) < 0) return -1;
+#endif
+    if (soErr != 0) {
+#ifndef _WIN32
+        errno = soErr;
+#endif
+        return -1;
+    }
     return 1;
 }
 

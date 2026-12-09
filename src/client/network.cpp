@@ -1113,7 +1113,7 @@ void NetworkClient::tick(uint64_t now) {
     for (auto& [fd, c] : conns_) {
         if (c->closing) continue;
         if ((c->kind == Conn::PendingDirect || c->kind == Conn::PendingBootstrap) &&
-            now - c->connectStart > 5000) {
+            now > c->connectStart && now - c->connectStart > 5000) {
             logWarn("connect timeout to %s:%u", c->host.c_str(), unsigned(c->port));
             c->closing = true;
         }
@@ -1808,7 +1808,18 @@ bool NetworkClient::finishBootstrapTls(Conn& c, std::string& err) {
     setsockopt(c.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     setsockopt(c.fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 #endif
+#ifdef _WIN32
+    WSASetLastError(0);
+#else
+    errno = 0;
+#endif
     int rc = SSL_connect(ssl);
+    int sslErr = SSL_get_error(ssl, rc);
+#ifdef _WIN32
+    int sockErr = WSAGetLastError();
+#else
+    int sockErr = errno;
+#endif
     setNonBlocking(c.fd);
 #ifdef _WIN32
     timeout = 0;
@@ -1831,7 +1842,13 @@ bool NetworkClient::finishBootstrapTls(Conn& c, std::string& err) {
         } else if (buf[0]) {
             err += std::string(": ") + buf;
         } else {
-            err += " (SSL error " + std::to_string(SSL_get_error(ssl, rc)) + ")";
+            err += " (SSL error " + std::to_string(sslErr);
+            if (sslErr == SSL_ERROR_SYSCALL && sockErr != 0) {
+                err += ", socket error " + std::to_string(sockErr);
+            } else if (sslErr == SSL_ERROR_SYSCALL) {
+                err += ", unexpected EOF";
+            }
+            err += ")";
         }
         SSL_free(ssl);
         return false;

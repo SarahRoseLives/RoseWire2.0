@@ -299,6 +299,44 @@ automatically falls back to 9448 after repeated failures. Wine testing covers Wi
 connections, HTTPS account access, and desktop startup. Physical Windows,
 installer, and signing testing are still pending.
 
+### Native Windows build (MSYS2/MinGW-w64)
+
+MSYS2 supplies OpenSSL, curl, GLFW, and libsodium but does not package
+libdatachannel, so build it from source once. From an MSYS2 **MINGW64** shell:
+
+```sh
+pacman -S --needed mingw-w64-x86_64-toolchain mingw-w64-x86_64-cmake \
+  mingw-w64-x86_64-ninja mingw-w64-x86_64-openssl mingw-w64-x86_64-curl \
+  mingw-w64-x86_64-glfw mingw-w64-x86_64-libsodium mingw-w64-x86_64-pkgconf
+
+git clone --depth 1 --branch v0.24.9 --recurse-submodules \
+  https://github.com/paullouisageneau/libdatachannel.git
+cmake -S libdatachannel -B libdatachannel/build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+  -DNO_EXAMPLES=ON -DNO_TESTS=ON -DNO_MEDIA=ON \
+  -DCMAKE_INSTALL_PREFIX=$HOME/libdatachannel-prefix
+cmake --build libdatachannel/build -j
+cmake --install libdatachannel/build
+
+cmake -S . -B build-windows -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DROSEWIRE_BUILD_TESTS=OFF \
+  -DCMAKE_PREFIX_PATH=$HOME/libdatachannel-prefix
+cmake --build build-windows -j
+```
+
+The CMake Windows branch prefers the vcpkg `unofficial-sodium` package and
+falls back to pkg-config's libsodium, so both vcpkg and MSYS2/MinGW trees
+configure. Native builds link the MSYS2 DLLs dynamically: copy the transitive
+MinGW runtime and dependency DLLs next to the executables (or run them from an
+MSYS2 MINGW64 shell) for a standalone build. The integration tests use POSIX
+`fork`/`sys/wait.h`, so keep `ROSEWIRE_BUILD_TESTS=OFF` on Windows.
+
+The client waits for actual TCP writability (`select`) before starting the
+bootstrap TLS handshake. Real Windows requires this: after a non-blocking
+`connect`, `SO_ERROR` and `getpeername` both report success before the handshake
+completes, and an early `SSL_connect` fails with `WSAENOTCONN` (10057). Wine did
+not expose this.
+
 ## Testing and load
 
 ```sh
@@ -450,8 +488,9 @@ and TURN credentials must not be committed to the repository.
 ## Known gaps
 
 - A Windows x86-64 cross-build exists and passes Wine bootstrap/headless/GUI
-  smoke tests; packaging, installer, physical-Windows testing, and code signing
-  are not done.
+  smoke tests. A native MSYS2/MinGW-w64 build also runs on real Windows and now
+  completes the TLS bootstrap handshake; packaging, installer, broader
+  physical-Windows testing, and code signing are not done.
 - Room-owner moderation is available from the C++ client's Channel Settings for
   account-bound public rooms. Basic proof-of-work registration and per-IP/room
   quotas exist; ASN-level controls, reports, and broader automated abuse
