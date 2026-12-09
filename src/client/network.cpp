@@ -13,10 +13,16 @@
 #include <fstream>
 #include <set>
 
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#include <openssl/x509v3.h>
+
+#include <arpa/inet.h>
 #include <csignal>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 namespace fs = std::filesystem;
@@ -93,6 +99,10 @@ bool nameInList(const std::vector<std::string>& list, const std::string& name) {
 NetworkClient::NetworkClient() = default;
 NetworkClient::~NetworkClient() { stop(); }
 
+NetworkClient::Conn::~Conn() {
+    if (tls) SSL_free(tls);
+}
+
 bool NetworkClient::start(const ClientConfig& cfg, const Identity& identity, std::string& err) {
     // A peer/bootstrap restart can make an in-flight write hit a closed socket.
     // Never let SIGPIPE terminate the desktop client.
@@ -100,6 +110,25 @@ bool NetworkClient::start(const ClientConfig& cfg, const Identity& identity, std
     cryptoInit();
     initWebRtc();
     cfg_ = cfg;
+    if (cfg_.bootstrapTls) {
+        tlsCtx_ = SSL_CTX_new(TLS_client_method());
+        if (!tlsCtx_) {
+            err = "could not initialize TLS";
+            return false;
+        }
+        SSL_CTX_set_min_proto_version(tlsCtx_, TLS1_2_VERSION);
+        SSL_CTX_set_verify(tlsCtx_, SSL_VERIFY_PEER, nullptr);
+        if (!cfg_.bootstrapTlsCa.empty()) {
+            if (SSL_CTX_load_verify_locations(tlsCtx_, cfg_.bootstrapTlsCa.c_str(), nullptr) != 1) {
+                err = "could not load bootstrap TLS CA";
+                SSL_CTX_free(tlsCtx_);
+                tlsCtx_ = nullptr;
+                return false;
+            }
+        } else {
+            SSL_CTX_set_default_verify_paths(tlsCtx_);
+        }
+    }
 
     // Optional persistent TURN settings: <configDir>/turn.conf with
     //   url=turn:turn.rosewire.network:3478
@@ -205,6 +234,10 @@ void NetworkClient::stop() {
     if (thread_.joinable()) thread_.join();
     for (auto& [id, room] : hostedRooms_) if (room) room->stop();
     hostedRooms_.clear();
+    if (tlsCtx_) {
+        SSL_CTX_free(tlsCtx_);
+        tlsCtx_ = nullptr;
+    }
     if (wakePipe_[0] >= 0) close(wakePipe_[0]);
     if (wakePipe_[1] >= 0) close(wakePipe_[1]);
     wakePipe_[0] = wakePipe_[1] = -1;
@@ -543,7 +576,25 @@ void NetworkClient::run() {
             if (pfds[i].revents & POLLIN) {
                 uint8_t buf[65536];
                 for (;;) {
-                    ssize_t n = recv(c.fd, buf, sizeof buf, 0);
+                    ssize_t n = -1;
+                    if (c.tls) {
+                        int got = SSL_read(c.tls, buf, sizeof buf);
+                        if (got > 0) {
+                            n = got;
+                        } else {
+                            int e = SSL_get_error(c.tls, got);
+                            if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) break;
+                            c.closing = true;
+                            break;
+                        }
+                    } else {
+                        n = recv(c.fd, buf, sizeof buf, 0);
+                        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+                        if (n < 0) {
+                            c.closing = true;
+                            break;
+                        }
+                    }
                     if (n > 0) {
                         c.lastRecv = nowMs();
                         c.parser.append(buf, size_t(n));
@@ -556,8 +607,6 @@ void NetworkClient::run() {
                         if (c.closing) break;
                         continue;
                     }
-                    if (n == 0) { c.closing = true; break; }
-                    if (errno == EAGAIN || errno == EWOULDBLOCK) break;
                     c.closing = true;
                     break;
                 }
@@ -1588,14 +1637,26 @@ bool NetworkClient::sendPayload(Conn& c, const std::vector<uint8_t>& payload) {
 
 void NetworkClient::flushConn(Conn& c) {
     while (!c.out.empty()) {
-        ssize_t n = send(c.fd, c.out.data(), c.out.size(), MSG_NOSIGNAL);
-        if (n > 0) {
-            c.out.erase(c.out.begin(), c.out.begin() + n);
-            continue;
+        ssize_t n = -1;
+        if (c.tls) {
+            int wrote = SSL_write(c.tls, c.out.data(), int(std::min<size_t>(c.out.size(), 1u << 20)));
+            if (wrote > 0) {
+                n = wrote;
+            } else {
+                int e = SSL_get_error(c.tls, wrote);
+                if (e == SSL_ERROR_WANT_READ || e == SSL_ERROR_WANT_WRITE) return;
+                c.closing = true;
+                return;
+            }
+        } else {
+            n = send(c.fd, c.out.data(), c.out.size(), MSG_NOSIGNAL);
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+            if (n <= 0) {
+                c.closing = true;
+                return;
+            }
         }
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
-        c.closing = true;
-        return;
+        if (n > 0) c.out.erase(c.out.begin(), c.out.begin() + n);
     }
 }
 
@@ -1675,6 +1736,55 @@ void NetworkClient::closeAll() {
 // Bootstrap link
 // ---------------------------------------------------------------------------
 
+bool NetworkClient::finishBootstrapTls(Conn& c, std::string& err) {
+    if (!tlsCtx_) {
+        err = "TLS context is not initialized";
+        return false;
+    }
+    SSL* ssl = SSL_new(tlsCtx_);
+    if (!ssl) {
+        err = "could not create TLS session";
+        return false;
+    }
+    if (SSL_set_fd(ssl, c.fd) != 1) {
+        SSL_free(ssl);
+        err = "could not attach TLS to bootstrap socket";
+        return false;
+    }
+    SSL_set_tlsext_host_name(ssl, cfg_.bootstrapHost.c_str());
+    in_addr v4{};
+    in6_addr v6{};
+    if (inet_pton(AF_INET, cfg_.bootstrapHost.c_str(), &v4) == 1 ||
+        inet_pton(AF_INET6, cfg_.bootstrapHost.c_str(), &v6) == 1) {
+        X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), cfg_.bootstrapHost.c_str());
+    } else {
+        X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl), cfg_.bootstrapHost.c_str(), 0);
+    }
+
+    int flags = fcntl(c.fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(c.fd, F_SETFL, flags & ~O_NONBLOCK);
+    struct timeval tv {};
+    tv.tv_sec = 10;
+    setsockopt(c.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(c.fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    int rc = SSL_connect(ssl);
+    if (flags >= 0) fcntl(c.fd, F_SETFL, flags);
+    tv = {};
+    setsockopt(c.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(c.fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    if (rc != 1) {
+        unsigned long code = ERR_get_error();
+        char buf[256] = {0};
+        if (code) ERR_error_string_n(code, buf, sizeof buf);
+        err = std::string("bootstrap TLS handshake failed") +
+              (buf[0] ? std::string(": ") + buf : "");
+        SSL_free(ssl);
+        return false;
+    }
+    c.tls = ssl;
+    return true;
+}
+
 void NetworkClient::connectBootstrap(uint64_t now) {
     std::string err;
     int fd = startConnect(cfg_.bootstrapHost, cfg_.bootstrapPort, err);
@@ -1691,6 +1801,11 @@ void NetworkClient::connectBootstrap(uint64_t now) {
     c->port = cfg_.bootstrapPort;
     c->attempts = bootstrapAttempts_;
     if (finishConnect(fd) == 1) {
+        if (cfg_.bootstrapTls && !finishBootstrapTls(*c, err)) {
+            logWarn("%s", err.c_str());
+            c->closing = true;
+            return;
+        }
         c->kind = Conn::Bootstrap;
         sendRegister();
     }
@@ -2079,6 +2194,14 @@ void NetworkClient::finishPending(Conn& c) {
     if (r == 0) return;
 
     if (c.kind == Conn::PendingBootstrap) {
+        if (cfg_.bootstrapTls) {
+            std::string err;
+            if (!finishBootstrapTls(c, err)) {
+                logWarn("%s", err.c_str());
+                c.closing = true;
+                return;
+            }
+        }
         c.kind = Conn::Bootstrap;
         c.lastRecv = nowMs();
         sendRegister();

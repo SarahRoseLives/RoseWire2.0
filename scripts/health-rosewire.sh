@@ -21,6 +21,12 @@ else
   bad "control health endpoint failed"
 fi
 
+if timeout 8 openssl s_client -connect rosewire.network:9448 -servername rosewire.network     </dev/null 2>/dev/null | grep -q 'Verify return code: 0'; then
+  say "ok: bootstrap TLS"
+else
+  bad "bootstrap TLS handshake failed"
+fi
+
 if find /var/backups/rosewire -maxdepth 1 -type f -name 'rosewire-control-*.dump' \
     -mtime -2 2>/dev/null | grep -q .; then
   say "ok: recent database backup"

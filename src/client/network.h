@@ -23,6 +23,9 @@ class PeerConnection;
 class DataChannel;
 } // namespace rtc
 
+struct ssl_ctx_st;
+struct ssl_st;
+
 namespace rw {
 
 class HostedRoomClient;
@@ -41,6 +44,8 @@ struct ClientConfig {
     std::string nickname = "anonymous";
     uint16_t listenPort = 0;
     bool forceRelay = false;
+    bool bootstrapTls = false;
+    std::string bootstrapTlsCa;
     bool webrtcOnly = false;  // disable TCP direct links (useful for NAT tests)
     bool enableWebrtc = true; // false for TCP-only load tests
     std::string stunServer = "stun:stun.l.google.com:19302";
@@ -273,6 +278,7 @@ private:
         FrameParser parser;
         std::vector<uint8_t> out;
         bool closing = false;
+        ssl_st* tls = nullptr;
         uint64_t lastRecv = 0;
         uint64_t connectStart = 0;
         std::string host;
@@ -281,6 +287,7 @@ private:
         uint64_t channelId = 0;
         bool registered = false;
         int attempts = 0;
+        ~Conn();
     };
 
     struct Channel {
@@ -412,6 +419,7 @@ private:
 
     // ---- bootstrap -------------------------------------------------------
     void connectBootstrap(uint64_t now);
+    bool finishBootstrapTls(Conn& c, std::string& err);
     void sendRegister();
     void handleBootstrap(Conn& c, const std::vector<uint8_t>& payload);
     void handlePeerList(Reader& r);
@@ -635,6 +643,7 @@ private:
     std::map<std::string, PendingPublicCreate> pendingPublicCreates_;
     std::unordered_map<std::string, uint64_t> channelJoinRetryAt_;
     std::string channelsPath_;
+    ssl_ctx_st* tlsCtx_ = nullptr;
 
     std::map<std::pair<std::string, uint64_t>, Upload> uploads_;
     std::unordered_map<uint64_t, Download> downloads_;

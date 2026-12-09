@@ -75,6 +75,7 @@ Dependencies:
 - libsodium
 - libdatachannel >= 0.24
 - libcurl
+- OpenSSL development headers
 - GUI only: GLFW 3, OpenGL 3.3
 - Go 1.26+ and Docker/PostgreSQL for the account service
 
@@ -147,11 +148,15 @@ every minute so bans close connected clients. `ROSEWIRE_CONTROL_URL` and
 
 ## Quick start
 
-The client defaults to the deployed test service:
+The client defaults to the deployed test service over TLS
+(`rosewire.network:9448`):
 
 ```sh
 ./build/rosewire
 ```
+
+Use `--bootstrap rosewire.network:9448 --bootstrap-tls` explicitly in scripts,
+or set `ROSEWIRE_BOOTSTRAP_TLS=0` to use a legacy plaintext bootstrap.
 
 Register a handle and save the recovery codes. Network admin capability is tied
 to the operator's configured `ADMIN_KEY`; ordinary accounts do not see admin
@@ -167,11 +172,13 @@ cd deploy && ADMIN_TOKEN=dev-admin-token-change-me docker compose up -d --build 
   --service-token dev-service-token-change-me \
   --require-accounts
 
-./build/rosewire --bootstrap 127.0.0.1:9447 --account-server http://127.0.0.1:8080 \
-  --nick alice --share ~/RoseWire/shared --downloads ~/RoseWire/downloads
+./build/rosewire --bootstrap 127.0.0.1:9447 --no-bootstrap-tls \
+  --account-server http://127.0.0.1:8080 --nick alice \
+  --share ~/RoseWire/shared --downloads ~/RoseWire/downloads
 
-./build/rosewire --bootstrap 127.0.0.1:9447 --account-server http://127.0.0.1:8080 \
-  --nick bob --share ~/RoseWire/shared-bob --downloads ~/RoseWire/downloads-bob \
+./build/rosewire --bootstrap 127.0.0.1:9447 --no-bootstrap-tls \
+  --account-server http://127.0.0.1:8080 --nick bob \
+  --share ~/RoseWire/shared-bob --downloads ~/RoseWire/downloads-bob \
   --config ~/.config/rosewire-bob
 ```
 
@@ -352,7 +359,11 @@ pg_restore --list /var/backups/rosewire/rosewire-control-<timestamp>.dump
 ```
 
 Install the unit files from `deploy/systemd/` on the host and enable
-`rosewire-backup.timer`. `rosewire-health.timer` runs
+`rosewire-backup.timer`. Bootstrap TLS is terminated by nginx stream on port
+9448 and proxied to the loopback bootstrap on 9447; install
+`libnginx-mod-stream`, copy `deploy/nginx-stream-bootstrap.conf` to
+`/etc/nginx/streams-enabled/`, and open TCP 9448. On the production host the
+bootstrap binds loopback-only; plaintext 9447 is therefore local/legacy only. `rosewire-health.timer` runs
 `scripts/health-rosewire.sh` every five minutes and checks control health,
 required systemd units, backup freshness, and root disk usage.
 
@@ -409,7 +420,8 @@ and TURN credentials must not be committed to the repository.
 - Live ban propagation to P2P depends on the 60-second bootstrap recheck; a
   direct link made entirely outside bootstrap can persist.
 - No public-launch privacy/terms/abuse/security docs or operator tooling.
-- Bootstrap transport is plaintext; TLS and stronger rate limits are pending.
+- Plaintext bootstrap remains available on loopback for local/legacy tools only;
+  stricter rate limits on the TLS listener are still pending.
 - Inbound connection budgeting is incomplete.
 - No 100-client WebRTC/TURN load test. Concurrent file-transfer tests pass for
   TCP and direct WebRTC; high-concurrency TURN still shows relay/link failures.

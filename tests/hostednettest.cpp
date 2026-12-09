@@ -50,6 +50,9 @@ int main() {
     const char* bootPort = std::getenv("ROSEWIRE_BOOTSTRAP_PORT");
     cfg.bootstrapHost = bootHost ? bootHost : "rosewire.network";
     cfg.bootstrapPort = bootPort ? uint16_t(std::atoi(bootPort)) : 9447;
+    if (const char* ca = std::getenv("ROSEWIRE_BOOTSTRAP_CA"); ca && *ca) cfg.bootstrapTlsCa = ca;
+    if (const char* tls = std::getenv("ROSEWIRE_BOOTSTRAP_TLS"); tls && *tls)
+        cfg.bootstrapTls = std::string(tls) != "0";
     cfg.shareDir = (root / "share").string();
     cfg.downloadDir = (root / "dl").string();
     cfg.configDir = (root / "cfg").string();
@@ -73,6 +76,11 @@ int main() {
         std::fprintf(stderr, "bootstrap timeout\n");
         net.stop();
         return 1;
+    }
+    if (std::getenv("ROSEWIRE_BOOTSTRAP_ONLY")) {
+        std::printf("BOOTSTRAP TLS TEST OK\n");
+        net.stop();
+        return 0;
     }
     std::string builtin = channelIdHex(builtinChannelManifest().id);
     net.joinPublicChannel(builtin);

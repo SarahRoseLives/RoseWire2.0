@@ -37,7 +37,8 @@ and public operations are not finished.
 ## Build
 
 Linux dependencies: CMake >= 3.20, Ninja/Make, C++20 compiler, libsodium,
-libdatachannel >= 0.24, libcurl, and for the GUI: GLFW 3 + OpenGL 3.3.
+libdatachannel >= 0.24, libcurl, OpenSSL, and for the GUI: GLFW 3 +
+OpenGL 3.3.
 The v2 control service needs Go >= 1.26 and PostgreSQL (Docker Compose is in
 `deploy/compose.yaml`). It requires `ADMIN_TOKEN`, `SERVICE_TOKEN`, and a real
 `RECOVERY_PEPPER` in production.
@@ -160,7 +161,10 @@ hashes, and accepts `--transport tcp|webrtc|turn`.
   `/etc/rosewire-bootstrap.env` on the server; never copy them into the repo.
   The deployed binaries were built from uncommitted local code and are not
   automatically updated by pushing to git.
-- **Bootstrap** is a single TCP server at `rosewire.network:9447` by default. It
+- **Bootstrap**: the desktop client defaults to TLS at
+  `rosewire.network:9448`, terminated by nginx stream and proxied to the local
+  bootstrap on 9447. The production bootstrap binds loopback-only, so plaintext
+  9447 is local/legacy only. The bootstrap
   sees identities, addresses, nicknames, channel metadata, and relay/signalling
   metadata. It must never receive chat/file plaintext.
 - **Identity**: Ed25519 seed is stored in `<config>/identity.key`. Handle changes

@@ -31,7 +31,10 @@ void usage(const char* argv0) {
     std::printf(
         "RoseWire v0.1 — encrypted P2P chat & file sharing\n"
         "Usage: %s [options]\n"
-        "  --bootstrap <host:port>  Bootstrap/rendezvous server (default rosewire.network:9447)\n"
+        "  --bootstrap <host:port>  Bootstrap/rendezvous server (default rosewire.network:9448)\n"
+        "  --bootstrap-tls          Use TLS for the bootstrap link (default)\n"
+        "  --no-bootstrap-tls       Use a plaintext bootstrap link\n"
+        "  --bootstrap-ca <file>    CA bundle for the bootstrap TLS certificate\n"
         "  --account-server <url>   Identity/control API (default https://rosewire.network)\n"
         "  --hosted-url <url>       Hosted room WebSocket base (default wss://rosewire.network/v2/rooms)\n"
         "  --port <port>            Listening port for direct P2P (default: random)\n"
@@ -88,9 +91,15 @@ const char* pickFont() {
 
 int main(int argc, char** argv) {
     ClientConfig cfg;
-    std::string bootstrap = "rosewire.network:9447";
+    std::string bootstrap = "rosewire.network:9448";
+    cfg.bootstrapTls = true;
     std::string accountServer = "https://rosewire.network";
     if (const char* v = getenv("ROSEWIRE_ACCOUNT_URL"); v && *v) accountServer = v;
+    if (const char* v = getenv("ROSEWIRE_BOOTSTRAP_TLS"); v && *v) {
+        std::string flag(v);
+        cfg.bootstrapTls = !(flag == "0" || flag == "false" || flag == "no");
+    }
+    if (const char* v = getenv("ROSEWIRE_BOOTSTRAP_CA"); v && *v) cfg.bootstrapTlsCa = v;
     if (const char* v = getenv("ROSEWIRE_HOSTED_URL"); v && *v) cfg.hostedRoomUrl = v;
     cfg.configDir = defaultConfigDir();
     cfg.shareDir = expandHome("~/RoseWire/shared");
@@ -112,6 +121,9 @@ int main(int argc, char** argv) {
         };
         std::string v;
         if (a == "--bootstrap") { if (!next(bootstrap)) { usage(argv[0]); return 2; } }
+        else if (a == "--bootstrap-tls") cfg.bootstrapTls = true;
+        else if (a == "--no-bootstrap-tls") cfg.bootstrapTls = false;
+        else if (a == "--bootstrap-ca") { if (!next(cfg.bootstrapTlsCa)) { usage(argv[0]); return 2; } }
         else if (a == "--account-server") { if (!next(accountServer)) { usage(argv[0]); return 2; } }
         else if (a == "--hosted-url") { if (!next(cfg.hostedRoomUrl)) { usage(argv[0]); return 2; } }
         else if (a == "--port") { if (!next(v)) { usage(argv[0]); return 2; } cfg.listenPort = uint16_t(atoi(v.c_str())); }
@@ -144,7 +156,7 @@ int main(int argc, char** argv) {
 
     std::string host;
     uint16_t bport = 9447;
-    parseHostPort(bootstrap, host, bport, 9447);
+    parseHostPort(bootstrap, host, bport, 9448);
     cfg.bootstrapHost = host;
     cfg.bootstrapPort = bport;
 

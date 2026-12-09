@@ -17,6 +17,7 @@ option(ROSEWIRE_BUILD_GUI "Build the Dear ImGui desktop client" ON)
 find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 find_package(CURL REQUIRED)
+find_package(OpenSSL REQUIRED)
 pkg_check_modules(SODIUM REQUIRED IMPORTED_TARGET libsodium)
 find_package(LibDataChannel REQUIRED)
 
@@ -54,7 +55,7 @@ add_library(rosewire_core STATIC
   src/core/fileshare.cpp
 )
 target_include_directories(rosewire_core PUBLIC src)
-target_link_libraries(rosewire_core PUBLIC PkgConfig::SODIUM Threads::Threads)
+target_link_libraries(rosewire_core PUBLIC PkgConfig::SODIUM OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
 
 # ---------------------------------------------------------------------------
 # Account/control-plane client (usable by GUI and headless tools)
