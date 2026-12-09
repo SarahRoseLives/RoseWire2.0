@@ -241,6 +241,7 @@ public:
                          const std::string& fileOwnerName = {});
     void inviteToChannel(const std::string& channelIdHex, const std::string& peerIdHex);
     void removeChannelMember(const std::string& channelIdHex, const std::string& peerIdHex);
+    void rotateChannelKey(const std::string& channelIdHex);
     void generateInviteCode(const std::string& channelIdHex);
     void importInviteCode(const std::string& code);
     void approveJoin(const std::string& channelIdHex, const std::string& requesterIdHex);
@@ -539,6 +540,7 @@ private:
                            const std::string& fileOwnerId, const std::string& fileOwnerName);
     void doInviteMember(const std::string& channelId, const std::string& peerId);
     void doRemoveMember(const std::string& channelId, const std::string& peerId);
+    void doRotateChannelKey(const std::string& channelId);
     void doGenerateInvite(const std::string& channelId);
     void doImportInvite(const std::string& code);
     void doApproveJoin(const std::string& channelId, const std::string& requesterId);
@@ -657,6 +659,7 @@ private:
             ActivateChannel,
             InviteMember,
             RemoveMember,
+            RotateChannelKey,
             GenerateInvite,
             ImportInvite,
             ApproveJoin,

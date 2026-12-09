@@ -19,7 +19,7 @@ namespace rw {
 namespace {
 
 constexpr uint32_t kStoreMagic = 0x43435752u; // "RWCC"
-constexpr uint16_t kStoreVersion = 1;
+constexpr uint16_t kStoreVersion = 2;
 constexpr const char* kInvitePrefix = "RWINV1:";
 
 std::string b64Encode(const std::vector<uint8_t>& data) {
@@ -51,14 +51,22 @@ std::vector<uint8_t> channelKeySigningBytes(const Key32& channelId, uint64_t epo
     return w.take();
 }
 
-void installRandomChannelKey(ChannelState& ch, const Identity& creator) {
+void rotateChannelKeyMaterial(ChannelState& ch, const Identity& signer) {
     auto raw = randomBytes(32);
     std::memcpy(ch.meshKey.data(), raw.data(), 32);
-    ch.meshEpoch = 1;
-    ch.meshKeySigner = creator.pk;
+    uint64_t next = ch.meshKeyValid ? ch.meshEpoch + 1 : 1;
+    if (next == 0) next = 1;
+    ch.meshEpoch = next;
+    ch.meshKeySigner = signer.pk;
     ch.meshKeyValid = true;
-    ch.meshKeySignature = creator.sign(
+    ch.meshKeySignature = signer.sign(
         channelKeySigningBytes(ch.manifest.id, ch.meshEpoch, ch.meshKey));
+}
+
+void installRandomChannelKey(ChannelState& ch, const Identity& creator) {
+    ch.meshKeyValid = false;
+    ch.meshEpoch = 0;
+    rotateChannelKeyMaterial(ch, creator);
 }
 
 std::string peerColorLocal(const std::string& id) {
@@ -160,7 +168,7 @@ void NetworkClient::loadChannelStore() {
     uint32_t magic = r.u32();
     uint16_t version = r.u16();
     uint32_t count = r.u32();
-    if (!r.ok() || magic != kStoreMagic || version != kStoreVersion) {
+    if (!r.ok() || magic != kStoreMagic || version < 1 || version > kStoreVersion) {
         logWarn("channel store %s is unreadable", channelsPath_.c_str());
         return;
     }
@@ -195,6 +203,27 @@ void NetworkClient::loadChannelStore() {
         ch.pending = pending;
         ch.joinToken = joinToken;
         ch.lastRead = lastRead;
+        if (version >= 2) {
+            bool keyValid = r.b();
+            if (!r.ok()) break;
+            if (keyValid) {
+                Key32 key = readKey32(r);
+                uint64_t epoch = r.u64();
+                Key32 signer = readKey32(r);
+                auto sig = r.bytes();
+                if (!r.ok()) break;
+                bool builtin = isBuiltinChannel(manifest->id);
+                if (!builtin && sig.size() == crypto_sign_BYTES &&
+                    isChannelAdmin(*manifest, signer) &&
+                    Identity::verify(signer, channelKeySigningBytes(manifest->id, epoch, key), sig)) {
+                    ch.meshKey = key;
+                    ch.meshEpoch = epoch;
+                    ch.meshKeySigner = signer;
+                    ch.meshKeySignature = sig;
+                    ch.meshKeyValid = true;
+                }
+            }
+        }
         if (ch.joined && !rosterHasMember(ch.roster, identity_.pk)) {
             if (ch.manifest.isPrivate)
                 ch.joined = false;
@@ -246,6 +275,13 @@ void NetworkClient::saveChannelStore() {
             w.u64(ch.lastRead);
             w.bytes(encodeChannelRoster(ch.roster));
             w.bytes(ch.joinToken);
+            w.b(ch.meshKeyValid);
+            if (ch.meshKeyValid) {
+                writeKey32(w, ch.meshKey);
+                w.u64(ch.meshEpoch);
+                writeKey32(w, ch.meshKeySigner);
+                w.bytes(ch.meshKeySignature);
+            }
         }
     }
     w.u32(uint32_t(pendingInviteTokens_.size()));
@@ -356,8 +392,10 @@ void NetworkClient::ensureBuiltinChannel() {
                 ch.roster.members.push_back(identity_.pk);
                 changed = true;
             }
-            if (!ch.meshKeyValid) {
-                ch.meshKey = deriveChannelKey(ch.manifest.id);
+            Key32 builtinKey = deriveChannelKey(ch.manifest.id);
+            if (!ch.meshKeyValid ||
+                std::memcmp(ch.meshKey.data(), builtinKey.data(), 32) != 0) {
+                ch.meshKey = builtinKey;
                 ch.meshEpoch = 1;
                 ch.meshKeyValid = true;
                 changed = true;
@@ -637,7 +675,9 @@ void NetworkClient::syncChannelKeys(const std::string& peerId) {
             if (!rosterHasMember(ch.roster, peer)) continue;
             std::string id = channelIdHex(ch.manifest.id);
             if (ch.meshKeyValid) sendIds.push_back(id);
-            else requestIds.push_back(id);
+            // Always request so an offline member catches up after an epoch
+            // rotation even if it still has a valid older key.
+            requestIds.push_back(id);
         }
     }
     for (auto& id : sendIds) sendChannelKey(peerId, id);
@@ -679,22 +719,31 @@ void NetworkClient::handleChannelKey(Channel& ch, Reader& r) {
     if (!r.ok() || sig.size() != crypto_sign_BYTES) return;
     std::string id = channelIdHex(cid);
     bool builtin = isBuiltinChannel(cid);
+    bool changed = false;
     {
         std::lock_guard<std::mutex> lk(stateMu_);
         auto* channel = findChannelLocked(id);
         if (!channel || !channel->joined) return;
         if (!rosterHasMember(channel->roster, channelKeyFromHex(ch.peerId))) return;
-        if (!builtin &&
-            (!isChannelAdmin(channel->manifest, signer) ||
-             !Identity::verify(signer, channelKeySigningBytes(cid, epoch, key), sig)))
+        if (builtin) {
+            Key32 expected = deriveChannelKey(cid);
+            if (std::memcmp(key.data(), expected.data(), 32) != 0) return;
+        } else if (!isChannelAdmin(channel->manifest, signer) ||
+                   !Identity::verify(signer, channelKeySigningBytes(cid, epoch, key), sig)) {
             return;
+        }
         if (!builtin && epoch < channel->meshEpoch) return;
-        channel->meshKey = key;
-        channel->meshEpoch = epoch;
-        channel->meshKeyValid = true;
-        channel->meshKeySigner = signer;
-        channel->meshKeySignature = sig;
+        if (!channel->meshKeyValid || channel->meshEpoch != epoch ||
+            std::memcmp(channel->meshKey.data(), key.data(), 32) != 0) {
+            channel->meshKey = key;
+            channel->meshEpoch = epoch;
+            channel->meshKeyValid = true;
+            channel->meshKeySigner = signer;
+            channel->meshKeySignature = sig;
+            changed = true;
+        }
     }
+    if (changed) saveChannelStore();
 }
 
 void NetworkClient::doCreateChannel(const std::string& name, const std::string& topic,
@@ -991,6 +1040,7 @@ void NetworkClient::doInviteMember(const std::string& channelId, const std::stri
     ros.bytes(rosterBytes);
     auto rosInner = ros.take();
     for (auto& member : existingMembers) sendToPeer(member, rosInner);
+    sendChannelKey(peerId, channelId);
     pushToast("Invited peer to the channel");
 }
 
@@ -1011,6 +1061,7 @@ void NetworkClient::doRemoveMember(const std::string& channelId, const std::stri
         updated.version++;
         if (!signChannelRoster(updated, identity_, ch->manifest)) return;
         ch->roster = updated;
+        rotateChannelKeyMaterial(*ch, identity_);
         remaining = channelMemberIdsLocked(*ch);
         auto& reqs = state_.joinRequests;
         reqs.erase(std::remove_if(reqs.begin(), reqs.end(),
@@ -1024,7 +1075,30 @@ void NetworkClient::doRemoveMember(const std::string& channelId, const std::stri
     Writer w = message(Msg::ChannelRemoved);
     writeKey32(w, channelKeyFromHex(channelId));
     sendToPeer(peerId, w.take());
+    for (auto& member : remaining) sendChannelKey(member, channelId);
     pushToast("Removed member from #" + name);
+}
+
+void NetworkClient::doRotateChannelKey(const std::string& channelId) {
+    std::vector<std::string> remaining;
+    std::string name;
+    bool allowed = false;
+    {
+        std::lock_guard<std::mutex> lk(stateMu_);
+        auto* ch = findChannelLocked(channelId);
+        if (!ch || !ch->joined || !ch->manifest.isPrivate || !isChannelAdminLocked(*ch)) return;
+        rotateChannelKeyMaterial(*ch, identity_);
+        remaining = channelMemberIdsLocked(*ch);
+        name = ch->manifest.name;
+        allowed = true;
+    }
+    if (!allowed) {
+        pushToast("Only a private-channel admin can rotate the key");
+        return;
+    }
+    saveChannelStore();
+    for (auto& member : remaining) sendChannelKey(member, channelId);
+    pushToast("Rotated channel key for #" + name);
 }
 
 void NetworkClient::doGenerateInvite(const std::string& channelId) {
@@ -1187,6 +1261,7 @@ void NetworkClient::doApproveJoin(const std::string& channelId,
     ros.bytes(rosterBytes);
     auto rosInner = ros.take();
     for (auto& member : remaining) sendToPeer(member, rosInner);
+    sendChannelKey(requesterId, channelId);
     pushToast("Join request approved");
 }
 
@@ -1691,6 +1766,7 @@ void NetworkClient::handleChannelLeave(Channel& conn, Reader& r) {
     Key32 peer = channelKeyFromHex(conn.peerId);
     bool changed = false;
     bool broadcast = false;
+    std::vector<std::string> remaining;
     {
         std::lock_guard<std::mutex> lk(stateMu_);
         auto* ch = findChannelLocked(idHex);
@@ -1711,6 +1787,8 @@ void NetworkClient::handleChannelLeave(Channel& conn, Reader& r) {
                 updated.version++;
                 if (signChannelRoster(updated, identity_, ch->manifest)) {
                     ch->roster = updated;
+                    rotateChannelKeyMaterial(*ch, identity_);
+                    remaining = channelMemberIdsLocked(*ch);
                     changed = true;
                     broadcast = true;
                 }
@@ -1718,7 +1796,10 @@ void NetworkClient::handleChannelLeave(Channel& conn, Reader& r) {
         }
     }
     if (changed) saveChannelStore();
-    if (broadcast) broadcastChannelRoster(idHex);
+    if (broadcast) {
+        broadcastChannelRoster(idHex);
+        for (auto& member : remaining) sendChannelKey(member, idHex);
+    }
 }
 
 void NetworkClient::handleChannelRemoved(Channel& /*conn*/, Reader& r) {

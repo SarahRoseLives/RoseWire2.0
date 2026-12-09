@@ -59,6 +59,9 @@ servers, testing, and NAT/load experiments.
   TTL 8, deduplication, random creator-signed channel keys, bootstrap-assisted
   search, and anti-entropy replay. Mesh remains as P2P fallback where hosted
   rooms are unavailable.
+- Channel keys persist in the protected client channel store, rotate when a
+  private-room member is removed or leaves, and are re-requested on reconnect
+  so offline members catch up. Private admins can also rotate a key explicitly.
 - Four active mesh rooms; opening a fifth pauses the oldest. Paused rooms need
   explicit reactivation.
 - Headless peer and a 100-client TCP load-test harness.
@@ -325,8 +328,13 @@ ROSEWIRE_ACCOUNT_URL=https://rosewire.network ./build/rosewire-hostedroomtest
 - Hosted chat rotates a server-versioned epoch salt. Clients derive the epoch
   key from the channel key and salt; the server never gets the channel key.
   P2P links also receive bootstrap `AccountBan` notices after account rechecks.
-- Mesh/room keys are random and creator-signed, but epoch persistence/rotation
-  and recovery when every key holder is offline are incomplete.
+- Mesh/room keys are random and creator/admin-signed. The current key and epoch
+  persist in the protected client channel store; private-channel removals rotate
+  the key and remaining online members receive it immediately. Reconnecting
+  members request the current key even if they still hold an older one. If every
+  key holder is offline and no member saved the key, the key cannot be recovered;
+  an admin can explicitly rotate to a new epoch, but old history stays
+  unreadable.
 - Network admins can ban accounts; room owners/moderators can remove/ban room
   members. There is no content moderation because hosted content is encrypted.
   Block/mute stays local.
@@ -343,7 +351,8 @@ ROSEWIRE_ACCOUNT_URL=https://rosewire.network ./build/rosewire-hostedroomtest
   in PostgreSQL. Active presence is connection-based. Hosted chat has no history
   by design; private hosted rooms are future work.
 - Hosted rooms are public-only; private room membership/key escrow is future
-  work. Transition message gaps are still possible during a mode change.
+  work. P2P key recovery when every key holder is offline requires an explicit
+  admin rotation and loses access to old history. Transition message gaps are still possible during a mode change.
 - Live ban propagation to P2P depends on the 60-second bootstrap recheck; a
   direct link made entirely outside bootstrap can persist.
 - No public-launch privacy/terms/abuse/security docs or operator tooling.

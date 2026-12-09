@@ -193,9 +193,12 @@ second delivery round against the new ephemeral room state.
   Paused rooms require explicit activation. Auto-discovery is capped at 32
   outbound peers using a symmetric pair hash; explicit file requests add
   on-demand peers.
-- **Mesh keys**: random creator-signed channel keys distributed pairwise, with
-  a channel-ID-derived fallback for built-in/legacy rooms. Epoch persistence,
-  rotation, and recovery when all key holders are offline are unfinished.
+- **Mesh keys**: random creator/admin-signed channel keys distributed pairwise,
+  with a channel-ID-derived fallback only for the built-in room. Keys/epochs
+  persist in `channels.bin`; private removals/leaves rotate the key and notify
+  remaining members, and reconnecting members always request the current key.
+  Recovery when every key holder is offline is not automatic: an admin can
+  rotate explicitly, which invalidates access to old history.
 - **Mesh search**: encrypted query → bootstrap fan-out → encrypted results.
 - **Anti-entropy**: recent-message digests every five seconds; missing messages
   are replayed by ID. Not yet tested under real packet loss.

@@ -341,7 +341,41 @@ int main() {
     }, 8000);
     CHECK(bGotCode, "B receives code-invited channel message");
 
-    // ---------------- removal ----------------
+    auto keyState = [&](NetworkClient& n, const std::string& id, Key32& key,
+                        uint64_t& epoch, bool& valid) {
+        std::lock_guard<std::mutex> lk(n.mutex());
+        for (auto& ch : n.state().channels) {
+            if (channelIdHex(ch.manifest.id) != id) continue;
+            key = ch.meshKey;
+            epoch = ch.meshEpoch;
+            valid = ch.meshKeyValid;
+            return;
+        }
+        valid = false;
+    };
+
+    // ---------------- offline key rotation and catch-up ----------------
+    if (!codeId.empty()) na.inviteToChannel(codeId, cId);
+    bool cInvited = !codeId.empty() && waitFor([&] {
+        std::lock_guard<std::mutex> lk(nc.mutex());
+        for (auto& ch : nc.state().channels)
+            if (channelIdHex(ch.manifest.id) == codeId && ch.joined && ch.meshKeyValid)
+                return true;
+        return false;
+    }, 8000);
+    CHECK(cInvited, "C joins the private channel and receives its key");
+
+    Key32 keyBefore{}, cKeyBefore{}, aKeyAfter{}, cKeyAfter{};
+    uint64_t epochBefore = 0, cEpochBefore = 0, aEpochAfter = 0, cEpochAfter = 0;
+    bool beforeValid = false, cBeforeValid = false, aAfterValid = false, cAfterValid = false;
+    if (cInvited) {
+        keyState(na, codeId, keyBefore, epochBefore, beforeValid);
+        keyState(nc, codeId, cKeyBefore, cEpochBefore, cBeforeValid);
+    }
+    CHECK(beforeValid && cBeforeValid, "private channel key is valid on A and C");
+
+    // C goes offline before the rotation and must catch up when it returns.
+    nc.stop();
     if (!codeId.empty()) na.removeChannelMember(codeId, bId);
     bool bRemoved = !codeId.empty() && waitFor([&] {
         std::lock_guard<std::mutex> lk(nb.mutex());
@@ -350,8 +384,52 @@ int main() {
         return true;
     }, 8000);
     CHECK(bRemoved, "B is removed from the private channel");
+    bool rotated = !codeId.empty() && waitFor([&] {
+        keyState(na, codeId, aKeyAfter, aEpochAfter, aAfterValid);
+        return aAfterValid && aEpochAfter > epochBefore;
+    }, 8000);
+    CHECK(rotated, "private channel key rotates after member removal");
+    CHECK(std::memcmp(aKeyAfter.data(), keyBefore.data(), 32) != 0,
+          "rotated key differs from the previous key");
 
-    na.stop(); nb.stop(); nc.stop();
+    NetworkClient reloadC;
+    CHECK(reloadC.start(cc, c, err), ("C restart: " + err).c_str());
+    bool cCaughtUp = !codeId.empty() && waitFor([&] {
+        keyState(reloadC, codeId, cKeyAfter, cEpochAfter, cAfterValid);
+        return cAfterValid && cEpochAfter == aEpochAfter &&
+               std::memcmp(cKeyAfter.data(), aKeyAfter.data(), 32) == 0;
+    }, 12000);
+    CHECK(cCaughtUp, "offline member requests and accepts the rotated key on reconnect");
+
+    uint64_t manualEpochBefore = aEpochAfter;
+    if (!codeId.empty()) na.rotateChannelKey(codeId);
+    bool manualRotated = !codeId.empty() && waitFor([&] {
+        keyState(na, codeId, aKeyAfter, aEpochAfter, aAfterValid);
+        return aAfterValid && aEpochAfter > manualEpochBefore;
+    }, 8000);
+    CHECK(manualRotated, "admin can explicitly rotate a private channel key");
+    bool cGotManualKey = !codeId.empty() && waitFor([&] {
+        keyState(reloadC, codeId, cKeyAfter, cEpochAfter, cAfterValid);
+        return cAfterValid && cEpochAfter == aEpochAfter &&
+               std::memcmp(cKeyAfter.data(), aKeyAfter.data(), 32) == 0;
+    }, 8000);
+    CHECK(cGotManualKey, "remaining member receives an explicitly rotated key");
+
+    // ---------------- key persistence across restart ----------------
+    na.stop();
+    NetworkClient reloadA;
+    CHECK(reloadA.start(ca, a, err), ("A restart: " + err).c_str());
+    Key32 reloadedKey{};
+    uint64_t reloadedEpoch = 0;
+    bool reloadedValid = false;
+    keyState(reloadA, codeId, reloadedKey, reloadedEpoch, reloadedValid);
+    CHECK(reloadedValid && reloadedEpoch == aEpochAfter &&
+              std::memcmp(reloadedKey.data(), aKeyAfter.data(), 32) == 0,
+          "rotated channel key persists across client restart");
+    reloadA.stop();
+    reloadC.stop();
+    nb.stop();
+    nc.stop();
     kill(pid, SIGTERM);
     waitpid(pid, nullptr, 0);
     std::error_code ec;

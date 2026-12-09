@@ -297,6 +297,14 @@ void NetworkClient::removeChannelMember(const std::string& channelIdHex,
     commands_.push_back(std::move(c));
     if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
 }
+void NetworkClient::rotateChannelKey(const std::string& channelIdHex) {
+    std::lock_guard<std::mutex> lk(cmdMu_);
+    Command c;
+    c.type = Command::RotateChannelKey;
+    c.a = channelIdHex;
+    commands_.push_back(std::move(c));
+    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+}
 void NetworkClient::generateInviteCode(const std::string& channelIdHex) {
     std::lock_guard<std::mutex> lk(cmdMu_);
     Command c;
@@ -636,6 +644,9 @@ void NetworkClient::drainCommands() {
         case Command::RemoveMember:
             doRemoveMember(cmd.a, cmd.b);
             break;
+        case Command::RotateChannelKey:
+            doRotateChannelKey(cmd.a);
+            break;
         case Command::GenerateInvite:
             doGenerateInvite(cmd.a);
             break;
@@ -812,8 +823,10 @@ void NetworkClient::drainCommands() {
                     searchId = nextFileSearchId_++;
                     ch->fileSearchId = searchId;
                     auto mit = meshRooms_.find(cmd.a);
-                    meshSearch = mit != meshRooms_.end() && mit->second->active;
-                    meshKey = ch->meshKeyValid ? ch->meshKey : deriveChannelKey(ch->manifest.id);
+                    bool keyReady = ch->meshKeyValid || isBuiltinChannel(ch->manifest.id);
+                    meshSearch = keyReady && mit != meshRooms_.end() && mit->second->active;
+                    if (keyReady)
+                        meshKey = ch->meshKeyValid ? ch->meshKey : deriveChannelKey(ch->manifest.id);
                     if (!meshSearch) {
                         for (auto& key : ch->roster.members) {
                             std::string pid = channelIdHex(key);
@@ -1212,7 +1225,8 @@ void NetworkClient::updateMeshModes(uint64_t now) {
                 }
                 continue;
             }
-            bool eligible = onlineMembers.size() >= cfg_.meshEnter;
+            bool keyReady = ch.meshKeyValid || isBuiltinChannel(ch.manifest.id);
+            bool eligible = keyReady && onlineMembers.size() >= cfg_.meshEnter;
             bool below = onlineMembers.size() <= cfg_.meshLeave;
             bool inOrder = std::find(activeMeshRooms_.begin(), activeMeshRooms_.end(), id) !=
                            activeMeshRooms_.end();
@@ -1756,8 +1770,13 @@ void NetworkClient::handleMeshSearchForward(Reader& r) {
         std::lock_guard<std::mutex> lk(stateMu_);
         auto* ch = findChannelLocked(id);
         if (!ch || !ch->joined) return;
-        key = ch->meshKeyValid ? ch->meshKey : deriveChannelKey(cid);
-        keyValid = true;
+        if (ch->meshKeyValid) {
+            key = ch->meshKey;
+            keyValid = true;
+        } else if (isBuiltinChannel(cid)) {
+            key = deriveChannelKey(cid);
+            keyValid = true;
+        }
     }
     if (!keyValid) return;
     auto plain = openChannelPayload(key, cipher);
@@ -1805,7 +1824,13 @@ void NetworkClient::handleMeshSearchResult(Reader& r) {
         std::lock_guard<std::mutex> lk(stateMu_);
         auto* ch = findChannelLocked(id);
         if (!ch || ch->fileSearchId != searchId) return;
-        key = ch->meshKeyValid ? ch->meshKey : deriveChannelKey(cid);
+        if (ch->meshKeyValid) {
+            key = ch->meshKey;
+        } else if (isBuiltinChannel(cid)) {
+            key = deriveChannelKey(cid);
+        } else {
+            return;
+        }
     }
     auto plain = openChannelPayload(key, cipher);
     if (!plain) return;

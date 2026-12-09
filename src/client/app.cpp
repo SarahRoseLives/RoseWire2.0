@@ -1382,6 +1382,12 @@ void App::drawChannelManagerDialog(NetState& st) {
 
     if (admin && ch->manifest.isPrivate) {
         ImGui::Separator();
+        ImGui::TextDisabled("Channel key epoch %llu%s", (unsigned long long)ch->meshEpoch,
+                            ch->meshKeyValid ? "" : " (missing)");
+        if (ImGui::SmallButton("Rotate channel key")) net_.rotateChannelKey(id);
+        ImGui::SameLine();
+        ImGui::TextDisabled("Rotate after removals or key loss; old history stays unreadable.");
+        ImGui::Separator();
         ImGui::TextDisabled("Invite an online peer");
         ImGui::SetNextItemWidth(-1.0f);
         ImGui::InputTextWithHint("##invitefilter", "filter peers...", invitePeerFilter_,
