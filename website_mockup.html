@@ -148,15 +148,17 @@
       </p>
       <p>
         Accounts are operator-issued, use permanent handles, and require no
-        email. Recovery is handled with one-time codes.
+        email. Recovery is handled with one-time codes. Peers can also switch
+        from a channel into a direct E2E conversation.
       </p>
     </div>
     <div class="card">
       <h2>What it is not</h2>
       <p>
         It is not a finished public service, a cloud drive, or a content
-        platform. Public rooms are cooperative and moderation tooling is still
-        limited. Hosted-room history is currently in memory.
+        platform. Public rooms are cooperative. Room owners can remove or ban
+        members, but there is no readable-content moderation because hosted
+        messages stay encrypted. Hosted chat is live-only: no history is kept.
       </p>
       <p>
         There is no Windows build, no public packaging, and no production
@@ -174,9 +176,13 @@
           <li>Linux desktop client and account-gated bootstrap/P2P admission</li>
           <li>Direct encrypted peer links, TURN fallback, and relay paths</li>
           <li>Permanent handles, device-bound login, recovery codes, and bans</li>
+          <li>Proof-of-work signup, open/closed registration, and per-IP/room quotas</li>
           <li>Channel-scoped file sharing and direct P2P transfers</li>
           <li>Server-owned hosted-room mode at scale, with encrypted fan-out</li>
-          <li>Key-identified operator controls in the client</li>
+          <li>Ephemeral hosted chat with no server-side message history</li>
+          <li>Durable room membership, roles, and room bans</li>
+          <li>Direct messages with unread badges, toasts, desktop notifications, and sound</li>
+          <li>Key-identified operator controls and room-owner moderation in the client</li>
         </ul>
       </div>
       <div class="card">
@@ -184,10 +190,11 @@
         <ul class="status-list no">
           <li>Public download, installer, or release channel</li>
           <li>Windows/macOS clients, packaging, and code signing</li>
-          <li>Durable hosted-room history and private hosted rooms</li>
-          <li>Room-scoped moderation and durable room membership</li>
-          <li>Strong open-signup abuse controls and operational monitoring</li>
-          <li>Public-launch legal, privacy, and abuse processes</li>
+          <li>Private hosted rooms and private-room key escrow</li>
+          <li>Full P2P key rotation/recovery when no key holder is online</li>
+          <li>ASN-level abuse controls and broader signup operations</li>
+          <li>WebRTC/TURN and concurrent file-transfer load testing</li>
+          <li>Operational monitoring and public-launch legal processes</li>
         </ul>
       </div>
     </div>
@@ -218,8 +225,20 @@
     <div class="section-title"><h2>Privacy and security</h2><span>what the network can see</span></div>
     <div class="privacy">
       <p><strong>Application-layer encryption.</strong> Peer sessions use ephemeral X25519 keys signed by device identities. Hosted-room chat uses channel-derived epoch keys; the hosted service does not receive plaintext or room keys.</p>
-      <p><strong>Metadata remains visible.</strong> The bootstrap and control service see identities, addresses, room membership, online state, and relay/signalling metadata. Direct peer transfers expose IP addresses to peers unless a VPN or relay is used.</p>
-      <p><strong>Operator control is real.</strong> The network operator can suspend accounts, block IPs observed on an account, and control room access. Large public rooms are not a free-for-all yet.</p>
+      <p><strong>Metadata remains visible.</strong> The bootstrap and control service see identities, addresses, room membership, online state, and relay/signalling metadata. Hosted messages are relayed in memory only and are not persisted as chat history. Direct peer transfers expose IP addresses to peers unless a VPN or relay is used.</p>
+      <p><strong>Operator control is real.</strong> The network operator can suspend accounts, block IPs observed on an account, and control room access. Room owners and moderators can ban or remove members, but cannot read encrypted content. Large public rooms are not a free-for-all yet.</p>
+    </div>
+  </section>
+
+  <section>
+    <div class="section-title"><h2>Current focus</h2><span>before a public beta</span></div>
+    <div class="card">
+      <p>
+        Basic proof-of-work signup, open/closed registration, and per-IP/room
+        quotas are now in place. The next work is hosted-room load and restart tests,
+        private hosted rooms, P2P key lifecycle, backups/monitoring, and broader
+        abuse operations. This is still a small testing-stage alpha.
+      </p>
     </div>
   </section>
 

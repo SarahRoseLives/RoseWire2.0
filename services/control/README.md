@@ -24,8 +24,23 @@ Set real `ADMIN_TOKEN`, `SERVICE_TOKEN`, `RECOVERY_PEPPER`, and
 export DATABASE_URL='postgres://rosewire:devpass-change-me@127.0.0.1:5432/rosewire?sslmode=disable'
 export ADMIN_TOKEN='dev-admin-token-change-me'
 export SERVICE_TOKEN='dev-service-token-change-me'
+export REGISTRATION_MODE=open
 go run ./cmd/rosewire-control
 ```
+
+## Registration controls
+
+- `REGISTRATION_MODE=open|closed` defaults to `open`. `closed` is an operator
+  kill switch.
+- `POST /v2/accounts/register/challenge` issues a one-time proof-of-work
+  challenge. The client submits the challenge ID and nonce with registration.
+- `REGISTER_POW_DIFFICULTY` defaults to 20 leading zero bits; accepted values
+  are 12–28.
+- `REGISTER_PER_HOUR` (per IP, default 5), `REGISTER_PER_IP_PER_DAY` (default
+  20), `REGISTER_CHALLENGE_PER_HOUR` (default 30), and
+  `REGISTER_CHALLENGE_TTL` (default 10m) bound registration.
+- `LOGIN_PER_HOUR` (per IP, default 120) and `LOGIN_PER_HANDLE_PER_HOUR`
+  (default 20) bound login attempts.
 
 ## Admin CLI
 
@@ -49,13 +64,15 @@ connection even while the room is P2P. The server owns the transport mode and
 publishes versioned room state, the active-member snapshot, and a rotating epoch
 salt. Hosted chat is accepted only from current members, rechecked periodically
 for account/device/IP status, and fanned out as epoch-key-sealed ciphertext.
-Room state, epoch salts, and history are persisted in PostgreSQL. The server
-never receives the channel key or plaintext.
+Hosted rooms are ephemeral: state, sequence, and epoch salts live in memory
+only; messages are not persisted or replayed; and a room disappears when its
+last member leaves. Durable channel membership and roles remain in PostgreSQL.
+The server never receives the channel key or plaintext.
 
 Room promotion/demotion thresholds use `ROOM_HOST_ENTER` (default 30) and
-`ROOM_HOST_LEAVE` (default 24). Hosted room state, epoch salts, ciphertext
-history, durable membership, and roles are persisted in PostgreSQL.
-`ROOM_HISTORY_DAYS` defaults to 7 and `ROOM_HISTORY_MAX` to 1,000 messages/room.
+`ROOM_HOST_LEAVE` (default 24). Abuse quotas use `ROOM_MESSAGE_PER_MINUTE`
+(default 30 per account), `ROOM_MAX_MEMBERS` (default 500),
+`ROOM_CONNS_PER_IP` (default 20), and `ROOM_CONNS_PER_ACCOUNT` (default 3).
 
 Room member APIs used by the C++ client:
 
@@ -67,7 +84,25 @@ POST /v2/rooms/{roomId}/members/{accountId}/role
 ```
 
 In production nginx must proxy `/v2/rooms/` with WebSocket upgrade headers and
-long read/send timeouts.
+long read/send timeouts. The deployed edge also applies:
+
+```nginx
+limit_req_zone $binary_remote_addr zone=rw_api:10m rate=120r/m;
+limit_conn_zone $binary_remote_addr zone=rw_rooms:10m;
+
+location /v2/rooms/ {
+    limit_conn rw_rooms 20;
+    # proxy_pass and WebSocket headers...
+}
+
+location /v2/ {
+    limit_req zone=rw_api burst=40 nodelay;
+    # proxy_pass...
+}
+```
+
+The control service remains the authoritative limiter; nginx adds an edge
+backstop.
 
 ## Notes
 

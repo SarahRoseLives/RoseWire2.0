@@ -24,26 +24,36 @@ import (
 )
 
 type Server struct {
-	store          *store.Store
-	auth           *auth.Manager
-	enterThreshold int
-	leaveThreshold int
-	historyDays    int
-	historyMax     int
-	mu             sync.Mutex
-	rooms          map[string]*room
+	store            *store.Store
+	auth             *auth.Manager
+	enterThreshold   int
+	leaveThreshold   int
+	messagePerMinute int
+	maxMembers       int
+	connsPerIP       int
+	connsPerAccount  int
+	mu               sync.Mutex
+	rooms            map[string]*room
+	connMu           sync.Mutex
+	ipConns          map[string]int
+	accountConns     map[uuid.UUID]int
+	rateMu           sync.Mutex
+	messageWindows   map[uuid.UUID]*messageWindow
 }
 
 type room struct {
-	mu        sync.Mutex
-	clients   map[*client]struct{}
-	mode      string
-	seq       uint64
-	epoch     uint64
-	salt      string
-	epochs    map[uint64]string
-	history   []chatMessage
-	modeGrace time.Time
+	mu      sync.Mutex
+	clients map[*client]struct{}
+	mode    string
+	seq     uint64
+	epoch   uint64
+	salt    string
+	epochs  map[uint64]string
+}
+
+type messageWindow struct {
+	count int
+	reset time.Time
 }
 
 type client struct {
@@ -118,24 +128,35 @@ type clientMessage struct {
 	Salt   string `json:"salt"`
 }
 
-func New(st *store.Store, manager *auth.Manager, enter, leave, historyDays, historyMax int) *Server {
+func New(st *store.Store, manager *auth.Manager, enter, leave, messagePerMinute,
+	maxMembers, connsPerIP, connsPerAccount int) *Server {
 	if enter <= 0 {
 		enter = 30
 	}
 	if leave < 0 || leave >= enter {
 		leave = 24
 	}
-	if historyDays <= 0 {
-		historyDays = 7
+	if messagePerMinute <= 0 {
+		messagePerMinute = 30
 	}
-	if historyMax <= 0 {
-		historyMax = 1000
+	if maxMembers <= 0 {
+		maxMembers = 500
+	}
+	if connsPerIP <= 0 {
+		connsPerIP = 20
+	}
+	if connsPerAccount <= 0 {
+		connsPerAccount = 3
 	}
 	return &Server{
 		store: st, auth: manager,
 		enterThreshold: enter, leaveThreshold: leave,
-		historyDays: historyDays, historyMax: historyMax,
-		rooms: make(map[string]*room),
+		messagePerMinute: messagePerMinute, maxMembers: maxMembers,
+		connsPerIP: connsPerIP, connsPerAccount: connsPerAccount,
+		rooms:          make(map[string]*room),
+		ipConns:        make(map[string]int),
+		accountConns:   make(map[uuid.UUID]int),
+		messageWindows: make(map[uuid.UUID]*messageWindow),
 	}
 }
 
@@ -184,18 +205,25 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	c.conn = conn
 	c.ip = ip
 
+	if !s.reserveConnection(ip, c.accountID) {
+		_ = writeJSON(conn, errorMessage{Type: "auth_error", Error: "connection limit reached"})
+		return
+	}
+	defer s.releaseConnection(ip, c.accountID)
+
 	rm, err := s.room(r.Context(), channelID)
 	if err != nil {
 		_ = writeJSON(conn, errorMessage{Type: "auth_error", Error: "room unavailable"})
 		return
 	}
-	state, history := s.join(channelID, rm, c)
+	state, err := s.join(channelID, rm, c)
+	if err != nil {
+		_ = writeJSON(conn, errorMessage{Type: "auth_error", Error: err.Error()})
+		return
+	}
 	defer s.leave(channelID, rm, c)
 	if err := c.send(state); err != nil {
 		return
-	}
-	for _, msg := range history {
-		_ = c.send(msg)
 	}
 
 	done := make(chan struct{})
@@ -242,6 +270,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			rm.mu.Unlock()
 			return
 		}
+		if !s.allowMessage(c.accountID) {
+			rm.mu.Unlock()
+			_ = c.send(errorMessage{Type: "error", Error: "message rate limit reached"})
+			continue
+		}
 		epoch, salt := cm.Epoch, cm.Salt
 		if salt == "" || rm.epochs[epoch] != salt {
 			rm.mu.Unlock()
@@ -259,21 +292,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Type: "chat", ID: cm.ID, SenderID: c.senderID, Sender: c.handle,
 			Cipher: cm.Cipher, TS: cm.TS, Epoch: epoch, Salt: salt,
 		}
-		rm.mu.Lock()
-		rm.history = append(rm.history, msg)
-		if len(rm.history) > s.historyMax {
-			rm.history = rm.history[len(rm.history)-s.historyMax:]
-		}
-		seq := rm.seq
-		rm.mu.Unlock()
-		if err := s.store.AppendHostedMessage(context.Background(), channelID, store.HostedMessage{
-			ID: msg.ID, SenderID: msg.SenderID, Sender: msg.Sender, Cipher: msg.Cipher,
-			TS: msg.TS, Epoch: msg.Epoch, Salt: msg.Salt, Sequence: seq,
-		}); err != nil {
-			log.Printf("append hosted message %s: %v", channelID, err)
-		}
-		_ = s.store.PruneHostedMessages(context.Background(), channelID,
-			time.Now().Add(-time.Duration(s.historyDays)*24*time.Hour), s.historyMax)
 		s.broadcast(channelID, rm, msg)
 	}
 }
@@ -380,8 +398,12 @@ func (s *Server) validateRoom(c *client) error {
 	return nil
 }
 
-func (s *Server) join(channelID string, rm *room, c *client) (roomStateMessage, []chatMessage) {
+func (s *Server) join(channelID string, rm *room, c *client) (roomStateMessage, error) {
 	rm.mu.Lock()
+	if len(rm.clients) >= s.maxMembers {
+		rm.mu.Unlock()
+		return roomStateMessage{}, errors.New("room is full")
+	}
 	rm.clients[c] = struct{}{}
 	rm.seq++
 	rm.epoch++
@@ -389,21 +411,9 @@ func (s *Server) join(channelID string, rm *room, c *client) (roomStateMessage, 
 	rm.epochs[rm.epoch] = rm.salt
 	s.updateModeLocked(rm)
 	state := rm.stateLocked(channelID)
-	var history []chatMessage
-	if rm.mode == "hosted" {
-		history = append(history, rm.history...)
-	}
-	stateToSave := store.HostedRoom{RoomID: channelID, Mode: rm.mode, Sequence: rm.seq,
-		Epoch: rm.epoch, Salt: rm.salt}
 	rm.mu.Unlock()
-	if err := s.store.SaveHostedRoomState(context.Background(), stateToSave); err != nil {
-		log.Printf("save hosted room %s: %v", channelID, err)
-	}
-	if err := s.store.AddHostedEpoch(context.Background(), channelID, stateToSave.Epoch, stateToSave.Salt); err != nil {
-		log.Printf("save hosted epoch %s: %v", channelID, err)
-	}
 	s.broadcastState(channelID, rm)
-	return state, history
+	return state, nil
 }
 
 func (s *Server) leave(channelID string, rm *room, c *client) {
@@ -420,15 +430,7 @@ func (s *Server) leave(channelID string, rm *room, c *client) {
 	online := len(rm.clients)
 	empty := online == 0
 	s.updateModeLocked(rm)
-	stateToSave := store.HostedRoom{RoomID: channelID, Mode: rm.mode, Sequence: rm.seq,
-		Epoch: rm.epoch, Salt: rm.salt}
 	rm.mu.Unlock()
-	if err := s.store.SaveHostedRoomState(context.Background(), stateToSave); err != nil {
-		log.Printf("save hosted room %s: %v", channelID, err)
-	}
-	if err := s.store.AddHostedEpoch(context.Background(), channelID, stateToSave.Epoch, stateToSave.Salt); err != nil {
-		log.Printf("save hosted epoch %s: %v", channelID, err)
-	}
 	_ = c.conn.Close(websocket.StatusNormalClosure, "left")
 	if empty {
 		s.mu.Lock()
@@ -451,8 +453,7 @@ func (s *Server) updateModeLocked(rm *room) {
 	}
 	if rm.mode == "p2p" && online >= s.enterThreshold {
 		rm.mode = "hosted"
-	} else if rm.mode == "hosted" && online <= s.leaveThreshold &&
-		time.Now().After(rm.modeGrace) {
+	} else if rm.mode == "hosted" && online <= s.leaveThreshold {
 		rm.mode = "p2p"
 	}
 }
@@ -492,44 +493,69 @@ func (s *Server) room(ctx context.Context, id string) (*room, error) {
 	if rm := s.rooms[id]; rm != nil {
 		return rm, nil
 	}
-	stored, err := s.store.LoadHostedRoom(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	epochs, err := s.store.LoadHostedEpochs(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	history, err := s.store.HostedHistory(ctx, id, s.historyMax,
-		time.Now().Add(-time.Duration(s.historyDays)*24*time.Hour))
-	if err != nil {
-		return nil, err
+	salt := newSalt()
+	if salt == "" {
+		return nil, errors.New("could not create room salt")
 	}
 	rm := &room{
 		clients: make(map[*client]struct{}),
-		mode:    stored.Mode,
-		seq:     stored.Sequence,
-		epoch:   stored.Epoch,
-		salt:    stored.Salt,
-		epochs:  make(map[uint64]string, len(epochs)),
-	}
-	for _, e := range epochs {
-		rm.epochs[e.Epoch] = e.Salt
-	}
-	rm.epochs[rm.epoch] = rm.salt
-	if rm.mode == "hosted" {
-		// Give reconnect storms time to restore the active membership count
-		// before the persisted hosted mode can be demoted.
-		rm.modeGrace = time.Now().Add(30 * time.Second)
-	}
-	for _, m := range history {
-		rm.history = append(rm.history, chatMessage{
-			Type: "chat", ID: m.ID, SenderID: m.SenderID, Sender: m.Sender,
-			Cipher: m.Cipher, TS: m.TS, Epoch: m.Epoch, Salt: m.Salt,
-		})
+		mode:    "p2p",
+		seq:     1,
+		epoch:   1,
+		salt:    salt,
+		epochs:  map[uint64]string{1: salt},
 	}
 	s.rooms[id] = rm
 	return rm, nil
+}
+
+func (s *Server) reserveConnection(ip string, accountID uuid.UUID) bool {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	if s.ipConns[ip] >= s.connsPerIP || s.accountConns[accountID] >= s.connsPerAccount {
+		return false
+	}
+	s.ipConns[ip]++
+	s.accountConns[accountID]++
+	return true
+}
+
+func (s *Server) releaseConnection(ip string, accountID uuid.UUID) {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	if s.ipConns[ip] <= 1 {
+		delete(s.ipConns, ip)
+	} else {
+		s.ipConns[ip]--
+	}
+	if s.accountConns[accountID] <= 1 {
+		delete(s.accountConns, accountID)
+	} else {
+		s.accountConns[accountID]--
+	}
+}
+
+func (s *Server) allowMessage(accountID uuid.UUID) bool {
+	now := time.Now()
+	s.rateMu.Lock()
+	defer s.rateMu.Unlock()
+	if len(s.messageWindows) > 10000 {
+		for id, w := range s.messageWindows {
+			if now.After(w.reset) {
+				delete(s.messageWindows, id)
+			}
+		}
+	}
+	w := s.messageWindows[accountID]
+	if w == nil || now.After(w.reset) {
+		s.messageWindows[accountID] = &messageWindow{count: 1, reset: now.Add(time.Minute)}
+		return true
+	}
+	if w.count >= s.messagePerMinute {
+		return false
+	}
+	w.count++
+	return true
 }
 
 func (s *Server) broadcast(channelID string, rm *room, msg any) {

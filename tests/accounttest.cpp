@@ -29,12 +29,17 @@ int main() {
     std::string handle = "cpptest_" + randomHex(4);
     AccountClient account(url, dir);
     std::string err;
+    if (account.hasStoredSession()) {
+        std::fprintf(stderr, "fresh account client unexpectedly has a stored session\n");
+        return 1;
+    }
 
     if (!account.registerAccount(handle, "correct horse battery", identity, err)) {
         std::fprintf(stderr, "register failed: %s\n", err.c_str());
         return 1;
     }
-    if (!account.hasSession() || account.recoveryCodes().size() != 10) {
+    if (!account.hasSession() || !account.hasStoredSession() ||
+        account.recoveryCodes().size() != 10) {
         std::fprintf(stderr, "register returned incomplete account state\n");
         return 1;
     }
@@ -78,6 +83,10 @@ int main() {
     account.clearRecoveryCodes();
     if (!account.logout(err)) {
         std::fprintf(stderr, "logout failed: %s\n", err.c_str());
+        return 1;
+    }
+    if (account.hasStoredSession()) {
+        std::fprintf(stderr, "logout left a stored session behind\n");
         return 1;
     }
     if (!account.login(handle, "correct horse battery", identity, err)) {

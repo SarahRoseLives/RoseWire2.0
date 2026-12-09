@@ -8,7 +8,8 @@
 namespace rw {
 
 AuthUi::AuthUi(AccountClient& account, const Identity& identity, bool sessionLoaded)
-    : account_(account), identity_(identity), authenticated_(sessionLoaded) {}
+    : account_(account), identity_(identity), authenticated_(sessionLoaded),
+      startOnRegister_(!sessionLoaded && !account.hasStoredSession()) {}
 
 bool AuthUi::draw() {
     if (authenticated_) return true;
@@ -45,7 +46,9 @@ bool AuthUi::draw() {
             drawLogin();
             ImGui::EndTabItem();
         }
-        if (ImGui::BeginTabItem("Create account")) {
+        const ImGuiTabItemFlags createFlags =
+            startOnRegister_ ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None;
+        if (ImGui::BeginTabItem("Create account", nullptr, createFlags)) {
             drawRegister();
             ImGui::EndTabItem();
         }
@@ -55,6 +58,7 @@ bool AuthUi::draw() {
         }
         ImGui::EndTabBar();
     }
+    startOnRegister_ = false;
 
     ImGui::Spacing();
     ImGui::Separator();
@@ -109,8 +113,9 @@ void AuthUi::drawRegister() {
             }
         }
     }
-    ImGui::TextWrapped("There is no email recovery. If you lose your password and all "
-                       "recovery codes, the account is lost.");
+    ImGui::TextWrapped("Creating an account requires a short proof-of-work. There is no "
+                       "email recovery: if you lose your password and all recovery "
+                       "codes, the account is lost.");
 }
 
 void AuthUi::drawRecover() {

@@ -10,10 +10,12 @@ and an auto gossip mesh for large public rooms.
 Current state: **early alpha**. It is not ready for a public launch. A v2
 identity/control plane is deployed for testing on `rosewire.network`:
 no-email accounts, device-bound login, recovery codes, sessions, key-based
-network admin, account-bound bootstrap admission, and account-bound direct P2P
-HELLO. Channels and mesh are still v1. The latest local TCP-only load test
-passed with 100 concurrent clients and zero missing messages, but WebRTC/TURN,
-hosted rooms, file-transfer load, abuse controls, packaging, and public
+network admin, account-bound bootstrap admission, account-bound direct P2P HELLO,
+proof-of-work registration, server-authoritative hosted rooms, durable room
+membership/roles, and direct messages. Channels and mesh are still v1. The
+latest local TCP-only load test passed with 100 concurrent clients and zero
+missing messages, but WebRTC/TURN, hosted-room load testing, private hosted
+rooms, file-transfer load, broader abuse tooling, packaging, and public
 operations are not finished.
 
 ## Ground rules
@@ -172,10 +174,12 @@ reports delivery, latency percentiles, and RSS.
   and demotes at `ROOM_HOST_LEAVE=24`; clients never choose transport mode
   locally. The hub verifies device certificate + challenge, enforces current
   membership on every hosted message, rechecks account/device/IP status every
-  30 seconds, fans out epoch-key-sealed ciphertext, and persists room state,
-  epoch history, membership/roles, and up to 1,000 ciphertext messages/7 days in
-  PostgreSQL. Room owners/moderators use Channel Settings in the C++ client to
-  ban/unban members and change roles. Private channels remain P2P.
+  30 seconds, and fans out epoch-key-sealed ciphertext. Hosted rooms are
+  ephemeral: state, sequence, and epoch salts live in memory only, messages are
+  not persisted or replayed, and a room disappears when its last member leaves.
+  Durable channel membership/roles stay in PostgreSQL. Room owners/moderators
+  use Channel Settings in the C++ client to ban/unban members and change roles.
+  Private channels remain P2P.
 - **Mesh**: fallback/P2P mode above 32 online room members; 12 neighbors,
   fanout 6, TTL 8. Up to four active mesh rooms; a fifth pauses the oldest.
   Paused rooms require explicit activation. Auto-discovery is capped at 32
@@ -196,10 +200,10 @@ reports delivery, latency percentiles, and RSS.
 - No Windows client/build yet.
 - `rosewire-headless` is still v1 and cannot authenticate to an
   account-bound bootstrap.
-- Hosted room state/history and durable membership are implemented, but active
-  presence is still connection-based. Private hosted rooms, content moderation,
-  donation privileges, and automated open-signup abuse controls are not
-  implemented yet.
+- Hosted rooms are ephemeral and durable membership/roles are implemented, but
+  active presence is still connection-based. Private hosted rooms, content
+  moderation, donation privileges, ASN-level abuse controls, and broader
+  automated signup tooling are not implemented yet.
 - Inbound connection budget is incomplete.
 - No live WebRTC/TURN 100-client load test or concurrent file-transfer load test.
 - No public-launch legal/privacy/abuse docs, packaging, code signing, TLS

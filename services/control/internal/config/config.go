@@ -11,44 +11,60 @@ import (
 )
 
 type Config struct {
-	DatabaseURL     string
-	HTTPAddr        string
-	AdminAddr       string
-	AdminToken      string
-	ServiceToken    string
-	AdminKey        string
-	SigningKeyFile  string
-	RecoveryPepper  string
-	AccessTTL       time.Duration
-	RefreshTTL      time.Duration
-	DeviceCertTTL   time.Duration
-	RegisterPerHour int
-	LoginPerHour    int
-	RoomHostEnter   int
-	RoomHostLeave   int
-	RoomHistoryDays int
-	RoomHistoryMax  int
+	DatabaseURL              string
+	HTTPAddr                 string
+	AdminAddr                string
+	AdminToken               string
+	ServiceToken             string
+	AdminKey                 string
+	SigningKeyFile           string
+	RecoveryPepper           string
+	AccessTTL                time.Duration
+	RefreshTTL               time.Duration
+	DeviceCertTTL            time.Duration
+	RegistrationMode         string
+	RegisterPerHour          int
+	RegisterPerIPPerDay      int
+	RegisterChallengePerHour int
+	RegisterPowDifficulty    int
+	RegisterChallengeTTL     time.Duration
+	LoginPerHour             int
+	LoginPerHandlePerHour    int
+	RoomHostEnter            int
+	RoomHostLeave            int
+	RoomMessagePerMinute     int
+	RoomMaxMembers           int
+	RoomConnsPerIP           int
+	RoomConnsPerAccount      int
 }
 
 func Load() (Config, error) {
 	cfg := Config{
-		DatabaseURL:     os.Getenv("DATABASE_URL"),
-		HTTPAddr:        env("HTTP_ADDR", "127.0.0.1:8080"),
-		AdminAddr:       env("ADMIN_ADDR", "127.0.0.1:8081"),
-		AdminToken:      os.Getenv("ADMIN_TOKEN"),
-		ServiceToken:    env("SERVICE_TOKEN", os.Getenv("ADMIN_TOKEN")),
-		AdminKey:        strings.ToLower(strings.TrimSpace(os.Getenv("ADMIN_KEY"))),
-		SigningKeyFile:  env("SIGNING_KEY_FILE", "./data/account_signing.key"),
-		RecoveryPepper:  os.Getenv("RECOVERY_PEPPER"),
-		AccessTTL:       durationEnv("ACCESS_TTL", 15*time.Minute),
-		RefreshTTL:      durationEnv("REFRESH_TTL", 30*24*time.Hour),
-		DeviceCertTTL:   durationEnv("DEVICE_CERT_TTL", 7*24*time.Hour),
-		RegisterPerHour: intEnv("REGISTER_PER_HOUR", 20),
-		LoginPerHour:    intEnv("LOGIN_PER_HOUR", 120),
-		RoomHostEnter:   intEnv("ROOM_HOST_ENTER", 30),
-		RoomHostLeave:   nonNegativeIntEnv("ROOM_HOST_LEAVE", 24),
-		RoomHistoryDays: intEnv("ROOM_HISTORY_DAYS", 7),
-		RoomHistoryMax:  intEnv("ROOM_HISTORY_MAX", 1000),
+		DatabaseURL:              os.Getenv("DATABASE_URL"),
+		HTTPAddr:                 env("HTTP_ADDR", "127.0.0.1:8080"),
+		AdminAddr:                env("ADMIN_ADDR", "127.0.0.1:8081"),
+		AdminToken:               os.Getenv("ADMIN_TOKEN"),
+		ServiceToken:             env("SERVICE_TOKEN", os.Getenv("ADMIN_TOKEN")),
+		AdminKey:                 strings.ToLower(strings.TrimSpace(os.Getenv("ADMIN_KEY"))),
+		SigningKeyFile:           env("SIGNING_KEY_FILE", "./data/account_signing.key"),
+		RecoveryPepper:           os.Getenv("RECOVERY_PEPPER"),
+		AccessTTL:                durationEnv("ACCESS_TTL", 15*time.Minute),
+		RefreshTTL:               durationEnv("REFRESH_TTL", 30*24*time.Hour),
+		DeviceCertTTL:            durationEnv("DEVICE_CERT_TTL", 7*24*time.Hour),
+		RegistrationMode:         strings.ToLower(env("REGISTRATION_MODE", "open")),
+		RegisterPerHour:          intEnv("REGISTER_PER_HOUR", 5),
+		RegisterPerIPPerDay:      intEnv("REGISTER_PER_IP_PER_DAY", 20),
+		RegisterChallengePerHour: intEnv("REGISTER_CHALLENGE_PER_HOUR", 30),
+		RegisterPowDifficulty:    intEnv("REGISTER_POW_DIFFICULTY", 20),
+		RegisterChallengeTTL:     durationEnv("REGISTER_CHALLENGE_TTL", 10*time.Minute),
+		LoginPerHour:             intEnv("LOGIN_PER_HOUR", 120),
+		LoginPerHandlePerHour:    intEnv("LOGIN_PER_HANDLE_PER_HOUR", 20),
+		RoomHostEnter:            intEnv("ROOM_HOST_ENTER", 30),
+		RoomHostLeave:            nonNegativeIntEnv("ROOM_HOST_LEAVE", 24),
+		RoomMessagePerMinute:     intEnv("ROOM_MESSAGE_PER_MINUTE", 30),
+		RoomMaxMembers:           intEnv("ROOM_MAX_MEMBERS", 500),
+		RoomConnsPerIP:           intEnv("ROOM_CONNS_PER_IP", 20),
+		RoomConnsPerAccount:      intEnv("ROOM_CONNS_PER_ACCOUNT", 3),
 	}
 	if cfg.DatabaseURL == "" {
 		return Config{}, fmt.Errorf("DATABASE_URL is required")
@@ -68,11 +84,19 @@ func Load() (Config, error) {
 	if cfg.AccessTTL <= 0 || cfg.RefreshTTL <= 0 || cfg.DeviceCertTTL <= 0 {
 		return Config{}, fmt.Errorf("token and certificate TTLs must be positive")
 	}
+	switch cfg.RegistrationMode {
+	case "open", "closed":
+	default:
+		return Config{}, fmt.Errorf("REGISTRATION_MODE must be open or closed")
+	}
+	if cfg.RegisterPowDifficulty < 12 || cfg.RegisterPowDifficulty > 28 {
+		return Config{}, fmt.Errorf("REGISTER_POW_DIFFICULTY must be between 12 and 28")
+	}
+	if cfg.RegisterChallengeTTL <= 0 {
+		return Config{}, fmt.Errorf("REGISTER_CHALLENGE_TTL must be positive")
+	}
 	if cfg.RoomHostLeave >= cfg.RoomHostEnter {
 		return Config{}, fmt.Errorf("ROOM_HOST_LEAVE must be below ROOM_HOST_ENTER")
-	}
-	if cfg.RoomHistoryDays <= 0 || cfg.RoomHistoryMax <= 0 {
-		return Config{}, fmt.Errorf("room history limits must be positive")
 	}
 	return cfg, nil
 }

@@ -4,9 +4,11 @@
 #include <nlohmann/json.hpp>
 
 #include <curl/curl.h>
+#include <sodium.h>
 
 #include <cstdio>
 #include <filesystem>
+#include <stdexcept>
 #include <fstream>
 #include <sstream>
 
@@ -34,6 +36,39 @@ std::string errorFromJson(const std::string& response, long status) {
     } catch (...) {
     }
     return "account server returned HTTP " + std::to_string(status);
+}
+
+int leadingZeroBits(const unsigned char* data, size_t n) {
+    int total = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (data[i] == 0) {
+            total += 8;
+            continue;
+        }
+        unsigned char v = data[i];
+        while ((v & 0x80) == 0) {
+            ++total;
+            v <<= 1;
+        }
+        break;
+    }
+    return total;
+}
+
+uint64_t solveRegistrationProof(const std::vector<uint8_t>& challenge, int difficulty) {
+    if (difficulty <= 0) return 0;
+    crypto_hash_sha256_state state;
+    unsigned char hash[crypto_hash_sha256_BYTES];
+    for (uint64_t nonce = 0;; ++nonce) {
+        unsigned char nonceBytes[8];
+        for (int i = 0; i < 8; ++i)
+            nonceBytes[i] = static_cast<unsigned char>((nonce >> (56 - i * 8)) & 0xff);
+        crypto_hash_sha256_init(&state);
+        crypto_hash_sha256_update(&state, challenge.data(), challenge.size());
+        crypto_hash_sha256_update(&state, nonceBytes, sizeof nonceBytes);
+        crypto_hash_sha256_final(&state, hash);
+        if (leadingZeroBits(hash, sizeof hash) >= difficulty) return nonce;
+    }
 }
 
 } // namespace
@@ -202,6 +237,11 @@ void AccountClient::clearSession() {
     fs::remove(sessionPath(), ec);
 }
 
+bool AccountClient::hasStoredSession() const {
+    std::error_code ec;
+    return fs::exists(sessionPath(), ec);
+}
+
 bool AccountClient::loadSession(std::string& err) {
     err.clear();
     std::ifstream in(sessionPath());
@@ -240,13 +280,34 @@ bool AccountClient::refreshSession(std::string& err) {
 
 bool AccountClient::registerAccount(const std::string& handle, const std::string& password,
                                     const Identity& identity, std::string& err) {
+    std::string response;
+    if (!request("POST", "/v2/accounts/register/challenge", "{}", response, false, err))
+        return false;
+    std::string challengeId;
+    std::vector<uint8_t> challenge;
+    int difficulty = 0;
+    try {
+        auto j = json::parse(response);
+        challengeId = j.value("challenge_id", "");
+        difficulty = j.value("difficulty", 0);
+        auto challengeHex = j.value("challenge", "");
+        if (challengeId.empty() || difficulty <= 0 || difficulty > 28 ||
+            challengeHex.empty())
+            throw std::runtime_error("incomplete proof-of-work challenge");
+        challenge = hexDecode(challengeHex);
+    } catch (const std::exception& e) {
+        err = std::string("invalid registration challenge: ") + e.what();
+        return false;
+    }
+    uint64_t nonce = solveRegistrationProof(challenge, difficulty);
     json body = {
         {"handle", handle},
         {"password", password},
         {"device_public_key", identity.idHex()},
         {"device_name", "desktop"},
+        {"challenge_id", challengeId},
+        {"nonce", nonce},
     };
-    std::string response;
     if (!request("POST", "/v2/accounts/register", body.dump(), response, false, err))
         return false;
     if (!applyAuthJson(response, err)) return false;

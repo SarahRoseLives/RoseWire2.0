@@ -89,11 +89,14 @@ There is no recovery without a code. This is the tradeoff for no email.
 
 ### Open signup
 
-Registration is open, but this does not mean unlimited resource use:
+Registration supports `open` and `closed` modes:
 
-- Per-IP and per-handle rate limits on registration, login, and recovery.
+- The default open mode requires a server-issued proof-of-work challenge.
+- `closed` is an operator kill switch.
+- Per-IP, per-handle, and accounts-per-IP-per-day limits apply.
 - Account age/trust level is stored for future room-creation quotas.
-- CAPTCHA/proof-of-work is still required before broad public exposure.
+- ASN-level controls, reports, and broader abuse tooling are still required
+  before broad public exposure.
 
 ### Direct P2P account binding
 
@@ -212,8 +215,9 @@ GET  /v2/admin/audit
   code.
 - A stolen device key plus password can authenticate; device revocation is a
   future endpoint.
-- Open signup without email remains susceptible to Sybil and ban evasion. Rate
-  limits, trust levels, and room-creation quotas are required before public use.
+- Open signup without email remains susceptible to Sybil and ban evasion.
+  Proof-of-work and basic quotas are implemented; ASN-level controls, stronger
+  trust levels, and room-creation quotas are still required before public use.
 - Bans stop access to operator infrastructure. They cannot stop two peers who
   already know each other from communicating directly.
 - The bootstrap checks bans every 60 seconds; direct P2P links established before

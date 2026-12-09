@@ -40,7 +40,8 @@ func New(cfg config.Config, st *store.Store, manager *auth.Manager) *Server {
 		store:   st,
 		auth:    manager,
 		limiter: newLimiter(),
-		hub:     hub.New(st, manager, cfg.RoomHostEnter, cfg.RoomHostLeave, cfg.RoomHistoryDays, cfg.RoomHistoryMax),
+		hub: hub.New(st, manager, cfg.RoomHostEnter, cfg.RoomHostLeave,
+			cfg.RoomMessagePerMinute, cfg.RoomMaxMembers, cfg.RoomConnsPerIP, cfg.RoomConnsPerAccount),
 	}
 }
 
@@ -48,6 +49,7 @@ func (s *Server) PublicHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.health)
 	mux.HandleFunc("GET /v2/server", s.serverInfo)
+	mux.HandleFunc("POST /v2/accounts/register/challenge", s.registrationChallenge)
 	mux.HandleFunc("POST /v2/accounts/register", s.register)
 	mux.HandleFunc("POST /v2/accounts/login/start", s.loginStart)
 	mux.HandleFunc("POST /v2/accounts/login/finish", s.loginFinish)
@@ -95,9 +97,11 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) serverInfo(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"protocol":      2,
-		"signing_key":   s.auth.PublicKeyHex(),
-		"recovery_auth": "codes",
+		"protocol":          2,
+		"signing_key":       s.auth.PublicKeyHex(),
+		"recovery_auth":     "codes",
+		"registration_mode": s.cfg.RegistrationMode,
+		"registration_pow":  s.cfg.RegisterPowDifficulty,
 	})
 }
 
@@ -128,21 +132,102 @@ type authResponse struct {
 	RecoveryCodes    []string        `json:"recovery_codes,omitempty"`
 }
 
+type registerChallengeResponse struct {
+	ChallengeID string    `json:"challenge_id"`
+	Challenge   string    `json:"challenge"`
+	Difficulty  int       `json:"difficulty"`
+	ExpiresAt   time.Time `json:"expires_at"`
+}
+
+func (s *Server) registrationChallenge(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.RegistrationMode == "closed" {
+		writeError(w, http.StatusForbidden, "registration_closed", "registration is closed")
+		return
+	}
+	ip := clientIP(r)
+	if !s.limiter.Allow("register-challenge:"+ip, s.cfg.RegisterChallengePerHour, time.Hour) {
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "too many registration challenge requests")
+		return
+	}
+	challenge, err := auth.NewChallenge()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "could not create challenge")
+		return
+	}
+	challengeID := uuid.New()
+	expires := time.Now().Add(s.cfg.RegisterChallengeTTL)
+	err = s.store.CreateRegistrationChallenge(r.Context(), store.RegistrationChallenge{
+		ID: challengeID, Challenge: challenge, Difficulty: s.cfg.RegisterPowDifficulty,
+		ClientIP: ip, ExpiresAt: expires,
+	})
+	if err != nil {
+		log.Printf("registration challenge: %v", err)
+		writeError(w, http.StatusInternalServerError, "internal", "could not create challenge")
+		return
+	}
+	_ = s.store.PruneRegistrationChallenges(r.Context(), time.Now().Add(-24*time.Hour))
+	writeJSON(w, http.StatusOK, registerChallengeResponse{
+		ChallengeID: challengeID.String(),
+		Challenge:   hex.EncodeToString(challenge),
+		Difficulty:  s.cfg.RegisterPowDifficulty,
+		ExpiresAt:   expires,
+	})
+}
+
 type registerRequest struct {
 	Handle          string `json:"handle"`
 	Password        string `json:"password"`
 	DevicePublicKey string `json:"device_public_key"`
 	DeviceName      string `json:"device_name"`
+	ChallengeID     string `json:"challenge_id"`
+	Nonce           uint64 `json:"nonce"`
 }
 
 func (s *Server) register(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.RegistrationMode == "closed" {
+		writeError(w, http.StatusForbidden, "registration_closed", "registration is closed")
+		return
+	}
 	ip := clientIP(r)
 	if !s.limiter.Allow("register:"+ip, s.cfg.RegisterPerHour, time.Hour) {
 		writeError(w, http.StatusTooManyRequests, "rate_limited", "too many registration attempts")
 		return
 	}
+	if !s.limiter.Allow("register-day:"+ip, s.cfg.RegisterPerIPPerDay, 24*time.Hour) {
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "too many accounts from this network address today")
+		return
+	}
+	count, err := s.store.CountAccountsFromIP(r.Context(), ip, time.Now().Add(-24*time.Hour))
+	if err != nil {
+		log.Printf("count registrations from IP: %v", err)
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "could not check registration limits")
+		return
+	}
+	if count >= s.cfg.RegisterPerIPPerDay {
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "too many accounts from this network address today")
+		return
+	}
 	var req registerRequest
 	if !decodeJSON(w, r, &req) {
+		return
+	}
+	challengeID, err := uuid.Parse(req.ChallengeID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_challenge", "invalid registration challenge")
+		return
+	}
+	challenge, err := s.store.ConsumeRegistrationChallenge(r.Context(), challengeID)
+	if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrExpired) || errors.Is(err, store.ErrAlreadyUsed) {
+		writeError(w, http.StatusUnauthorized, "invalid_challenge", "registration challenge is invalid or expired")
+		return
+	}
+	if err != nil {
+		log.Printf("consume registration challenge: %v", err)
+		writeError(w, http.StatusInternalServerError, "internal", "could not verify registration challenge")
+		return
+	}
+	if challenge.ClientIP != ip || !verifyProof(challenge.Challenge, req.Nonce, challenge.Difficulty) {
+		writeError(w, http.StatusBadRequest, "invalid_proof", "registration proof is invalid")
 		return
 	}
 	handle := strings.TrimSpace(req.Handle)
@@ -263,7 +348,7 @@ func (s *Server) loginStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	handleKey := auth.NormalizeHandle(req.Handle)
-	if !s.limiter.Allow("login-handle:"+handleKey, 20, time.Hour) {
+	if !s.limiter.Allow("login-handle:"+handleKey, s.cfg.LoginPerHandlePerHour, time.Hour) {
 		writeError(w, http.StatusTooManyRequests, "rate_limited", "too many login attempts for this handle")
 		return
 	}
@@ -1226,6 +1311,13 @@ func (l *limiter) Allow(key string, max int, window time.Duration) bool {
 	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if len(l.buckets) > 10000 {
+		for k, b := range l.buckets {
+			if now.After(b.reset) {
+				delete(l.buckets, k)
+			}
+		}
+	}
 	b, ok := l.buckets[key]
 	if !ok || now.After(b.reset) {
 		l.buckets[key] = &bucket{count: 1, reset: now.Add(window)}

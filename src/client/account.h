@@ -54,6 +54,7 @@ public:
     // Attempts to restore a session from account.json and refresh it.
     bool loadSession(std::string& err);
     bool hasSession() const { return haveSession_; }
+    bool hasStoredSession() const;
     const AccountInfo& info() const { return info_; }
     const std::string& serverUrl() const { return serverUrl_; }
 

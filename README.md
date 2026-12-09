@@ -13,10 +13,12 @@ servers, testing, and NAT/load experiments.
 > login, recovery codes, sessions, bans, account-bound bootstrap/P2P admission,
 > and key-identified in-client admin. Account-bound public channels
 > automatically promote to hosted WebSocket rooms above 30 active users and
-> return to P2P below 24. Durable room membership/roles and Room Owner controls
-> are in the C++ client. Channels and mesh are otherwise still v1. Private
-> hosted rooms, file-transfer load, and public-launch abuse controls are
-> unfinished. Do not treat this as public-launch ready.
+> return to P2P below 24. Hosted rooms are live-only: they relay encrypted chat
+> while members are present and do not keep message history. Durable room
+> membership/roles and Room Owner controls are in the C++ client. Registration
+> has proof-of-work, open/closed registration modes, and per-IP/account quotas. Channels and
+> mesh are otherwise still v1. Private hosted rooms, file-transfer load, and
+> broader abuse tooling are unfinished. Do not treat this as public-launch ready.
 
 ![RoseWire](docs/screenshot.png)
 
@@ -34,7 +36,10 @@ servers, testing, and NAT/load experiments.
   server-verified handle. Account-bound clients reject unbound peers.
 - Key-identified network administration: the operator's device key is configured
   on the server, and the client surfaces account/ban/audit controls only for
-  that account. Room-owner moderation will use the same account-role model.
+  that account. Room owners/moderators use the same account-role model.
+- Abuse-resistant registration: server-issued proof-of-work challenge,
+  open/closed registration modes, per-IP and per-handle limits, and an
+  accounts-per-IP daily cap.
 - Ed25519 identities and X25519/XSalsa20-Poly1305 session encryption.
 - WebRTC/ICE direct links, TCP direct links, TURN relay, peer relay, and
   bootstrap relay fallback.
@@ -49,6 +54,7 @@ servers, testing, and NAT/load experiments.
 - Server-authoritative hosted-room promotion for account-bound public channels
   at 30 active users, with versioned room state, membership snapshots, epoch
   key rotation, WebSocket ciphertext fan-out, and visible transition messages.
+  Hosted chat is ephemeral: no message history is stored or replayed.
 - Automatic gossip mesh above 32 online room members: 12 neighbors, fanout 6,
   TTL 8, deduplication, random creator-signed channel keys, bootstrap-assisted
   search, and anti-entropy replay. Mesh remains as P2P fallback where hosted
@@ -116,6 +122,9 @@ Admin...**; other accounts and other devices do not. See
 
 Account registration, login, recovery, and bans are handled by this service.
 There is no email. Recovery codes are shown once and must be saved by the user.
+Registration solves a short server-issued proof-of-work challenge and is subject
+to per-IP, per-handle, and daily account limits. Operators can run with
+`REGISTRATION_MODE=open` or `closed`. `closed` is an operator kill switch. See `services/control/README.md` for all tuning variables.
 
 To make the bootstrap enforce account status, start it with the control service
 token:
@@ -209,8 +218,9 @@ The control service owns the transport mode and publishes `room_state`:
 sequence, current epoch, epoch salt, mode, online count, and the active member
 snapshot. It promotes at 30 active members and demotes at 24. Clients obey the
 server state; they do not independently choose a mode. The channel header shows
-**hosted (N)** and the chat timeline gets promotion/demotion messages. Private
-channels stay P2P.
+**hosted (N)** and the chat timeline gets promotion/demotion messages. Hosted
+chat exists only while members are connected; messages are not persisted or
+replayed to late joiners. Private channels stay P2P.
 
 Legacy/mesh behavior still exists: above 32 online members, non-account or
 fallback rooms switch to gossip mesh. The four most recent active mesh rooms stay
@@ -278,8 +288,8 @@ ROSEWIRE_ACCOUNT_URL=https://rosewire.network ./build/rosewire-hostedroomtest
   behind the same NAT. Channels and mesh still use raw Ed25519 identities.
 - The hosted-room hub sees account/room metadata and encrypted chat payloads,
   not plaintext. It enforces active room membership on hosted messages and
-  rechecks account/device/IP status periodically. Hosted ciphertext history is
-  persisted with a 7-day/1,000-message default retention.
+  rechecks account/device/IP status periodically. Hosted messages are relayed
+  in memory only and are not stored in PostgreSQL.
 - Hosted chat rotates a server-versioned epoch salt. Clients derive the epoch
   key from the channel key and salt; the server never gets the channel key.
   P2P links also receive bootstrap `AccountBan` notices after account rechecks.
@@ -293,12 +303,13 @@ ROSEWIRE_ACCOUNT_URL=https://rosewire.network ./build/rosewire-hostedroomtest
 
 - Windows build/package and code signing are not done.
 - Room-owner moderation is available from the C++ client's Channel Settings for
-  account-bound public rooms. Donation privileges, private hosted rooms, and
-  automated abuse controls are not implemented yet.
-- Hosted room state, sequence, epochs, ciphertext history, durable membership,
-  and room roles are persisted in PostgreSQL. History retention is 7 days or
-  1,000 messages per room by default. Active presence is still connection-based;
-  private hosted rooms are future work.
+  account-bound public rooms. Basic proof-of-work registration and per-IP/room
+  quotas exist; ASN-level controls, reports, and broader automated abuse
+  tooling are not implemented yet.
+- Hosted room state, sequence, and epoch salts are in memory only; rooms
+  disappear when the last member leaves. Durable room membership and roles remain
+  in PostgreSQL. Active presence is connection-based. Hosted chat has no history
+  by design; private hosted rooms are future work.
 - Hosted rooms are public-only; private room membership/key escrow is future
   work. Transition message gaps are still possible during a mode change.
 - Live ban propagation to P2P depends on the 60-second bootstrap recheck; a

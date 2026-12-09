@@ -1,6 +1,6 @@
 # ADR-002: Automatic hosted rooms for large public channels
 
-Status: accepted for the first hosted-room implementation.
+Status: accepted; updated to make hosted chat ephemeral.
 
 ## Context
 
@@ -44,9 +44,10 @@ The hosted hub does not receive plaintext chat.
 - The hub receives and fans out ciphertext only.
 - The hub authenticates the sender's account/device certificate and adds the
   authenticated sender ID and handle to the outer envelope.
-- The hub keeps hosted room state, epoch salts, and ciphertext history in
-  PostgreSQL. It replays up to 1,000 messages from the last 7 days to new
-  connections.
+- Hosted rooms are ephemeral. State, sequence, and epoch salts live in memory
+  only; the hub does not persist or replay chat messages. A room disappears when
+  its last member leaves. Durable channel membership and owner/moderator roles
+  remain in PostgreSQL.
 - No raw room key is sent to the hub. The server publishes a rotating epoch
   salt; clients derive the hosted epoch key from the channel key and salt.
   Server-driven epoch rotation revokes future hosted ciphertext from a removed
@@ -70,14 +71,17 @@ signature.
 
 ## Limitations
 
-- Room state and history are durable in PostgreSQL. A transition still creates a
-  brief message gap for in-flight P2P/hosted messages.
+- Hosted state is ephemeral; a control-service restart creates a new room state,
+  sequence, and epoch. A transition still creates a brief message gap for
+  in-flight P2P/hosted messages.
 - Durable room membership and owner/moderator roles are persisted. Active
   presence is still the set of authenticated control connections. Private
   hosted rooms and content moderation are future work.
+- Hosted chat has no history by design; reconnect or late join does not replay
+  missed messages.
 - Late joiners need to observe the room size before switching to hosted mode.
-- Hosted rooms have no durable search or server-side content moderation because
-  the payload is encrypted.
+- Hosted rooms have no durable search, history, or server-side content
+  moderation because the payload is encrypted.
 - The single-node hub and the current 1 GB test VPS are not a production-scale
   capacity model.
 
