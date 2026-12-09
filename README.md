@@ -352,10 +352,15 @@ pg_restore --list /var/backups/rosewire/rosewire-control-<timestamp>.dump
 ```
 
 Install the unit files from `deploy/systemd/` on the host and enable
-`rosewire-backup.timer`. TURN uses a shared REST secret (`TURN_SECRET`) between
-coturn and the control service; clients fetch per-account, time-limited
-credentials through `/v2/turn-credentials`. Backups and TURN credentials must
-not be committed to the repository.
+`rosewire-backup.timer`. `rosewire-health.timer` runs
+`scripts/health-rosewire.sh` every five minutes and checks control health,
+required systemd units, backup freshness, and root disk usage.
+
+The loopback admin listener exposes Prometheus-style `/metrics` (admin token
+required) with process uptime and account counts. TURN uses a shared REST secret
+(`TURN_SECRET`) between coturn and the control service; clients fetch
+per-account, time-limited credentials through `/v2/turn-credentials`. Backups
+and TURN credentials must not be committed to the repository.
 
 ## Security model, briefly
 

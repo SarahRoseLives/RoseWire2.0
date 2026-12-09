@@ -32,6 +32,7 @@ type Server struct {
 	auth    *auth.Manager
 	limiter *limiter
 	hub     *hub.Server
+	started time.Time
 }
 
 func New(cfg config.Config, st *store.Store, manager *auth.Manager) *Server {
@@ -42,6 +43,7 @@ func New(cfg config.Config, st *store.Store, manager *auth.Manager) *Server {
 		limiter: newLimiter(),
 		hub: hub.New(st, manager, cfg.RoomHostEnter, cfg.RoomHostLeave,
 			cfg.RoomMessagePerMinute, cfg.RoomMaxMembers, cfg.RoomConnsPerIP, cfg.RoomConnsPerAccount),
+		started: time.Now(),
 	}
 }
 
@@ -77,6 +79,7 @@ func (s *Server) AdminHandler() http.Handler {
 	mux.HandleFunc("POST /v2/admin/accounts/unban", s.adminUnban)
 	mux.HandleFunc("GET /v2/admin/accounts", s.adminAccounts)
 	mux.HandleFunc("GET /v2/admin/audit", s.adminAudit)
+	mux.HandleFunc("GET /metrics", s.metrics)
 	return withHeaders(s.adminAuth(mux))
 }
 
@@ -86,6 +89,26 @@ func withHeaders(next http.Handler) http.Handler {
 		w.Header().Set("Cache-Control", "no-store")
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
+	stats, err := s.store.Stats(r.Context())
+	if err != nil {
+		http.Error(w, "database unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
+	fmt.Fprintf(w, "# HELP rosewire_up Control service process is running.\n")
+	fmt.Fprintf(w, "# TYPE rosewire_up gauge\nrosewire_up 1\n")
+	fmt.Fprintf(w, "# HELP rosewire_uptime_seconds Control service uptime.\n")
+	fmt.Fprintf(w, "# TYPE rosewire_uptime_seconds gauge\nrosewire_uptime_seconds %.0f\n",
+		time.Since(s.started).Seconds())
+	fmt.Fprintf(w, "# HELP rosewire_accounts_total Accounts in the database.\n")
+	fmt.Fprintf(w, "# TYPE rosewire_accounts_total gauge\nrosewire_accounts_total %d\n", stats.Total)
+	fmt.Fprintf(w, "# HELP rosewire_accounts_active Active accounts.\n")
+	fmt.Fprintf(w, "# TYPE rosewire_accounts_active gauge\nrosewire_accounts_active %d\n", stats.Active)
+	fmt.Fprintf(w, "# HELP rosewire_accounts_banned Banned accounts.\n")
+	fmt.Fprintf(w, "# TYPE rosewire_accounts_banned gauge\nrosewire_accounts_banned %d\n", stats.Banned)
 }
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {

@@ -209,9 +209,13 @@ hashes, and accepts `--transport tcp|webrtc|turn`.
 - **Mesh search**: encrypted query → bootstrap fan-out → encrypted results.
 - **Anti-entropy**: recent-message digests every five seconds; missing messages
   are replayed by ID. Not yet tested under real packet loss.
-- **Backups**: `scripts/backup-rosewire.sh` writes compressed `pg_dump` files
-  under `/var/backups/rosewire`; `deploy/systemd/rosewire-backup.timer` runs it
-  nightly. Keep backups out of the repository.
+- **Backups and health**: `scripts/backup-rosewire.sh` writes compressed
+  `pg_dump` files under `/var/backups/rosewire`;
+  `deploy/systemd/rosewire-backup.timer` runs it nightly.
+  `deploy/systemd/rosewire-health.timer` runs `scripts/health-rosewire.sh`
+  every five minutes. The loopback admin listener exposes `/metrics` with
+  uptime and account counts. Keep backups and credentials out of the
+  repository.
 - **TURN**: production clients fetch time-limited credentials from
   `GET /v2/turn-credentials`; the control service derives them from
   `TURN_URL`/`TURN_SECRET` with coturn's HMAC-SHA1 REST scheme. Manual
