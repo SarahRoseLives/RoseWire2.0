@@ -56,7 +56,8 @@ struct AuditEntry {
 
 class AccountClient {
 public:
-    AccountClient(std::string serverUrl, std::string configDir);
+    AccountClient(std::string serverUrl, std::string configDir,
+                  std::string caBundle = {});
 
     // Attempts to restore a session from account.json and refresh it.
     bool loadSession(std::string& err);
@@ -106,6 +107,7 @@ private:
 
     std::string serverUrl_;
     std::string configDir_;
+    std::string caBundle_;
     std::string accessToken_;
     std::string refreshToken_;
     std::string pendingChallengeId_;

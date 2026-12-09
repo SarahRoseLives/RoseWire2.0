@@ -121,7 +121,7 @@ int main(int argc, char** argv) {
     if (bpid == 0) {
         execl(bootstrapBin.c_str(), "rosewire-bootstrap", "--port",
               std::to_string(port).c_str(), "--data-dir", bootData.c_str(), "--quiet",
-              (char*)nullptr);
+              "--max-per-ip", "1000", "--conns-per-minute", "100000", (char*)nullptr);
         _exit(127);
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(400));

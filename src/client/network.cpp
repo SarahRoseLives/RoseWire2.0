@@ -1,5 +1,6 @@
 #include "client/network.h"
 #include "client/hosted_room.h"
+#include "client/ca_bundle.h"
 #include "core/net.h"
 #include "core/util.h"
 
@@ -17,13 +18,22 @@
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <wincrypt.h>
+#else
 #include <arpa/inet.h>
-#include <csignal>
-#include <fcntl.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
+#endif
+
+#ifndef _WIN32
+#include <csignal>
+#include <fcntl.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -106,7 +116,9 @@ NetworkClient::Conn::~Conn() {
 bool NetworkClient::start(const ClientConfig& cfg, const Identity& identity, std::string& err) {
     // A peer/bootstrap restart can make an in-flight write hit a closed socket.
     // Never let SIGPIPE terminate the desktop client.
+#ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);
+#endif
     cryptoInit();
     initWebRtc();
     cfg_ = cfg;
@@ -118,6 +130,26 @@ bool NetworkClient::start(const ClientConfig& cfg, const Identity& identity, std
         }
         SSL_CTX_set_min_proto_version(tlsCtx_, TLS1_2_VERSION);
         SSL_CTX_set_verify(tlsCtx_, SSL_VERIFY_PEER, nullptr);
+        static const unsigned char bootstrapAlpn[] = {
+            18, 'r','o','s','e','w','i','r','e','-','b','o','o','t','s','t','r','a','p'
+        };
+        SSL_CTX_set_alpn_protos(tlsCtx_, bootstrapAlpn, sizeof bootstrapAlpn);
+#ifdef _WIN32
+        // OpenSSL on Windows does not read the Windows root store through its
+        // default verify paths. Import the machine/user root certificates.
+        if (HCERTSTORE store = CertOpenSystemStoreW(0, L"ROOT")) {
+            X509_STORE* xs = SSL_CTX_get_cert_store(tlsCtx_);
+            PCCERT_CONTEXT cert = nullptr;
+            while ((cert = CertEnumCertificatesInStore(store, cert)) != nullptr) {
+                const unsigned char* p = cert->pbCertEncoded;
+                if (X509* x = d2i_X509(nullptr, &p, cert->cbCertEncoded)) {
+                    X509_STORE_add_cert(xs, x);
+                    X509_free(x);
+                }
+            }
+            CertCloseStore(store, 0);
+        }
+#endif
         if (!cfg_.bootstrapTlsCa.empty()) {
             if (SSL_CTX_load_verify_locations(tlsCtx_, cfg_.bootstrapTlsCa.c_str(), nullptr) != 1) {
                 err = "could not load bootstrap TLS CA";
@@ -126,7 +158,20 @@ bool NetworkClient::start(const ClientConfig& cfg, const Identity& identity, std
                 return false;
             }
         } else {
+#ifdef _WIN32
+            BIO* bio = BIO_new_mem_buf(embeddedCaBundlePem(), -1);
+            if (bio) {
+                X509_STORE* store = SSL_CTX_get_cert_store(tlsCtx_);
+                X509* cert = nullptr;
+                while ((cert = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr)) != nullptr) {
+                    X509_STORE_add_cert(store, cert);
+                    X509_free(cert);
+                }
+                BIO_free(bio);
+            }
+#else
             SSL_CTX_set_default_verify_paths(tlsCtx_);
+#endif
         }
     }
 
@@ -198,17 +243,12 @@ bool NetworkClient::start(const ClientConfig& cfg, const Identity& identity, std
     cfg_.listenPort = actualPort;
     state_.listenPort = actualPort;
 
-    int p[2];
-    if (pipe(p) != 0) {
-        err = "failed to create wake pipe";
-        close(listenFd_);
+    if (createWakePair(wakePipe_) != 0) {
+        err = "failed to create wake pair";
+        closeSocket(listenFd_);
         listenFd_ = -1;
         return false;
     }
-    wakePipe_[0] = p[0];
-    wakePipe_[1] = p[1];
-    setNonBlocking(wakePipe_[0]);
-    setNonBlocking(wakePipe_[1]);
 
     running_.store(true);
     thread_ = std::thread([this] {
@@ -227,10 +267,7 @@ bool NetworkClient::start(const ClientConfig& cfg, const Identity& identity, std
 
 void NetworkClient::stop() {
     bool wasRunning = running_.exchange(false);
-    if (wasRunning && wakePipe_[1] >= 0) {
-        char b = 1;
-        (void)!write(wakePipe_[1], &b, 1);
-    }
+    if (wasRunning && wakePipe_[1] >= 0) wakeSignal(wakePipe_[1]);
     if (thread_.joinable()) thread_.join();
     for (auto& [id, room] : hostedRooms_) if (room) room->stop();
     hostedRooms_.clear();
@@ -238,10 +275,8 @@ void NetworkClient::stop() {
         SSL_CTX_free(tlsCtx_);
         tlsCtx_ = nullptr;
     }
-    if (wakePipe_[0] >= 0) close(wakePipe_[0]);
-    if (wakePipe_[1] >= 0) close(wakePipe_[1]);
-    wakePipe_[0] = wakePipe_[1] = -1;
-    if (listenFd_ >= 0) close(listenFd_);
+    closeWakePair(wakePipe_);
+    if (listenFd_ >= 0) closeSocket(listenFd_);
     listenFd_ = -1;
 }
 
@@ -258,7 +293,7 @@ void NetworkClient::createChannel(const std::string& name, const std::string& to
     c.b = topic;
     c.flag = isPrivate;
     commands_.push_back(std::move(c));
-    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+    wakeSignal(wakePipe_[1]);
 }
 void NetworkClient::joinPublicChannel(const std::string& channelIdHex) {
     std::lock_guard<std::mutex> lk(cmdMu_);
@@ -266,7 +301,7 @@ void NetworkClient::joinPublicChannel(const std::string& channelIdHex) {
     c.type = Command::JoinPublic;
     c.a = channelIdHex;
     commands_.push_back(std::move(c));
-    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+    wakeSignal(wakePipe_[1]);
 }
 void NetworkClient::leaveChannel(const std::string& channelIdHex) {
     std::lock_guard<std::mutex> lk(cmdMu_);
@@ -274,7 +309,7 @@ void NetworkClient::leaveChannel(const std::string& channelIdHex) {
     c.type = Command::LeaveChannel;
     c.a = channelIdHex;
     commands_.push_back(std::move(c));
-    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+    wakeSignal(wakePipe_[1]);
 }
 void NetworkClient::activateChannel(const std::string& channelIdHex) {
     std::lock_guard<std::mutex> lk(cmdMu_);
@@ -282,7 +317,7 @@ void NetworkClient::activateChannel(const std::string& channelIdHex) {
     c.type = Command::ActivateChannel;
     c.a = channelIdHex;
     commands_.push_back(std::move(c));
-    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+    wakeSignal(wakePipe_[1]);
 }
 
 void NetworkClient::sendDirectMessage(const std::string& peerIdHex, const std::string& text) {
@@ -292,7 +327,7 @@ void NetworkClient::sendDirectMessage(const std::string& peerIdHex, const std::s
     c.a = peerIdHex;
     c.b = text;
     commands_.push_back(std::move(c));
-    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+    wakeSignal(wakePipe_[1]);
 }
 
 void NetworkClient::sendChannelChat(const std::string& channelIdHex, const std::string& text,
@@ -309,7 +344,7 @@ void NetworkClient::sendChannelChat(const std::string& channelIdHex, const std::
     c.e = fileOwnerId;
     c.f = fileOwnerName;
     commands_.push_back(std::move(c));
-    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+    wakeSignal(wakePipe_[1]);
 }
 void NetworkClient::inviteToChannel(const std::string& channelIdHex, const std::string& peerIdHex) {
     std::lock_guard<std::mutex> lk(cmdMu_);
@@ -318,7 +353,7 @@ void NetworkClient::inviteToChannel(const std::string& channelIdHex, const std::
     c.a = channelIdHex;
     c.b = peerIdHex;
     commands_.push_back(std::move(c));
-    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+    wakeSignal(wakePipe_[1]);
 }
 void NetworkClient::removeChannelMember(const std::string& channelIdHex,
                                         const std::string& peerIdHex) {
@@ -328,7 +363,7 @@ void NetworkClient::removeChannelMember(const std::string& channelIdHex,
     c.a = channelIdHex;
     c.b = peerIdHex;
     commands_.push_back(std::move(c));
-    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+    wakeSignal(wakePipe_[1]);
 }
 void NetworkClient::rotateChannelKey(const std::string& channelIdHex) {
     std::lock_guard<std::mutex> lk(cmdMu_);
@@ -336,7 +371,7 @@ void NetworkClient::rotateChannelKey(const std::string& channelIdHex) {
     c.type = Command::RotateChannelKey;
     c.a = channelIdHex;
     commands_.push_back(std::move(c));
-    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+    wakeSignal(wakePipe_[1]);
 }
 void NetworkClient::generateInviteCode(const std::string& channelIdHex) {
     std::lock_guard<std::mutex> lk(cmdMu_);
@@ -344,7 +379,7 @@ void NetworkClient::generateInviteCode(const std::string& channelIdHex) {
     c.type = Command::GenerateInvite;
     c.a = channelIdHex;
     commands_.push_back(std::move(c));
-    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+    wakeSignal(wakePipe_[1]);
 }
 void NetworkClient::importInviteCode(const std::string& code) {
     std::lock_guard<std::mutex> lk(cmdMu_);
@@ -352,7 +387,7 @@ void NetworkClient::importInviteCode(const std::string& code) {
     c.type = Command::ImportInvite;
     c.a = code;
     commands_.push_back(std::move(c));
-    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+    wakeSignal(wakePipe_[1]);
 }
 void NetworkClient::approveJoin(const std::string& channelIdHex,
                                 const std::string& requesterIdHex) {
@@ -362,7 +397,7 @@ void NetworkClient::approveJoin(const std::string& channelIdHex,
     c.a = channelIdHex;
     c.b = requesterIdHex;
     commands_.push_back(std::move(c));
-    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+    wakeSignal(wakePipe_[1]);
 }
 void NetworkClient::rejectJoin(const std::string& channelIdHex,
                                const std::string& requesterIdHex) {
@@ -372,14 +407,14 @@ void NetworkClient::rejectJoin(const std::string& channelIdHex,
     c.a = channelIdHex;
     c.b = requesterIdHex;
     commands_.push_back(std::move(c));
-    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+    wakeSignal(wakePipe_[1]);
 }
 void NetworkClient::requestChannelDirectory() {
     std::lock_guard<std::mutex> lk(cmdMu_);
     Command c;
     c.type = Command::Directory;
     commands_.push_back(std::move(c));
-    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+    wakeSignal(wakePipe_[1]);
 }
 
 void NetworkClient::requestFile(const std::string& peerId, const std::string& fileIdHex) {
@@ -389,7 +424,7 @@ void NetworkClient::requestFile(const std::string& peerId, const std::string& fi
     c.a = peerId;
     c.b = fileIdHex;
     commands_.push_back(std::move(c));
-    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+    wakeSignal(wakePipe_[1]);
 }
 
 void NetworkClient::requestChannelFile(const std::string& peerId,
@@ -402,7 +437,7 @@ void NetworkClient::requestChannelFile(const std::string& peerId,
     c.b = channelIdHex;
     c.c = fileIdHex;
     commands_.push_back(std::move(c));
-    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+    wakeSignal(wakePipe_[1]);
 }
 
 void NetworkClient::requestChannelFiles(const std::string& channelIdHex) {
@@ -411,7 +446,7 @@ void NetworkClient::requestChannelFiles(const std::string& channelIdHex) {
     c.type = Command::RequestChannelFiles;
     c.a = channelIdHex;
     commands_.push_back(std::move(c));
-    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+    wakeSignal(wakePipe_[1]);
 }
 
 void NetworkClient::searchChannelFiles(const std::string& channelIdHex,
@@ -422,7 +457,7 @@ void NetworkClient::searchChannelFiles(const std::string& channelIdHex,
     c.a = channelIdHex;
     c.b = query.substr(0, 128);
     commands_.push_back(std::move(c));
-    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+    wakeSignal(wakePipe_[1]);
 }
 
 void NetworkClient::requestMeshPeers(const std::string& channelIdHex) {
@@ -443,7 +478,7 @@ void NetworkClient::setChannelShare(const std::string& channelIdHex,
     c.a = channelIdHex;
     c.b = root;
     commands_.push_back(std::move(c));
-    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+    wakeSignal(wakePipe_[1]);
 }
 
 void NetworkClient::rescanChannelShare(const std::string& channelIdHex) {
@@ -452,7 +487,7 @@ void NetworkClient::rescanChannelShare(const std::string& channelIdHex) {
     c.type = Command::RescanChannelShare;
     c.a = channelIdHex;
     commands_.push_back(std::move(c));
-    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+    wakeSignal(wakePipe_[1]);
 }
 
 void NetworkClient::setNickname(const std::string& nickname) {
@@ -461,7 +496,7 @@ void NetworkClient::setNickname(const std::string& nickname) {
     c.type = Command::Nick;
     c.a = nickname;
     commands_.push_back(std::move(c));
-    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+    wakeSignal(wakePipe_[1]);
 }
 
 void NetworkClient::rescan() {
@@ -469,7 +504,7 @@ void NetworkClient::rescan() {
     Command c;
     c.type = Command::Rescan;
     commands_.push_back(std::move(c));
-    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+    wakeSignal(wakePipe_[1]);
 }
 
 void NetworkClient::setForceRelay(bool enabled) {
@@ -478,7 +513,7 @@ void NetworkClient::setForceRelay(bool enabled) {
     c.type = Command::ForceRelay;
     c.flag = enabled;
     commands_.push_back(std::move(c));
-    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+    wakeSignal(wakePipe_[1]);
 }
 
 void NetworkClient::reconnectBootstrap() {
@@ -486,7 +521,7 @@ void NetworkClient::reconnectBootstrap() {
     Command c;
     c.type = Command::Reconnect;
     commands_.push_back(std::move(c));
-    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+    wakeSignal(wakePipe_[1]);
 }
 
 void NetworkClient::clearCompletedTransfers() {
@@ -494,7 +529,7 @@ void NetworkClient::clearCompletedTransfers() {
     Command c;
     c.type = Command::ClearDone;
     commands_.push_back(std::move(c));
-    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+    wakeSignal(wakePipe_[1]);
 }
 
 void NetworkClient::dismissPeer(const std::string& peerId) {
@@ -503,7 +538,7 @@ void NetworkClient::dismissPeer(const std::string& peerId) {
     c.type = Command::DismissPeer;
     c.a = peerId;
     commands_.push_back(std::move(c));
-    if (wakePipe_[1] >= 0) { char b = 1; (void)!write(wakePipe_[1], &b, 1); }
+    wakeSignal(wakePipe_[1]);
 }
 
 // ---------------------------------------------------------------------------
@@ -516,10 +551,10 @@ void NetworkClient::run() {
         std::vector<struct pollfd> pfds;
         std::vector<int> tags; // -2 listener, -1 wake, >=0 conn fd
         if (listenFd_ >= 0) {
-            pfds.push_back({listenFd_, POLLIN, 0});
+            pfds.push_back({(SOCKET)listenFd_, POLLIN, 0});
             tags.push_back(-2);
         }
-        pfds.push_back({wakePipe_[0], POLLIN, 0});
+        pfds.push_back({(SOCKET)wakePipe_[0], POLLIN, 0});
         tags.push_back(-1);
         for (auto& [fd, c] : conns_) {
             if (c->closing) continue;
@@ -528,14 +563,14 @@ void NetworkClient::run() {
                 ev = POLLOUT;
             else if (!c->out.empty())
                 ev |= POLLOUT;
-            pfds.push_back({fd, ev, 0});
+            pfds.push_back({(SOCKET)fd, ev, 0});
             tags.push_back(fd);
         }
 
         int pr = poll(pfds.data(), pfds.size(), 20);
         if (pr < 0) {
-            if (errno == EINTR) continue;
-            logError("client poll: %s", std::strerror(errno));
+            if (socketInterrupted(socketLastError())) continue;
+            logError("client poll: %s", lastSocketError().c_str());
             break;
         }
 
@@ -548,7 +583,7 @@ void NetworkClient::run() {
                         uint16_t port = 0;
                         int fd = acceptConn(listenFd_, ip, port);
                         if (fd < 0) break;
-                        if (conns_.size() > 512) { close(fd); continue; }
+                        if (conns_.size() > 512) { closeSocket(fd); continue; }
                         Conn* c = addConn(fd, Conn::DirectIn);
                         uint64_t ch = makeDirectChannel(fd, false, {});
                         c->channelId = ch;
@@ -559,7 +594,8 @@ void NetworkClient::run() {
             }
             if (tag == -1) {
                 char buf[64];
-                while (read(wakePipe_[0], buf, sizeof buf) > 0) {}
+                (void)buf;
+                drainWake(wakePipe_[0]);
                 continue;
             }
             auto it = conns_.find(tag);
@@ -588,8 +624,8 @@ void NetworkClient::run() {
                             break;
                         }
                     } else {
-                        n = recv(c.fd, buf, sizeof buf, 0);
-                        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+                        n = recv((SOCKET)c.fd, (char*)buf, sizeof buf, 0);
+                        if (n < 0 && socketWouldBlock(socketLastError())) break;
                         if (n < 0) {
                             c.closing = true;
                             break;
@@ -632,7 +668,7 @@ void NetworkClient::run() {
     }
 
     closeAllWebRtc();
-    for (auto& [fd, c] : conns_) if (fd >= 0) close(fd);
+    for (auto& [fd, c] : conns_) if (fd >= 0) closeSocket(fd);
     conns_.clear();
     channels_.clear();
 }
@@ -1649,8 +1685,8 @@ void NetworkClient::flushConn(Conn& c) {
                 return;
             }
         } else {
-            n = send(c.fd, c.out.data(), c.out.size(), MSG_NOSIGNAL);
-            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+            n = send((SOCKET)c.fd, (const char*)c.out.data(), int(c.out.size()), 0);
+            if (n < 0 && socketWouldBlock(socketLastError())) return;
             if (n <= 0) {
                 c.closing = true;
                 return;
@@ -1721,14 +1757,14 @@ void NetworkClient::reapClosed() {
                 pit->second.route = RouteKind::Connecting;
             }
         }
-        close(fd);
+        closeSocket(fd);
         conns_.erase(it);
         if (wasBootstrap) pushToast("Disconnected from bootstrap.");
     }
 }
 
 void NetworkClient::closeAll() {
-    for (auto& [fd, c] : conns_) if (fd >= 0) close(fd);
+    for (auto& [fd, c] : conns_) if (fd >= 0) closeSocket(fd);
     conns_.clear();
 }
 
@@ -1761,23 +1797,42 @@ bool NetworkClient::finishBootstrapTls(Conn& c, std::string& err) {
         X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl), cfg_.bootstrapHost.c_str(), 0);
     }
 
-    int flags = fcntl(c.fd, F_GETFL, 0);
-    if (flags >= 0) fcntl(c.fd, F_SETFL, flags & ~O_NONBLOCK);
+    setBlocking(c.fd);
+#ifdef _WIN32
+    DWORD timeout = 10000;
+    setsockopt((SOCKET)c.fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof timeout);
+    setsockopt((SOCKET)c.fd, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout, sizeof timeout);
+#else
     struct timeval tv {};
     tv.tv_sec = 10;
     setsockopt(c.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     setsockopt(c.fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+#endif
     int rc = SSL_connect(ssl);
-    if (flags >= 0) fcntl(c.fd, F_SETFL, flags);
+    setNonBlocking(c.fd);
+#ifdef _WIN32
+    timeout = 0;
+    setsockopt((SOCKET)c.fd, SOL_SOCKET, SO_RCVTIMEO, (const char*)&timeout, sizeof timeout);
+    setsockopt((SOCKET)c.fd, SOL_SOCKET, SO_SNDTIMEO, (const char*)&timeout, sizeof timeout);
+#else
     tv = {};
     setsockopt(c.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     setsockopt(c.fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+#endif
     if (rc != 1) {
         unsigned long code = ERR_get_error();
         char buf[256] = {0};
         if (code) ERR_error_string_n(code, buf, sizeof buf);
-        err = std::string("bootstrap TLS handshake failed") +
-              (buf[0] ? std::string(": ") + buf : "");
+        long verify = SSL_get_verify_result(ssl);
+        err = std::string("bootstrap TLS handshake failed");
+        if (verify != X509_V_OK) {
+            err += std::string(": certificate verify: ") +
+                   X509_verify_cert_error_string(verify);
+        } else if (buf[0]) {
+            err += std::string(": ") + buf;
+        } else {
+            err += " (SSL error " + std::to_string(SSL_get_error(ssl, rc)) + ")";
+        }
         SSL_free(ssl);
         return false;
     }
@@ -1787,7 +1842,14 @@ bool NetworkClient::finishBootstrapTls(Conn& c, std::string& err) {
 
 void NetworkClient::connectBootstrap(uint64_t now) {
     std::string err;
-    int fd = startConnect(cfg_.bootstrapHost, cfg_.bootstrapPort, err);
+    uint16_t port = cfg_.bootstrapPort;
+    if (cfg_.bootstrapFallbackPort && !usingBootstrapFallback_ && bootstrapAttempts_ >= 3) {
+        usingBootstrapFallback_ = true;
+        logWarn("bootstrap port %u unavailable; trying fallback port %u",
+                unsigned(cfg_.bootstrapPort), unsigned(cfg_.bootstrapFallbackPort));
+    }
+    if (usingBootstrapFallback_) port = cfg_.bootstrapFallbackPort;
+    int fd = startConnect(cfg_.bootstrapHost, port, err);
     if (fd < 0) {
         bootstrapAttempts_++;
         uint64_t backoff = std::min<uint64_t>(5000, 500ull << std::min(bootstrapAttempts_, 4));
@@ -1798,7 +1860,7 @@ void NetworkClient::connectBootstrap(uint64_t now) {
     }
     Conn* c = addConn(fd, Conn::PendingBootstrap);
     c->host = cfg_.bootstrapHost;
-    c->port = cfg_.bootstrapPort;
+    c->port = port;
     c->attempts = bootstrapAttempts_;
     if (finishConnect(fd) == 1) {
         if (cfg_.bootstrapTls && !finishBootstrapTls(*c, err)) {

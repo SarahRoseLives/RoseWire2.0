@@ -8,7 +8,8 @@ WebRTC/ICE, TCP, or TURN; relays only see ciphertext.
 The desktop client is C++20 + Dear ImGui. A headless peer is included for
 servers, testing, and NAT/load experiments.
 
-> **Status: early alpha.** Linux only. A v2 identity/control plane is deployed
+> **Status: early alpha.** Linux first; a Windows x86-64 cross-build is now
+> tested under Wine. A v2 identity/control plane is deployed
 > for testing at `https://rosewire.network`: no-email accounts, device-bound
 > login, recovery codes, sessions, bans, account-bound bootstrap/P2P admission,
 > and key-identified in-client admin. Account-bound public channels
@@ -146,17 +147,28 @@ the claimed nickname with the verified account handle, and rechecks accounts
 every minute so bans close connected clients. `ROSEWIRE_CONTROL_URL` and
 `ROSEWIRE_SERVICE_TOKEN` can replace the flags.
 
+The desktop client uses TLS bootstrap on port 443 first. nginx routes the
+`rosewire-bootstrap` ALPN to a loopback TLS listener; ordinary HTTPS and hosted
+WebSocket traffic continues to the website backend. Direct TLS listeners remain
+on 9448 and 8443 for networks that allow those ports. The production bootstrap
+binds loopback-only and runs with `--proxy-protocol`. Defaults are 2,000 global
+clients, 20 clients per IP, 120 connection attempts per IP per minute, and a
+20-second registration timeout.
+Override with `--max-clients`, `--max-per-ip`, `--conns-per-minute`, and
+`--register-timeout`.
+
 ## Quick start
 
 The client defaults to the deployed test service over TLS
-(`rosewire.network:9448`):
+(`rosewire.network:443`):
 
 ```sh
 ./build/rosewire
 ```
 
-Use `--bootstrap rosewire.network:9448 --bootstrap-tls` explicitly in scripts,
-or set `ROSEWIRE_BOOTSTRAP_TLS=0` to use a legacy plaintext bootstrap.
+Use `--bootstrap rosewire.network:443 --bootstrap-tls` explicitly in scripts,
+or set `ROSEWIRE_BOOTSTRAP_TLS=0` to use a legacy plaintext bootstrap. The
+client falls back to `rosewire.network:9448` if 443 fails.
 
 Register a handle and save the recovery codes. Network admin capability is tied
 to the operator's configured `ADMIN_KEY`; ordinary accounts do not see admin
@@ -255,6 +267,37 @@ available for a separate local/static TURN server and legacy tools. The
 production coturn deployment uses secret mode and will reject static
 credentials. Keep manual credentials `0600`; do not commit them. Relayed WebRTC is rate-limited to roughly 320 KiB/s
 per link for stability.
+
+### Windows cross-build
+
+The Windows x86-64 build uses MinGW-w64 and vcpkg-provided static dependencies
+(libsodium, OpenSSL, curl, GLFW, libdatachannel). On Arch Linux:
+
+```sh
+git clone https://github.com/microsoft/vcpkg ~/.cache/vcpkg
+~/.cache/vcpkg/bootstrap-vcpkg.sh
+~/.cache/vcpkg/vcpkg install --triplet x64-mingw-static \
+  libsodium openssl curl glfw3 libdatachannel
+
+cmake -S . -B build-windows -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DROSEWIRE_BUILD_TESTS=OFF \
+  -DCMAKE_PREFIX_PATH=$HOME/.cache/vcpkg/installed/x64-mingw-static \
+  -DOPENSSL_ROOT_DIR=$HOME/.cache/vcpkg/installed/x64-mingw-static \
+  -DCMAKE_TOOLCHAIN_FILE=$HOME/.cache/vcpkg/scripts/buildsystems/vcpkg.cmake \
+  -DVCPKG_TARGET_TRIPLET=x64-mingw-static \
+  -DVCPKG_CHAINLOAD_TOOLCHAIN_FILE=$PWD/cmake/toolchains/windows-mingw.cmake \
+  -DVCPKG_MANIFEST_MODE=OFF
+cmake --build build-windows
+```
+
+This produces `rosewire.exe`, `rosewire-headless.exe`, and
+`rosewire-bootstrap.exe`. The public CA roots are embedded in the Windows
+client, with a copy of `cacert.pem` included for reference and optional
+`--bootstrap-ca` use. The executables link runtime and dependency code
+statically. The Windows client uses TLS bootstrap on 443 with ALPN routing and
+automatically falls back to 9448 after repeated failures. Wine testing covers Windows bootstrap/headless networking, TLS headless
+connections, HTTPS account access, and desktop startup. Physical Windows,
+installer, and signing testing are still pending.
 
 ## Testing and load
 
@@ -359,11 +402,12 @@ pg_restore --list /var/backups/rosewire/rosewire-control-<timestamp>.dump
 ```
 
 Install the unit files from `deploy/systemd/` on the host and enable
-`rosewire-backup.timer`. Bootstrap TLS is terminated by nginx stream on port
-9448 and proxied to the loopback bootstrap on 9447; install
+`rosewire-backup.timer`. Bootstrap TLS is terminated by nginx and proxied to the loopback bootstrap on
+9447. Port 443 uses ALPN routing so browsers and normal HTTPS traffic share it;
+direct bootstrap listeners remain on 9448 and 8443. Install
 `libnginx-mod-stream`, copy `deploy/nginx-stream-bootstrap.conf` to
-`/etc/nginx/streams-enabled/`, and open TCP 9448. On the production host the
-bootstrap binds loopback-only; plaintext 9447 is therefore local/legacy only. `rosewire-health.timer` runs
+`/etc/nginx/streams-enabled/`, and keep the bootstrap loopback-only. Plaintext
+9447 is therefore local/legacy only. `rosewire-health.timer` runs
 `scripts/health-rosewire.sh` every five minutes and checks control health,
 required systemd units, backup freshness, and root disk usage.
 
@@ -405,7 +449,9 @@ and TURN credentials must not be committed to the repository.
 
 ## Known gaps
 
-- Windows build/package and code signing are not done.
+- A Windows x86-64 cross-build exists and passes Wine bootstrap/headless/GUI
+  smoke tests; packaging, installer, physical-Windows testing, and code signing
+  are not done.
 - Room-owner moderation is available from the C++ client's Channel Settings for
   account-bound public rooms. Basic proof-of-work registration and per-IP/room
   quotas exist; ASN-level controls, reports, and broader automated abuse
@@ -420,9 +466,11 @@ and TURN credentials must not be committed to the repository.
 - Live ban propagation to P2P depends on the 60-second bootstrap recheck; a
   direct link made entirely outside bootstrap can persist.
 - No public-launch privacy/terms/abuse/security docs or operator tooling.
-- Plaintext bootstrap remains available on loopback for local/legacy tools only;
-  stricter rate limits on the TLS listener are still pending.
-- Inbound connection budgeting is incomplete.
+- Plaintext bootstrap remains available on loopback for local/legacy tools only.
+  nginx stream connection caps and bootstrap per-IP limits are in place; adaptive
+  and ASN-level abuse controls are still pending.
+- Inbound P2P connection budgeting is incomplete; bootstrap-side limits are in
+  place.
 - No 100-client WebRTC/TURN load test. Concurrent file-transfer tests pass for
   TCP and direct WebRTC; high-concurrency TURN still shows relay/link failures.
 - Anti-entropy replay is implemented but not yet tested under real packet loss.

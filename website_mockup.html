@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>RoseWire — peer-to-peer chat and file sharing</title>
-<meta name="description" content="RoseWire is an early-alpha, Linux-first peer-to-peer chat and file-sharing client with encrypted direct transfers and server-hosted large rooms.">
+<title>RoseWire — a quieter place to talk and share</title>
+<meta name="description" content="RoseWire is an early-alpha chat and file-sharing app for small groups, with encrypted messages, direct file transfers, and relay-assisted public rooms.">
 <style>
   :root {
     color-scheme: dark;
@@ -116,17 +116,18 @@
 <main class="wrap">
   <section class="hero" style="margin-top:0">
     <div class="kicker">RoseWire 2.0</div>
-    <h1>Small rooms direct.<br><span>Large rooms hosted.</span></h1>
+    <h1>A quieter place<br>to <span>talk and share.</span></h1>
     <p class="lede">
-      RoseWire is a Linux-first, peer-to-peer chat and file-sharing client.
-      Files move directly between peers. Public rooms switch to a hosted relay
-      when they get busy, so conversations can keep growing without turning into
-      an unmoderated mesh.
+      RoseWire is a chat and file-sharing app for small groups. You create a
+      room, invite people you know, and share messages and files without
+      handing the whole conversation to a big platform. Small rooms stay direct
+      between members. Busy public rooms get help from a relay, but the relay
+      only passes along locked data it cannot read.
     </p>
     <div class="notice">
-      <strong>No public download yet.</strong> RoseWire is still an early alpha
-      and is being tested on a small internal network. There is no installer,
-      release binary, or sign-up link on this page.
+      <strong>No public download yet.</strong> RoseWire is still an early alpha.
+      We are testing it with a small group before opening it up. There is no
+      installer, public sign-up link, or release download on this page.
     </div>
   </section>
 
@@ -134,122 +135,164 @@
     <a href="/screenshot.png" target="_blank" rel="noopener">
       <img src="/screenshot.png" alt="RoseWire development client showing channels, chat, peer file browser, and transfers" loading="lazy">
     </a>
-    <figcaption>Development build screenshot. The interface and feature set are still changing; this is not a public release.</figcaption>
+    <figcaption>An early development build. The interface and features are still changing.</figcaption>
   </figure>
+
+  <section>
+    <div class="section-title"><h2>Why this exists</h2><span>a small, independent project</span></div>
+    <div class="card">
+      <p>
+        Group chat should feel more like a room and less like a feed. You should
+        be able to talk with people you know, share a file, and leave without
+        your conversation becoming someone else's data or an endless archive.
+        RoseWire is not trying to replace every messaging app. It is trying to
+        be a good place for a few communities that want something calmer.
+      </p>
+    </div>
+  </section>
 
   <div class="grid">
     <div class="card">
-      <h2>What it is</h2>
+      <h2>What RoseWire is</h2>
       <p>
-        A C++20 desktop client with an encrypted peer-to-peer transport.
-        Channel-scoped file shares stay on the user's machine; downloads happen
-        directly between peers or through a relay when a direct path is not
-        available.
+        A desktop chat and file-sharing app. You get a permanent handle without
+        giving us an email address, and you save recovery codes in case you lose
+        your password. You can talk in a room or send a private message to one
+        person.
       </p>
       <p>
-        Accounts are operator-issued, use permanent handles, and require no
-        email. Recovery is handled with one-time codes. Peers can also switch
-        from a channel into a direct E2E conversation.
+        Files stay on the machines of the people sharing them. Downloads go
+        straight from one person to another when possible, or through an
+        encrypted relay when a direct connection is not available.
       </p>
     </div>
     <div class="card">
-      <h2>What it is not</h2>
+      <h2>What RoseWire is not</h2>
       <p>
-        It is not a finished public service, a cloud drive, or a content
-        platform. Public rooms are cooperative. Room owners can remove or ban
-        members, but there is no readable-content moderation because hosted
-        messages stay encrypted. Hosted chat is live-only: no history is kept.
+        It is not finished, not a cloud drive, and not a social network. It is
+        not anonymous: the network operator can see who you are and which rooms
+        you join, but cannot read your messages or files. Public rooms are
+        cooperative places, and moderation is limited to removing or banning
+        members.
       </p>
       <p>
-        There is no Windows build, no public packaging, and no production
-        support commitment yet.
+        It is not a Windows release yet. There is a Windows preview build, but
+        it has only been tested under Wine and it is not signed. There is no
+        macOS build, no installer, and no production support promise.
       </p>
     </div>
   </div>
 
   <section>
-    <div class="section-title"><h2>Current state</h2><span>honest snapshot</span></div>
-    <div class="status-grid">
-      <div class="card">
-        <h2>Working in the alpha</h2>
-        <ul class="status-list yes">
-          <li>Linux desktop client and account-gated bootstrap/P2P admission</li>
-          <li>Direct encrypted peer links, TURN fallback, and relay paths</li>
-          <li>Permanent handles, device-bound login, recovery codes, and bans</li>
-          <li>Proof-of-work signup, open/closed registration, and per-IP/room quotas</li>
-          <li>Persistent P2P channel keys with private-room rotation and reconnect catch-up</li>
-          <li>Channel-scoped file sharing and direct P2P transfers</li>
-          <li>Server-owned hosted-room mode at scale, with encrypted fan-out</li>
-          <li>Ephemeral hosted chat with no server-side message history</li>
-          <li>Durable room membership, roles, and room bans</li>
-          <li>Direct messages with unread badges, toasts, desktop notifications, and sound</li>
-          <li>Key-identified operator controls and room-owner moderation in the client</li>
-        </ul>
-      </div>
-      <div class="card">
-        <h2>Not ready yet</h2>
-        <ul class="status-list no">
-          <li>Public download, installer, or release channel</li>
-          <li>Windows/macOS clients, packaging, and code signing</li>
-          <li>Private hosted rooms and private-room key escrow</li>
-          <li>Automatic key recovery when no key holder is online</li>
-          <li>ASN-level abuse controls and broader signup operations</li>
-          <li>100-client WebRTC/TURN and high-concurrency TURN transfer testing</li>
-          <li>External alerting and public-launch legal processes</li>
-        </ul>
-      </div>
-    </div>
-  </section>
-
-  <section>
-    <div class="section-title"><h2>How the hybrid works</h2><span>keep P2P where possible</span></div>
+    <div class="section-title"><h2>How it works</h2><span>in plain English</span></div>
     <div class="flow">
       <div class="step">
         <div class="num">01</div>
-        <h3>Direct by default</h3>
-        <p>Small and quiet channels use pairwise encrypted peer connections. Shared files travel directly between members.</p>
+        <h3>Small rooms go direct</h3>
+        <p>When a room is small, members connect to each other. Messages and files travel between them, not through a central server. If two people cannot connect directly, the network can pass encrypted traffic along.</p>
       </div>
       <div class="step">
         <div class="num">02</div>
-        <h3>Hosted when busy</h3>
-        <p>The control service owns room transport state and promotes large public rooms to a hosted WebSocket room. Clients follow the server's versioned room state.</p>
+        <h3>Busy rooms get help</h3>
+        <p>When a lot of people are in a public room, a relay takes over delivery so everyone can keep up. It sees locked boxes of data and passes them along. It does not have the key and cannot open them.</p>
       </div>
       <div class="step">
         <div class="num">03</div>
-        <h3>Back to P2P</h3>
-        <p>When activity drops, the server returns the room to P2P. Hosted chat remains encrypted end to end; the server fans out ciphertext.</p>
+        <h3>Then it quiets down</h3>
+        <p>When the room empties out, it goes back to direct connections. Hosted rooms are live only. When the last person leaves, the temporary room state goes away. There is no server-side chat history to scroll back through.</p>
       </div>
     </div>
   </section>
 
   <section>
-    <div class="section-title"><h2>Privacy and security</h2><span>what the network can see</span></div>
-    <div class="privacy">
-      <p><strong>Application-layer encryption.</strong> Peer sessions use ephemeral X25519 keys signed by device identities. Hosted-room chat uses channel-derived epoch keys; the hosted service does not receive plaintext or room keys.</p>
-      <p><strong>Metadata remains visible.</strong> The bootstrap and control service see identities, addresses, room membership, online state, and relay/signalling metadata. Hosted messages are relayed in memory only and are not persisted as chat history. Direct peer transfers expose IP addresses to peers unless a VPN or relay is used.</p>
-      <p><strong>Operator control is real.</strong> The network operator can suspend accounts, block IPs observed on an account, and control room access. Room owners and moderators can ban or remove members, but cannot read encrypted content. Large public rooms are not a free-for-all yet.</p>
+    <div class="section-title"><h2>Where the project is</h2><span>as of today</span></div>
+    <div class="status-grid">
+      <div class="card">
+        <h2>Working today</h2>
+        <ul class="status-list yes">
+          <li>A Linux desktop app with encrypted chat, rooms, and file sharing</li>
+          <li>Permanent handles, no email, recovery codes, and account bans</li>
+          <li>Private messages with unread badges and notifications</li>
+          <li>Rooms that stay direct when small and move to a relay when busy</li>
+          <li>Room owners and moderators can remove or ban members</li>
+          <li>A Windows preview build, tested under Wine</li>
+          <li>Encrypted connections to the introduction server, with abuse limits</li>
+          <li>Room keys that survive restarts and rotate when someone is removed</li>
+          <li>Nightly backups, health checks, and basic server health numbers</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h2>Still missing</h2>
+        <ul class="status-list no">
+          <li>A public download, installer, or release channel</li>
+          <li>Windows code signing. Certificates cost money, so the Windows preview is unsigned and may trigger a SmartScreen warning</li>
+          <li>Testing on real Windows hardware and a proper Windows installer</li>
+          <li>A macOS app</li>
+          <li>Private relay-assisted rooms. Private rooms still use direct connections only</li>
+          <li>Automatic recovery when every person holding a room key is offline</li>
+          <li>Reliable very large relay and file-transfer loads</li>
+          <li>Email or push alerts when something breaks</li>
+          <li>Public-launch privacy, terms, abuse, and moderation processes</li>
+        </ul>
+      </div>
     </div>
   </section>
 
   <section>
-    <div class="section-title"><h2>Current focus</h2><span>before a public beta</span></div>
+    <div class="section-title"><h2>The Windows preview</h2><span>unsigned on purpose</span></div>
     <div class="card">
       <p>
-        Basic proof-of-work signup, open/closed registration, and per-IP/room
-        quotas are now in place. The next work is hosted-room load and restart tests,
-        private hosted rooms, P2P key lifecycle, operational monitoring, and broader
-        abuse operations. This is still a small testing-stage alpha.
+        There is a 64-bit Windows preview build. It starts and connects in our
+        Wine tests (Wine is a compatibility layer that runs Windows programs on
+        Linux), including an encrypted connection to the introduction server.
+        It has not been tested on a physical Windows machine, and there is no
+        installer.
+      </p>
+      <p>
+        We are not buying a Windows code-signing certificate right now because
+        of the cost. That means the preview is unsigned. Windows may warn you,
+        hide the file behind SmartScreen, or make you click through extra
+        prompts. Only run a build you made yourself or received from someone you
+        trust. There is no Windows download link on this page.
+      </p>
+    </div>
+  </section>
+
+  <section>
+    <div class="section-title"><h2>Privacy, without the jargon</h2><span>what the network can see</span></div>
+    <div class="privacy">
+      <p><strong>Your messages and files are locked on your device.</strong> People in the room can open them. The relay can pass them along, but it does not hold the key.</p>
+      <p><strong>The network still sees some things.</strong> It can see your handle, your network address, which rooms you join, when you are online, and technical details needed to connect people. It cannot read chat or file contents. Direct transfers can reveal your address to the person you are sending to, unless you use a relay or VPN.</p>
+      <p><strong>The operator can step in, but not read.</strong> Accounts can be suspended and addresses can be blocked. Room owners and moderators can remove or ban members. Because content is encrypted, nobody can read it to moderate it.</p>
+    </div>
+  </section>
+
+  <section>
+    <div class="section-title"><h2>What comes next</h2><span>no dates, no hype</span></div>
+    <div class="card">
+      <p>
+        The next work is packaging and a proper installer, testing on physical
+        Windows hardware, alerts when something breaks, private relay-assisted
+        rooms, and more realistic large-room and file-transfer tests. Before a public
+        launch we also need privacy, terms, abuse, and moderation documents that
+        are honest about what the network can and cannot do.
+      </p>
+      <p>
+        Windows code signing is not on the roadmap while the certificate cost is
+        out of reach. The Windows build will stay a clearly labelled, unsigned
+        preview.
       </p>
     </div>
   </section>
 
   <section class="no-download">
     <div>
-      <h2>Distribution is intentionally closed for now</h2>
+      <h2>We are not handing out public builds yet</h2>
       <p>
-        The client is not being linked from this page while the alpha is still
-        changing. There is no public source archive, installer, or download
-        button here. This page is a status page, not a release page.
+        This is a status page, not a download page. When there is a build worth
+        sharing, we will explain where it came from, what is still rough, and
+        what it can and cannot protect. Until then, there is no public source
+        archive, installer, or download button here.
       </p>
     </div>
     <span class="pill">no software link yet</span>

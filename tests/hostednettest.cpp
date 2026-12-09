@@ -38,7 +38,8 @@ int main() {
     fs::create_directories(root / "cfg");
     cryptoInit();
     Identity identity = Identity::generate();
-    AccountClient account(accountUrl, (root / "cfg").string());
+    const char* caEnv = std::getenv("ROSEWIRE_BOOTSTRAP_CA");
+    AccountClient account(accountUrl, (root / "cfg").string(), caEnv ? caEnv : "");
     std::string err;
     if (!account.registerAccount("hostednet_" + randomHex(3), "correct horse battery",
                                  identity, err)) {

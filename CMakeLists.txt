@@ -13,19 +13,33 @@ endif()
 add_compile_options(-Wall -Wextra -Wno-unused-parameter)
 
 option(ROSEWIRE_BUILD_GUI "Build the Dear ImGui desktop client" ON)
+option(ROSEWIRE_BUILD_TESTS "Build integration and load test binaries" ON)
 
 find_package(Threads REQUIRED)
-find_package(PkgConfig REQUIRED)
-find_package(CURL REQUIRED)
 find_package(OpenSSL REQUIRED)
-pkg_check_modules(SODIUM REQUIRED IMPORTED_TARGET libsodium)
-find_package(LibDataChannel REQUIRED)
+find_package(LibDataChannel CONFIG REQUIRED)
+if(WIN32)
+  find_package(CURL CONFIG REQUIRED)
+  find_package(unofficial-sodium CONFIG REQUIRED)
+  set(SODIUM_TARGET unofficial-sodium::sodium)
+else()
+  find_package(PkgConfig REQUIRED)
+  find_package(CURL REQUIRED)
+  pkg_check_modules(SODIUM REQUIRED IMPORTED_TARGET libsodium)
+  set(SODIUM_TARGET PkgConfig::SODIUM)
+endif()
 
 # ---------------------------------------------------------------------------
 # Dear ImGui (docking branch, vendored) — only needed for the desktop client
 # ---------------------------------------------------------------------------
 if(ROSEWIRE_BUILD_GUI)
-  pkg_check_modules(GLFW REQUIRED IMPORTED_TARGET glfw3)
+  if(WIN32)
+    find_package(glfw3 CONFIG REQUIRED)
+    set(GLFW_TARGET glfw)
+  else()
+    pkg_check_modules(GLFW REQUIRED IMPORTED_TARGET glfw3)
+    set(GLFW_TARGET PkgConfig::GLFW)
+  endif()
   find_package(OpenGL REQUIRED)
 
   set(IMGUI_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui)
@@ -39,7 +53,7 @@ if(ROSEWIRE_BUILD_GUI)
     ${IMGUI_DIR}/backends/imgui_impl_opengl3.cpp
   )
   target_include_directories(imgui PUBLIC ${IMGUI_DIR} ${IMGUI_DIR}/backends)
-  target_link_libraries(imgui PUBLIC PkgConfig::GLFW OpenGL::GL)
+  target_link_libraries(imgui PUBLIC ${GLFW_TARGET} OpenGL::GL)
   target_compile_definitions(imgui PUBLIC IMGUI_DEFINE_MATH_OPERATORS)
 endif()
 
@@ -53,9 +67,13 @@ add_library(rosewire_core STATIC
   src/core/util.cpp
   src/core/net.cpp
   src/core/fileshare.cpp
+  src/client/ca_bundle_data.cpp
 )
 target_include_directories(rosewire_core PUBLIC src)
-target_link_libraries(rosewire_core PUBLIC PkgConfig::SODIUM OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+target_link_libraries(rosewire_core PUBLIC ${SODIUM_TARGET} OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
+if(WIN32)
+  target_link_libraries(rosewire_core PUBLIC ws2_32 crypt32)
+endif()
 
 # ---------------------------------------------------------------------------
 # Account/control-plane client (usable by GUI and headless tools)
@@ -105,15 +123,27 @@ if(ROSEWIRE_BUILD_GUI)
     src/client/auth_ui.cpp
     src/client/theme.cpp
   )
-  target_link_libraries(rosewire PRIVATE rosewire_client_core rosewire_account imgui PkgConfig::GLFW OpenGL::GL)
+  target_link_libraries(rosewire PRIVATE rosewire_client_core rosewire_account imgui ${GLFW_TARGET} OpenGL::GL)
   install(TARGETS rosewire RUNTIME DESTINATION bin)
 endif()
 
 install(TARGETS rosewire-bootstrap rosewire-headless RUNTIME DESTINATION bin)
 
+if(WIN32 AND EXISTS ${CMAKE_SOURCE_DIR}/deploy/windows/cacert.pem)
+  foreach(tgt rosewire rosewire-headless)
+    if(TARGET ${tgt})
+      add_custom_command(TARGET ${tgt} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+          ${CMAKE_SOURCE_DIR}/deploy/windows/cacert.pem
+          $<TARGET_FILE_DIR:${tgt}>/cacert.pem)
+    endif()
+  endforeach()
+endif()
+
 # ---------------------------------------------------------------------------
 # Tests / smoke harness
 # ---------------------------------------------------------------------------
+if(ROSEWIRE_BUILD_TESTS)
 add_executable(rosewire-selftest tests/selftest.cpp)
 target_link_libraries(rosewire-selftest PRIVATE rosewire_core)
 
@@ -177,3 +207,4 @@ set_tests_properties(channelsharetest PROPERTIES TIMEOUT 120)
 set_tests_properties(meshtest PROPERTIES TIMEOUT 120)
 set_tests_properties(automeshtest PROPERTIES TIMEOUT 120)
 set_tests_properties(dmtest PROPERTIES TIMEOUT 60)
+endif()

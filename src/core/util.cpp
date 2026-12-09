@@ -8,8 +8,15 @@
 #include <ctime>
 #include <mutex>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <sys/time.h>
 #include <unistd.h>
+#endif
+
+#include <chrono>
+#include <random>
 
 namespace rw {
 
@@ -67,7 +74,11 @@ std::string humanRate(double bytesPerSec) {
 std::string formatClock() {
     time_t t = time(nullptr);
     struct tm tmv;
+#ifdef _WIN32
+    localtime_s(&tmv, &t);
+#else
     localtime_r(&t, &tmv);
+#endif
     char buf[8];
     std::strftime(buf, sizeof buf, "%H:%M", &tmv);
     return buf;
@@ -76,16 +87,19 @@ std::string formatClock() {
 std::string formatTimestamp() {
     time_t t = time(nullptr);
     struct tm tmv;
+#ifdef _WIN32
+    localtime_s(&tmv, &t);
+#else
     localtime_r(&t, &tmv);
+#endif
     char buf[16];
     std::strftime(buf, sizeof buf, "%H:%M:%S", &tmv);
     return buf;
 }
 
 uint64_t nowMs() {
-    struct timeval tv;
-    gettimeofday(&tv, nullptr);
-    return uint64_t(tv.tv_sec) * 1000ull + uint64_t(tv.tv_usec) / 1000ull;
+    using namespace std::chrono;
+    return uint64_t(duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count());
 }
 
 std::string sanitizeFilename(const std::string& name) {
@@ -101,17 +115,24 @@ std::string sanitizeFilename(const std::string& name) {
 
 std::string expandHome(const std::string& path) {
     if (path.empty() || path[0] != '~') return path;
+#ifdef _WIN32
+    const char* home = getenv("USERPROFILE");
+#else
     const char* home = getenv("HOME");
+#endif
     if (!home) return path;
     if (path.size() == 1) return home;
-    if (path[1] == '/') return std::string(home) + path.substr(1);
+    if (path[1] == '/' || path[1] == '\\')
+        return std::string(home) + path.substr(1);
     return path;
 }
 
 std::string randomHex(size_t bytes) {
     std::vector<uint8_t> v(bytes);
-    // rand() would be inadequate; use getrandom through libsodium normally but
-    // util should stay dependency-free. /dev/urandom is fine here.
+#ifdef _WIN32
+    std::random_device rd;
+    for (auto& b : v) b = uint8_t(rd());
+#else
     FILE* f = fopen("/dev/urandom", "rb");
     if (f) {
         size_t got = fread(v.data(), 1, v.size(), f);
@@ -120,6 +141,7 @@ std::string randomHex(size_t bytes) {
     } else {
         for (auto& b : v) b = uint8_t(rand());
     }
+#endif
     return hexEncode(v);
 }
 

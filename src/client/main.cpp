@@ -31,7 +31,8 @@ void usage(const char* argv0) {
     std::printf(
         "RoseWire v0.1 — encrypted P2P chat & file sharing\n"
         "Usage: %s [options]\n"
-        "  --bootstrap <host:port>  Bootstrap/rendezvous server (default rosewire.network:9448)\n"
+        "  --bootstrap <host:port>  Bootstrap/rendezvous server (default rosewire.network:443)\n"
+        "  --bootstrap-fallback <port> Try this TLS port after repeated failures (default 8443)\n"
         "  --bootstrap-tls          Use TLS for the bootstrap link (default)\n"
         "  --no-bootstrap-tls       Use a plaintext bootstrap link\n"
         "  --bootstrap-ca <file>    CA bundle for the bootstrap TLS certificate\n"
@@ -59,10 +60,15 @@ void usage(const char* argv0) {
 }
 
 std::string defaultConfigDir() {
+#ifdef _WIN32
+    const char* appdata = getenv("APPDATA");
+    return std::string(appdata ? appdata : ".") + "/RoseWire";
+#else
     const char* xdg = getenv("XDG_CONFIG_HOME");
     if (xdg && *xdg) return std::string(xdg) + "/rosewire";
     const char* home = getenv("HOME");
     return std::string(home ? home : ".") + "/.config/rosewire";
+#endif
 }
 
 std::string readNickname(const std::string& dir) {
@@ -91,7 +97,7 @@ const char* pickFont() {
 
 int main(int argc, char** argv) {
     ClientConfig cfg;
-    std::string bootstrap = "rosewire.network:9448";
+    std::string bootstrap = "rosewire.network:443";
     cfg.bootstrapTls = true;
     std::string accountServer = "https://rosewire.network";
     if (const char* v = getenv("ROSEWIRE_ACCOUNT_URL"); v && *v) accountServer = v;
@@ -100,6 +106,8 @@ int main(int argc, char** argv) {
         cfg.bootstrapTls = !(flag == "0" || flag == "false" || flag == "no");
     }
     if (const char* v = getenv("ROSEWIRE_BOOTSTRAP_CA"); v && *v) cfg.bootstrapTlsCa = v;
+    if (const char* v = getenv("ROSEWIRE_BOOTSTRAP_FALLBACK_PORT"); v && *v)
+        cfg.bootstrapFallbackPort = uint16_t(std::atoi(v));
     if (const char* v = getenv("ROSEWIRE_HOSTED_URL"); v && *v) cfg.hostedRoomUrl = v;
     cfg.configDir = defaultConfigDir();
     cfg.shareDir = expandHome("~/RoseWire/shared");
@@ -124,6 +132,10 @@ int main(int argc, char** argv) {
         else if (a == "--bootstrap-tls") cfg.bootstrapTls = true;
         else if (a == "--no-bootstrap-tls") cfg.bootstrapTls = false;
         else if (a == "--bootstrap-ca") { if (!next(cfg.bootstrapTlsCa)) { usage(argv[0]); return 2; } }
+        else if (a == "--bootstrap-fallback") {
+            if (!next(v)) { usage(argv[0]); return 2; }
+            cfg.bootstrapFallbackPort = uint16_t(std::atoi(v.c_str()));
+        }
         else if (a == "--account-server") { if (!next(accountServer)) { usage(argv[0]); return 2; } }
         else if (a == "--hosted-url") { if (!next(cfg.hostedRoomUrl)) { usage(argv[0]); return 2; } }
         else if (a == "--port") { if (!next(v)) { usage(argv[0]); return 2; } cfg.listenPort = uint16_t(atoi(v.c_str())); }
@@ -159,13 +171,20 @@ int main(int argc, char** argv) {
     parseHostPort(bootstrap, host, bport, 9448);
     cfg.bootstrapHost = host;
     cfg.bootstrapPort = bport;
+    if (cfg.bootstrapFallbackPort == 0 && cfg.bootstrapTls) cfg.bootstrapFallbackPort = 9448;
 
     std::error_code ec;
     fs::create_directories(cfg.configDir, ec);
     fs::create_directories(cfg.shareDir, ec);
     fs::create_directories(cfg.downloadDir, ec);
 
+    // Windows uses the CA bundle embedded in the executable unless the user
+    // explicitly supplies one. Do not auto-load files: a stale or partial
+    // cacert.pem in the launch directory should not break a good build.
+    std::string caBundle = cfg.bootstrapTlsCa;
+
     cryptoInit();
+    logInfo("RoseWire build 2026-12-09-embedded-ca-443");
     Identity identity = Identity::loadOrCreate(cfg.configDir + "/identity.key");
     if (cfg.nickname.empty()) cfg.nickname = readNickname(cfg.configDir);
     if (cfg.nickname.empty()) cfg.nickname = "rose_" + identity.idHex().substr(0, 4);
@@ -222,7 +241,7 @@ int main(int argc, char** argv) {
     }
     io.Fonts->Build();
 
-    AccountClient account(accountServer, cfg.configDir);
+    AccountClient account(accountServer, cfg.configDir, caBundle);
     std::string accountError;
     bool sessionLoaded = account.loadSession(accountError);
     AuthUi auth(account, identity, sessionLoaded);

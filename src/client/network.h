@@ -33,6 +33,7 @@ class HostedRoomClient;
 struct ClientConfig {
     std::string bootstrapHost = "rosewire.network";
     uint16_t bootstrapPort = 9447;
+    uint16_t bootstrapFallbackPort = 0;
     std::string shareDir;
     std::string downloadDir;
     std::string configDir;
@@ -697,6 +698,7 @@ private:
     uint64_t nextFileSearchId_ = 1;
     uint64_t bootstrapRetryAt_ = 0;
     int bootstrapAttempts_ = 0;
+    bool usingBootstrapFallback_ = false;
     uint64_t lastPeerListRefresh_ = 0;
     uint64_t lastPing_ = 0;
     uint64_t lastStatePublish_ = 0;

@@ -14,14 +14,19 @@
 #include <iterator>
 #include <map>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#ifdef _WIN32
+#include <winsock2.h>
+#else
 #include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#endif
 
 namespace rw {
 namespace {
@@ -47,6 +52,14 @@ struct Client {
     std::vector<uint8_t> accountChallenge;
     uint64_t lastAccountCheck = 0;
     uint64_t lastHeard = 0;
+    bool counted = false;
+    bool proxyParsed = false;
+    std::vector<uint8_t> proxyBuf;
+};
+
+struct IpRate {
+    uint64_t windowStart = 0;
+    int count = 0;
 };
 
 using Circuit = std::pair<int, uint64_t>;
@@ -68,9 +81,10 @@ public:
                      unsigned(opts_.port), err.c_str());
             return 1;
         }
-        logInfo("RoseWire bootstrap listening on %s:%u (relay %s)",
+        logInfo("RoseWire bootstrap listening on %s:%u (relay %s, limits %d/%d/IP, %d/min/IP)",
                 opts_.host.empty() ? "0.0.0.0" : opts_.host.c_str(), unsigned(opts_.port),
-                opts_.relayEnabled ? "on" : "off");
+                opts_.relayEnabled ? "on" : "off", opts_.maxClients, opts_.maxClientsPerIp,
+                opts_.connectionsPerMinute);
 
         uint64_t lastPeerList = 0;
         uint64_t lastPing = 0;
@@ -80,19 +94,19 @@ public:
         while (!gStop) {
             std::vector<struct pollfd> pfds;
             std::vector<int> who;
-            pfds.push_back({listenFd_, POLLIN, 0});
+            pfds.push_back({(SOCKET)listenFd_, POLLIN, 0});
             who.push_back(-1);
             for (auto& [fd, c] : clients_) {
                 short ev = POLLIN;
                 if (!c->out.empty()) ev |= POLLOUT;
-                pfds.push_back({fd, ev, 0});
+                pfds.push_back({(SOCKET)fd, ev, 0});
                 who.push_back(fd);
             }
 
             int pr = poll(pfds.data(), pfds.size(), 200);
             if (pr < 0) {
-                if (errno == EINTR) continue;
-                logError("poll: %s", std::strerror(errno));
+                if (socketInterrupted(socketLastError())) continue;
+                logError("poll: %s", lastSocketError().c_str());
                 break;
             }
 
@@ -128,7 +142,8 @@ public:
             if (now - lastSweep > 10000) {
                 lastSweep = now;
                 for (auto& [fd, c] : clients_) {
-                    if (now - c->lastHeard > 90000) {
+                    uint64_t limit = c->registered ? 90000 : uint64_t(opts_.registerTimeoutMs);
+                    if (now - c->lastHeard > limit) {
                         logWarn("peer %s timed out", c->id.empty() ? c->ip.c_str() : shortId(c->id).c_str());
                         c->closing = true;
                     }
@@ -143,38 +158,121 @@ public:
         }
 
         for (auto& [fd, c] : clients_) {
-            if (fd >= 0) close(fd);
+            if (fd >= 0) closeSocket(fd);
         }
         clients_.clear();
-        if (listenFd_ >= 0) close(listenFd_);
+        if (listenFd_ >= 0) closeSocket(listenFd_);
         logInfo("bootstrap stopped");
         return 0;
     }
 
 private:
+    bool allowConnectionRate(const std::string& ip) {
+        uint64_t now = nowMs();
+        if (ipRates_.size() > 10000) {
+            for (auto it = ipRates_.begin(); it != ipRates_.end();) {
+                if (now - it->second.windowStart > 60000) it = ipRates_.erase(it);
+                else ++it;
+            }
+        }
+        IpRate& rate = ipRates_[ip];
+        if (now - rate.windowStart >= 60000) {
+            rate.windowStart = now;
+            rate.count = 0;
+        }
+        if (rate.count >= opts_.connectionsPerMinute) return false;
+        rate.count++;
+        return true;
+    }
+
+    bool countConnectionIp(Client& c) {
+        if (ipConnections_[c.ip] >= opts_.maxClientsPerIp || !allowConnectionRate(c.ip)) {
+            logWarn("rejecting bootstrap connection from %s (limits)", c.ip.c_str());
+            return false;
+        }
+        ipConnections_[c.ip]++;
+        c.counted = true;
+        return true;
+    }
+
     void acceptClients() {
         for (;;) {
             std::string ip;
             uint16_t port = 0;
             int fd = acceptConn(listenFd_, ip, port);
             if (fd < 0) break;
+            if (clients_.size() >= size_t(opts_.maxClients)) {
+                logWarn("rejecting bootstrap connection from %s (global limit)", ip.c_str());
+                closeSocket(fd);
+                continue;
+            }
             auto c = std::make_unique<Client>();
             c->fd = fd;
             c->ip = ip;
             c->remotePort = port;
             c->lastHeard = nowMs();
+            if (!opts_.proxyProtocol) {
+                if (!countConnectionIp(*c)) {
+                    closeSocket(fd);
+                    continue;
+                }
+            }
             logInfo("connection from %s:%u", ip.c_str(), unsigned(port));
             clients_[fd] = std::move(c);
         }
     }
 
+    bool parseProxyHeader(Client& c) {
+        if (c.proxyParsed) return true;
+        static const uint8_t marker[] = {'\r', '\n'};
+        auto end = std::search(c.proxyBuf.begin(), c.proxyBuf.end(),
+                               marker, marker + 2);
+        if (end == c.proxyBuf.end()) {
+            if (c.proxyBuf.size() > 256) {
+                logWarn("oversized PROXY header from %s", c.ip.c_str());
+                c.closing = true;
+                return false;
+            }
+            return false;
+        }
+        std::string line(c.proxyBuf.begin(), end);
+        std::vector<uint8_t> rest(end + 2, c.proxyBuf.end());
+        c.proxyBuf.clear();
+        std::istringstream in(line);
+        std::string proto, family, src, dst, sport, dport;
+        in >> proto >> family >> src >> dst >> sport >> dport;
+        if (proto != "PROXY" || src.empty() || src == "UNKNOWN") {
+            logWarn("invalid PROXY header from %s", c.ip.c_str());
+            c.closing = true;
+            return false;
+        }
+        c.ip = src;
+        c.remotePort = uint16_t(std::atoi(sport.c_str()));
+        c.proxyParsed = true;
+        if (!countConnectionIp(c)) {
+            c.closing = true;
+            return false;
+        }
+        logInfo("proxied client %s:%u", c.ip.c_str(), unsigned(c.remotePort));
+        if (!rest.empty()) c.parser.append(rest.data(), rest.size());
+        return true;
+    }
+
     void readClient(Client& c) {
         uint8_t buf[65536];
         for (;;) {
-            ssize_t n = recv(c.fd, buf, sizeof buf, 0);
+            ssize_t n = recv((SOCKET)c.fd, (char*)buf, sizeof buf, 0);
             if (n > 0) {
                 c.lastHeard = nowMs();
-                c.parser.append(buf, size_t(n));
+                if (opts_.proxyProtocol && !c.proxyParsed) {
+                    c.proxyBuf.insert(c.proxyBuf.end(), buf, buf + n);
+                    if (!parseProxyHeader(c)) {
+                        if (c.closing) return;
+                        continue;
+                    }
+                } else {
+                    c.parser.append(buf, size_t(n));
+                }
                 while (auto payload = c.parser.next()) {
                     handleMessage(c, *payload);
                     if (c.closing) return;
@@ -190,7 +288,7 @@ private:
                 c.closing = true;
                 return;
             }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+            if (socketWouldBlock(socketLastError())) return;
             c.closing = true;
             return;
         }
@@ -198,12 +296,12 @@ private:
 
     void flush(Client& c) {
         while (!c.out.empty()) {
-            ssize_t n = send(c.fd, c.out.data(), c.out.size(), MSG_NOSIGNAL);
+            ssize_t n = send((SOCKET)c.fd, (const char*)c.out.data(), int(c.out.size()), 0);
             if (n > 0) {
                 c.out.erase(c.out.begin(), c.out.begin() + n);
                 continue;
             }
-            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+            if (n < 0 && socketWouldBlock(socketLastError())) return;
             c.closing = true;
             return;
         }
@@ -211,7 +309,7 @@ private:
 
     void append(Client* c, const std::vector<uint8_t>& frame) {
         if (!c || c->closing) return;
-        if (c->out.size() + frame.size() > 256ull * 1024 * 1024) {
+        if (c->out.size() + frame.size() > opts_.maxOutBytes) {
             logWarn("outbound queue overflow for %s", c->ip.c_str());
             c->closing = true;
             return;
@@ -224,6 +322,7 @@ private:
     }
 
     void sendError(Client& c, const std::string& reason) {
+        logWarn("bootstrap error to %s: %s", c.ip.c_str(), reason.c_str());
         Writer w = message(Msg::Error);
         w.str(reason);
         sendPayload(c, w.data());
@@ -301,6 +400,8 @@ private:
         c.accountDeviceCert = accountCert;
 
         bool hasAccount = !accountId.empty() || !accountDeviceId.empty() || !accountCert.empty();
+        logInfo("register from %s id=%s account=%s",
+                c.ip.c_str(), shortId(c.id).c_str(), hasAccount ? "yes" : "no");
         if (hasAccount && (accountId.empty() || accountDeviceId.empty() || accountCert.empty())) {
             sendError(c, "malformed account binding");
             c.closing = true;
@@ -308,6 +409,7 @@ private:
         }
         if (hasAccount && verifier_.enabled()) {
             c.accountChallenge = randomBytes(32);
+            logInfo("sending account challenge to %s", c.ip.c_str());
             Writer w = message(Msg::RegisterChallenge);
             w.bytes(c.accountChallenge);
             sendPayload(c, w.data());
@@ -810,6 +912,13 @@ private:
             }
             for (uint64_t cid : cids) closeCircuit(c.fd, cid, true);
 
+            if (c.counted) {
+                auto iit = ipConnections_.find(c.ip);
+                if (iit != ipConnections_.end()) {
+                    if (--iit->second <= 0) ipConnections_.erase(iit);
+                }
+                c.counted = false;
+            }
             if (c.registered) {
                 auto bi = byId_.find(c.id);
                 if (bi != byId_.end() && bi->second == c.fd) byId_.erase(bi);
@@ -820,7 +929,7 @@ private:
                 }
                 logInfo("peer %s disconnected", shortId(c.id).c_str());
             }
-            close(c.fd);
+            closeSocket(c.fd);
             it = clients_.erase(it);
         }
         if (changed) broadcastPeerList();
@@ -830,6 +939,8 @@ private:
     AccountVerifier verifier_;
     int listenFd_ = -1;
     std::unordered_map<int, std::unique_ptr<Client>> clients_;
+    std::unordered_map<std::string, int> ipConnections_;
+    std::unordered_map<std::string, IpRate> ipRates_;
     std::unordered_map<std::string, int> byId_;
     std::map<Circuit, int> relays_;
     std::map<std::string, ChannelManifest> channels_;
@@ -841,7 +952,9 @@ private:
 } // namespace
 
 int runBootstrap(const BootstrapOptions& opts) {
+#ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);
+#endif
     signal(SIGINT, onSignal);
     signal(SIGTERM, onSignal);
     BootstrapServer server(opts);

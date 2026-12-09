@@ -1,4 +1,5 @@
 #include "client/account.h"
+#include "client/ca_bundle.h"
 #include "core/util.h"
 
 #include <nlohmann/json.hpp>
@@ -7,6 +8,7 @@
 #include <sodium.h>
 
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <stdexcept>
 #include <fstream>
@@ -73,8 +75,10 @@ uint64_t solveRegistrationProof(const std::vector<uint8_t>& challenge, int diffi
 
 } // namespace
 
-AccountClient::AccountClient(std::string serverUrl, std::string configDir)
-    : serverUrl_(trimUrl(std::move(serverUrl))), configDir_(std::move(configDir)) {
+AccountClient::AccountClient(std::string serverUrl, std::string configDir,
+                             std::string caBundle)
+    : serverUrl_(trimUrl(std::move(serverUrl))), configDir_(std::move(configDir)),
+      caBundle_(std::move(caBundle)) {
     static bool curlInit = false;
     if (!curlInit) {
         curl_global_init(CURL_GLOBAL_DEFAULT);
@@ -110,6 +114,17 @@ bool AccountClient::request(const std::string& method, const std::string& path,
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 20L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "RoseWire/0.1");
+    if (!caBundle_.empty()) {
+        curl_easy_setopt(curl, CURLOPT_CAINFO, caBundle_.c_str());
+    } else {
+#ifdef _WIN32
+        struct curl_blob blob {};
+        blob.data = const_cast<char*>(embeddedCaBundlePem());
+        blob.len = strlen(embeddedCaBundlePem());
+        blob.flags = CURL_BLOB_COPY;
+        curl_easy_setopt(curl, CURLOPT_CAINFO_BLOB, &blob);
+#endif
+    }
     if (method == "POST") {
         curl_easy_setopt(curl, CURLOPT_POST, 1L);
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.c_str());

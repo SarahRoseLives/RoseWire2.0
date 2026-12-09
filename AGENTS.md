@@ -162,9 +162,13 @@ hashes, and accepts `--transport tcp|webrtc|turn`.
   The deployed binaries were built from uncommitted local code and are not
   automatically updated by pushing to git.
 - **Bootstrap**: the desktop client defaults to TLS at
-  `rosewire.network:9448`, terminated by nginx stream and proxied to the local
-  bootstrap on 9447. The production bootstrap binds loopback-only, so plaintext
-  9447 is local/legacy only. The bootstrap
+  `rosewire.network:443`, using a custom ALPN routed by nginx to the bootstrap
+  TLS listener; browsers keep using the same port for HTTPS. Direct TLS
+  listeners remain on 9448 and 8443. The production bootstrap binds
+  loopback-only, so plaintext 9447 is local/legacy only. nginx sends PROXY v1
+  for the direct TLS listeners and the bootstrap runs with `--proxy-protocol`.
+  Default limits are 2,000 global clients, 20 per IP, 120 attempts/IP/minute,
+  and a 20-second registration timeout. The bootstrap
   sees identities, addresses, nicknames, channel metadata, and relay/signalling
   metadata. It must never receive chat/file plaintext.
 - **Identity**: Ed25519 seed is stored in `<config>/identity.key`. Handle changes
@@ -229,19 +233,22 @@ hashes, and accepts `--transport tcp|webrtc|turn`.
 
 ## Known gaps
 
-- No Windows client/build yet.
+- A Windows x86-64 cross-build exists and passes Wine
+  bootstrap/headless/GUI/TLS smoke tests; physical Windows, installer, and code
+  signing are not done.
 - `rosewire-headless` is still v1 and cannot authenticate to an
   account-bound bootstrap.
 - Hosted rooms are ephemeral and durable membership/roles are implemented, but
   active presence is still connection-based. Private hosted rooms, content
   moderation, donation privileges, ASN-level abuse controls, and broader
   automated signup tooling are not implemented yet.
-- Inbound connection budget is incomplete.
+- Inbound P2P connection budgeting is incomplete; bootstrap-side global/per-IP
+  limits are in place.
 - No 100-client WebRTC/TURN load test. TCP and direct-WebRTC concurrent
   transfers pass; high-concurrency TURN still shows relay/link failures in the
   single-process harness.
-- No public-launch legal/privacy/abuse docs, packaging, code signing, TLS
-  bootstrap, or operational monitoring.
+- No public-launch legal/privacy/abuse docs, packaging, code signing, or
+  external alerting.
 - No moderation beyond local block/mute; public rooms are cooperative.
 - Old `README` may contain details that move to `docs/`; keep user-facing docs
   honest and current.

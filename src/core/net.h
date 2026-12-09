@@ -2,9 +2,21 @@
 #include <cstdint>
 #include <string>
 
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#ifndef poll
+#define poll WSAPoll
+#endif
+#else
+#include <poll.h>
+using SOCKET = int;
+#endif
+
 namespace rw {
 
 bool setNonBlocking(int fd);
+bool setBlocking(int fd);
 bool setReuseAddr(int fd);
 bool setNoDelay(int fd);
 bool setKeepAlive(int fd);
@@ -27,5 +39,17 @@ bool parseHostPort(const std::string& text, std::string& host, uint16_t& port,
                    uint16_t defaultPort);
 
 std::string lastSocketError();
+int socketLastError();
+bool socketWouldBlock(int code);
+bool socketInterrupted(int code);
+
+// Socket close wrapper: close() on POSIX, closesocket() on Windows.
+void closeSocket(int fd);
+
+// Wake-pipe abstraction. POSIX uses a pipe; Windows uses connected UDP sockets.
+int createWakePair(int fds[2]);
+void wakeSignal(int fd);
+void drainWake(int fd);
+void closeWakePair(int fds[2]);
 
 } // namespace rw

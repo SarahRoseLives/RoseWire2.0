@@ -22,6 +22,9 @@ void usage(const char* argv0) {
         "RoseWire headless peer (no GUI)\n"
         "Usage: %s [--bootstrap host:port] --nick NAME [options]\n"
         "  --bootstrap <host:port> bootstrap server (default rosewire.network:9447)\n"
+        "  --bootstrap-tls      use TLS for the bootstrap link\n"
+        "  --bootstrap-fallback <port> try this TLS port after repeated failures\n"
+        "  --bootstrap-ca <file> CA bundle for bootstrap TLS\n"
         "  --share <dir>          shared directory\n"
         "  --downloads <dir>      download directory\n"
         "  --config <dir>         identity/config directory\n"
@@ -48,8 +51,13 @@ void usage(const char* argv0) {
 }
 
 std::string defaultConfigDir() {
+#ifdef _WIN32
+    const char* appdata = getenv("APPDATA");
+    return std::string(appdata ? appdata : ".") + "/RoseWire";
+#else
     const char* home = getenv("HOME");
     return std::string(home ? home : ".") + "/.config/rosewire";
+#endif
 }
 
 uint64_t nowMsLocal() { return nowMs(); }
@@ -77,6 +85,9 @@ int main(int argc, char** argv) {
         };
         std::string v;
         if (a == "--bootstrap") { if (!next(bootstrap)) { usage(argv[0]); return 2; } }
+        else if (a == "--bootstrap-tls") cfg.bootstrapTls = true;
+        else if (a == "--bootstrap-fallback") { if (!next(v)) { usage(argv[0]); return 2; } cfg.bootstrapFallbackPort = uint16_t(std::atoi(v.c_str())); }
+        else if (a == "--bootstrap-ca") { if (!next(cfg.bootstrapTlsCa)) { usage(argv[0]); return 2; } }
         else if (a == "--nick") { if (!next(cfg.nickname)) { usage(argv[0]); return 2; } }
         else if (a == "--share") { if (!next(cfg.shareDir)) { usage(argv[0]); return 2; } cfg.shareDir = expandHome(cfg.shareDir); }
         else if (a == "--downloads") { if (!next(cfg.downloadDir)) { usage(argv[0]); return 2; } cfg.downloadDir = expandHome(cfg.downloadDir); }

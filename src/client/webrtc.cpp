@@ -8,8 +8,6 @@
 #include <mutex>
 #include <variant>
 
-#include <unistd.h>
-
 namespace rw {
 namespace {
 
@@ -60,10 +58,7 @@ void NetworkClient::enqueueRtc(RtcEvent&& e) {
         std::lock_guard<std::mutex> lk(rtcMu_);
         rtcEvents_.push_back(std::move(e));
     }
-    if (running_.load(std::memory_order_relaxed) && wakePipe_[1] >= 0) {
-        char b = 1;
-        (void)!write(wakePipe_[1], &b, 1);
-    }
+    if (running_.load(std::memory_order_relaxed)) wakeSignal(wakePipe_[1]);
 }
 
 void NetworkClient::drainRtcEvents() {

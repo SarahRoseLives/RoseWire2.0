@@ -19,7 +19,9 @@
 #include <map>
 #include <set>
 
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 namespace rw {
 namespace {
@@ -37,7 +39,11 @@ bool containsCI(const std::string& hay, const std::string& needle) {
 std::string timeOf(uint64_t ms) {
     time_t t = time_t(ms / 1000);
     struct tm tmv;
+#ifdef _WIN32
+    localtime_s(&tmv, &t);
+#else
     localtime_r(&t, &tmv);
+#endif
     char buf[8];
     std::strftime(buf, sizeof buf, "%H:%M", &tmv);
     return buf;
@@ -85,15 +91,23 @@ bool peerInChannel(const ChannelState& ch, const std::string& peerId) {
 bool peerOnline(const NetPeer& p) { return p.online || p.route != RouteKind::Offline; }
 
 void playDmSound() {
+#ifdef _WIN32
+    return;
+#else
     const char* sound = "/usr/share/sounds/freedesktop/stereo/message.oga";
     if (access(sound, R_OK) == 0 && access("/usr/bin/paplay", X_OK) == 0) {
         std::system("paplay /usr/share/sounds/freedesktop/stereo/message.oga >/dev/null 2>&1 &");
     } else {
         std::system("canberra-gtk-play -i message >/dev/null 2>&1 &");
     }
+#endif
 }
 
 void showDmDesktopNotification(const std::string& label) {
+#ifdef _WIN32
+    (void)label;
+    return;
+#else
     if (!getenv("DISPLAY") && !getenv("WAYLAND_DISPLAY")) return;
     std::string safe;
     for (char c : label) {
@@ -104,6 +118,7 @@ void showDmDesktopNotification(const std::string& label) {
     std::string cmd = "notify-send -a RoseWire 'RoseWire' 'New direct message from " + safe +
                       "' >/dev/null 2>&1 &";
     std::system(cmd.c_str());
+#endif
 }
 
 } // namespace
@@ -299,6 +314,9 @@ void App::drawMenuBar(NetState& st) {
     }
     if (ImGui::BeginMenu("Network")) {
         ImGui::TextDisabled("Bootstrap: %s:%u", st.bootstrapHost.c_str(), unsigned(st.bootstrapPort));
+        ImGui::TextDisabled("Status: %s", st.bootstrapOnline
+                                             ? "online"
+                                             : (st.lastError.empty() ? "connecting" : st.lastError.c_str()));
         ImGui::TextDisabled("Identity: ed25519:%s", shortId(st.localId, 4, 4).c_str());
         if (!accountLabel_.empty()) {
             ImGui::TextDisabled("Account: @%s%s", accountLabel_.c_str(),
@@ -638,7 +656,11 @@ void App::drawDirectChat(NetState& st, const std::string& peerId) {
             {
                 time_t t = time_t(m.ts / 1000);
                 struct tm tmv;
+#ifdef _WIN32
+                localtime_s(&tmv, &t);
+#else
                 localtime_r(&t, &tmv);
+#endif
                 char buf[8];
                 std::strftime(buf, sizeof buf, "%H:%M", &tmv);
                 ts = buf;
