@@ -14,9 +14,11 @@ network admin, account-bound bootstrap admission, account-bound direct P2P HELLO
 proof-of-work registration, server-authoritative hosted rooms, durable room
 membership/roles, and direct messages. Channels and mesh are still v1. The
 latest local TCP-only load test passed with 100 concurrent clients and zero
-missing messages, but WebRTC/TURN, hosted-room load testing, private hosted
-rooms, file-transfer load, broader abuse tooling, packaging, and public
-operations are not finished.
+missing messages. Local hosted-room load tests also passed with 100 clients and
+500 messages; a separate 100-client run passed a control-service restart and
+post-restart delivery. WebRTC/TURN, TURN file transfers,
+private hosted rooms, broader abuse tooling, packaging, and public operations
+are not finished.
 
 ## Ground rules
 
@@ -87,11 +89,17 @@ keys, bootstrap presence, mesh chat, and mesh search.
 ```sh
 ./build/rosewire-loadtest --clients 100 --messages 5 --wait 90
 ./build/rosewire-loadtest --clients 50 --messages 1 --webrtc
+./build/rosewire-loadtest --hosted --clients 100 --messages 5 --wait 120 \
+  --account-url http://127.0.0.1:8080 \
+  --hosted-url ws://127.0.0.1:8080/v2/rooms
 ```
 
 Default is TCP-only for repeatable local results. The harness starts its own
 bootstrap, joins the built-in channel, waits for readiness, sends messages, and
-reports delivery, latency percentiles, and RSS.
+reports delivery, latency percentiles, and RSS. With `--hosted` it registers
+one account per client and waits for hosted promotion. Add
+`--restart-cmd 'systemctl restart rosewire-control'` to test reconnect and a
+second delivery round against the new ephemeral room state.
 
 ## Layout
 

@@ -1,3 +1,4 @@
+#include "client/account.h"
 #include "client/network.h"
 #include "core/channel.h"
 #include "core/crypto.h"
@@ -38,15 +39,29 @@ int main(int argc, char** argv) {
     int messages = 1;
     int waitSec = 60;
     bool webrtc = false;
+    bool hosted = false;
+    std::string accountUrl = "http://127.0.0.1:8080";
+    std::string hostedUrl = "ws://127.0.0.1:8080/v2/rooms";
+    std::string restartCmd;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--clients" && i + 1 < argc) clients = std::atoi(argv[++i]);
         else if (a == "--messages" && i + 1 < argc) messages = std::atoi(argv[++i]);
         else if (a == "--wait" && i + 1 < argc) waitSec = std::atoi(argv[++i]);
         else if (a == "--webrtc") webrtc = true;
+        else if (a == "--hosted") hosted = true;
+        else if (a == "--account-url" && i + 1 < argc) accountUrl = argv[++i];
+        else if (a == "--hosted-url" && i + 1 < argc) hostedUrl = argv[++i];
+        else if (a == "--restart-cmd" && i + 1 < argc) restartCmd = argv[++i];
     }
     if (clients < 2 || clients > 200 || messages < 1 || messages > 10) {
-        std::fprintf(stderr, "usage: %s [--clients 2..200] [--messages 1..10] [--wait seconds]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s [--clients 2..200] [--messages 1..10] [--wait seconds] "
+                             "[--hosted --account-url URL --hosted-url URL [--restart-cmd CMD]]\n",
+                     argv[0]);
+        return 2;
+    }
+    if (!restartCmd.empty() && !hosted) {
+        std::fprintf(stderr, "--restart-cmd requires --hosted\n");
         return 2;
     }
     setLogQuiet(true);
@@ -83,17 +98,40 @@ int main(int argc, char** argv) {
     std::this_thread::sleep_for(std::chrono::milliseconds(400));
 
     std::vector<Identity> ids;
+    std::vector<AccountInfo> accounts;
     std::vector<std::unique_ptr<NetworkClient>> nets;
     std::vector<ClientConfig> cfgs;
     ids.reserve(clients);
+    accounts.reserve(clients);
     nets.reserve(clients);
     cfgs.reserve(clients);
-
-    auto startAt = std::chrono::steady_clock::now();
     for (int i = 0; i < clients; ++i) {
         Identity id = Identity::generate();
         id.nickname = "n" + std::to_string(i);
         ids.push_back(id);
+    }
+    if (hosted) {
+        std::printf("REGISTER count=%d account_url=%s\n", clients, accountUrl.c_str());
+        std::fflush(stdout);
+        for (int i = 0; i < clients; ++i) {
+            AccountClient account(accountUrl, (base / ("c" + std::to_string(i)) / "cfg").string());
+            std::string err;
+            std::string handle = "load_" + randomHex(5);
+            if (!account.registerAccount(handle, "correct horse battery", ids[size_t(i)], err)) {
+                std::fprintf(stderr, "client %d account registration failed: %s\n", i, err.c_str());
+                kill(bpid, SIGTERM);
+                waitpid(bpid, nullptr, 0);
+                fs::remove_all(base);
+                return 1;
+            }
+            ids[size_t(i)].nickname = account.info().handle;
+            accounts.push_back(account.info());
+        }
+    }
+
+    auto startAt = std::chrono::steady_clock::now();
+    for (int i = 0; i < clients; ++i) {
+        Identity id = ids[size_t(i)];
         ClientConfig cfg;
         cfg.bootstrapHost = "127.0.0.1";
         cfg.bootstrapPort = port;
@@ -101,6 +139,13 @@ int main(int argc, char** argv) {
         cfg.downloadDir = (base / ("c" + std::to_string(i)) / "dl").string();
         cfg.configDir = (base / ("c" + std::to_string(i)) / "cfg").string();
         cfg.nickname = id.nickname;
+        if (hosted) {
+            cfg.accountId = accounts[size_t(i)].accountId;
+            cfg.accountDeviceId = accounts[size_t(i)].deviceId;
+            cfg.accountDeviceCert = accounts[size_t(i)].deviceCert;
+            cfg.accountSigningKey = accounts[size_t(i)].serverSigningKey;
+            cfg.hostedRoomUrl = hostedUrl;
+        }
         cfg.stunServer = "none";
         cfg.enableWebrtc = webrtc;
         cfg.meshEnter = 32;
@@ -122,14 +167,16 @@ int main(int argc, char** argv) {
     }
     auto started = std::chrono::steady_clock::now();
     std::string builtin = channelIdHex(builtinChannelManifest().id);
-    bool useMesh = clients > 32;
+    bool useMesh = !hosted && clients > 32;
     for (auto& n : nets) n->joinPublicChannel(builtin);
 
     auto isReady = [&](NetworkClient& n) {
         std::lock_guard<std::mutex> lk(n.mutex());
         for (auto& ch : n.state().channels) {
             if (channelIdHex(ch.manifest.id) != builtin || !ch.joined) continue;
-            return !useMesh || ch.meshActive;
+            if (useMesh && !ch.meshActive) return false;
+            if (hosted && !(ch.hostedActive && ch.hostedKeyValid)) return false;
+            return true;
         }
         return false;
     };
@@ -146,11 +193,11 @@ int main(int argc, char** argv) {
     }
     auto readyAt = std::chrono::steady_clock::now();
     if (ready != clients) {
-        std::printf("LOAD clients=%d ready=%d/%d ready_ms=%lld use_mesh=%d\n", clients, ready,
-                    clients,
+        std::printf("LOAD clients=%d ready=%d/%d ready_ms=%lld use_mesh=%d hosted=%d\n",
+                    clients, ready, clients,
                     (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
                         readyAt - started).count(),
-                    useMesh ? 1 : 0);
+                    useMesh ? 1 : 0, hosted ? 1 : 0);
         for (auto& n : nets) n->stop();
         kill(bpid, SIGTERM);
         waitpid(bpid, nullptr, 0);
@@ -232,8 +279,8 @@ int main(int argc, char** argv) {
     }
     int totalMessages = clients * messages;
     int received = totalMessages * clients - totalMissing;
-    std::printf("LOAD clients=%d messages_per_client=%d total_messages=%d use_mesh=%d\n", clients,
-                messages, totalMessages, useMesh ? 1 : 0);
+    std::printf("LOAD clients=%d messages_per_client=%d total_messages=%d use_mesh=%d hosted=%d\n",
+                clients, messages, totalMessages, useMesh ? 1 : 0, hosted ? 1 : 0);
     std::printf("READY ready=%d/%d start_ms=%lld ready_ms=%lld\n", ready, clients,
                 (long long)std::chrono::duration_cast<std::chrono::milliseconds>(started - startAt)
                     .count(),
@@ -246,9 +293,93 @@ int main(int argc, char** argv) {
                 (unsigned long long)pct(0.99), (unsigned long long)(lat.empty() ? 0 : lat.back()));
     std::printf("RSS peak_self=%zuKB bootstrap=%zuKB\n", peakRss, rssKb(bpid));
 
+    bool restartOk = true;
+    if (!restartCmd.empty()) {
+        std::vector<uint64_t> beforeSeq(size_t(clients), 0);
+        for (int i = 0; i < clients; ++i) {
+            std::lock_guard<std::mutex> lk(nets[size_t(i)]->mutex());
+            for (auto& ch : nets[size_t(i)]->state().channels) {
+                if (channelIdHex(ch.manifest.id) == builtin) beforeSeq[size_t(i)] = ch.hostedSequence;
+            }
+        }
+        std::printf("RESTART command=%s\n", restartCmd.c_str());
+        std::fflush(stdout);
+        int rc = std::system(restartCmd.c_str());
+        if (rc != 0) {
+            std::printf("RESTART failed exit=%d\n", rc);
+            restartOk = false;
+        }
+        std::this_thread::sleep_for(std::chrono::seconds(2));
+        auto recoverStart = std::chrono::steady_clock::now();
+        auto recoverDeadline = recoverStart + std::chrono::seconds(waitSec);
+        int recovered = 0;
+        while (restartOk && std::chrono::steady_clock::now() < recoverDeadline) {
+            recovered = 0;
+            for (int i = 0; i < clients; ++i) {
+                std::lock_guard<std::mutex> lk(nets[size_t(i)]->mutex());
+                for (auto& ch : nets[size_t(i)]->state().channels) {
+                    if (channelIdHex(ch.manifest.id) != builtin) continue;
+                    if (ch.hostedActive && ch.hostedKeyValid &&
+                        ch.hostedSequence != beforeSeq[size_t(i)])
+                        ++recovered;
+                }
+            }
+            if (recovered == clients) break;
+            peakRss = std::max(peakRss, rssKb());
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        long long recoverMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now() - recoverStart)
+                                  .count();
+        std::printf("RECONNECT ready=%d/%d elapsed_ms=%lld\n", recovered, clients, recoverMs);
+        if (recovered != clients) {
+            restartOk = false;
+        } else {
+            auto restartSendStart = std::chrono::steady_clock::now();
+            for (int i = 0; i < clients; ++i) {
+                nets[size_t(i)]->sendChannelChat(builtin, "restart-" + std::to_string(i));
+            }
+            std::vector<std::set<std::string>> restartSeen(static_cast<size_t>(clients));
+            int restartMissing = 0;
+            int restartElapsed = -1;
+            auto restartDeadline = restartSendStart + std::chrono::seconds(waitSec);
+            while (std::chrono::steady_clock::now() < restartDeadline) {
+                int complete = 0;
+                restartMissing = 0;
+                for (int i = 0; i < clients; ++i) {
+                    std::lock_guard<std::mutex> lk(nets[size_t(i)]->mutex());
+                    for (auto& ch : nets[size_t(i)]->state().channels) {
+                        if (channelIdHex(ch.manifest.id) != builtin) continue;
+                        for (auto& m : ch.messages) {
+                            if (m.text.rfind("restart-", 0) == 0)
+                                restartSeen[size_t(i)].insert(m.text);
+                        }
+                    }
+                    for (int j = 0; j < clients; ++j) {
+                        if (!restartSeen[size_t(i)].count("restart-" + std::to_string(j)))
+                            ++restartMissing;
+                    }
+                    if (restartMissing == 0) ++complete;
+                }
+                if (complete == clients) {
+                    restartElapsed = int(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                             std::chrono::steady_clock::now() - restartSendStart)
+                                             .count());
+                    break;
+                }
+                peakRss = std::max(peakRss, rssKb());
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            }
+            std::printf("RESTART_DELIVERY received=%d expected=%d missing=%d elapsed_ms=%d\n",
+                        clients * clients - restartMissing, clients * clients, restartMissing,
+                        restartElapsed);
+            if (restartMissing != 0 || restartElapsed < 0) restartOk = false;
+        }
+    }
+
     for (auto& n : nets) n->stop();
     kill(bpid, SIGTERM);
     waitpid(bpid, nullptr, 0);
     fs::remove_all(base);
-    return totalMissing == 0 ? 0 : 1;
+    return totalMissing == 0 && restartOk ? 0 : 1;
 }

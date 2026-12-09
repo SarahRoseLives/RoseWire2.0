@@ -250,6 +250,26 @@ cd services/control && go test ./...
 ROSEWIRE_ACCOUNT_URL=http://127.0.0.1:8080 ./build/rosewire-accounttest
 
 ./build/rosewire-loadtest --clients 100 --messages 5 --wait 90
+./build/rosewire-loadtest --hosted --clients 100 --messages 5 --wait 120 \
+  --account-url http://127.0.0.1:8080 \
+  --hosted-url ws://127.0.0.1:8080/v2/rooms
+```
+
+For hosted runs the harness registers one account per client, joins the
+built-in public channel, waits for server promotion, sends through the hosted
+hub, and reports fan-out delivery. Add `--restart-cmd 'systemctl restart
+rosewire-control'` to run a second delivery round after a control-service
+restart. The restart test also confirms clients accept the new ephemeral room
+state and epoch.
+
+For local 100-client hosted runs, raise the local limits, for example:
+
+```sh
+REGISTRATION_MODE=open REGISTER_POW_DIFFICULTY=12 \
+REGISTER_PER_HOUR=1000 REGISTER_PER_IP_PER_DAY=1000 \
+REGISTER_CHALLENGE_PER_HOUR=1000 LOGIN_PER_HOUR=1000 \
+LOGIN_PER_HANDLE_PER_HOUR=1000 ROOM_CONNS_PER_IP=1000 \
+ROOM_CONNS_PER_ACCOUNT=200 ./rosewire-control
 ```
 
 Recent local TCP-only results:
@@ -263,6 +283,18 @@ Recent local TCP-only results:
 
 `--webrtc` enables WebRTC in the load harness. These are local results, not
 public-internet or file-transfer benchmarks.
+
+Recent local hosted-room results:
+
+| Clients | Messages/client | Missing | Ready | Delivery p95 | Peak RSS |
+|---:|---:|---:|---:|---:|---:|
+| 30 | 1 | 0 | 520 ms | 52 ms | 30 MB |
+| 100 | 1 | 0 | 10.2 s | 99 ms | 184 MB |
+| 100 | 5 | 0 | 8.8 s | 81 ms | 172 MB |
+| 100 + restart | 1 | 0 | 8.8 s reconnect | 551 ms post-restart | 177 MB |
+
+Registration time is included in readiness; delivery latency starts after all
+clients are promoted.
 
 Account/hosted integration tests, requiring a running control service:
 

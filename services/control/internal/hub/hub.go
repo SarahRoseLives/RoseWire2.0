@@ -500,10 +500,12 @@ func (s *Server) room(ctx context.Context, id string) (*room, error) {
 	rm := &room{
 		clients: make(map[*client]struct{}),
 		mode:    "p2p",
-		seq:     1,
-		epoch:   1,
-		salt:    salt,
-		epochs:  map[uint64]string{1: salt},
+		// State is ephemeral. Seed the sequence from wall time so clients
+		// accept the new state after a control-service restart.
+		seq:    uint64(time.Now().UnixNano()),
+		epoch:  1,
+		salt:   salt,
+		epochs: map[uint64]string{1: salt},
 	}
 	s.rooms[id] = rm
 	return rm, nil

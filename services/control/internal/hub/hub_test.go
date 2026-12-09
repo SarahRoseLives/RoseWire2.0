@@ -46,7 +46,7 @@ func TestRoomsAreEphemeral(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if rm.mode != "p2p" || rm.seq != 1 || rm.epoch != 1 || rm.salt == "" {
+	if rm.mode != "p2p" || rm.seq == 0 || rm.epoch != 1 || rm.salt == "" {
 		t.Fatalf("unexpected new room state: %+v", rm)
 	}
 	if rm.epochs[1] != rm.salt {
