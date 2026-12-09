@@ -1,0 +1,16 @@
+[Unit]
+Description=RoseWire control database backup
+After=postgresql.service
+Requires=postgresql.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/rosewire-backup
+User=root
+Group=root
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadOnlyPaths=/etc/rosewire-control.env
+ReadWritePaths=/var/backups/rosewire

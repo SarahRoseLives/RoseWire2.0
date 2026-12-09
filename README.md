@@ -16,9 +16,10 @@ servers, testing, and NAT/load experiments.
 > return to P2P below 24. Hosted rooms are live-only: they relay encrypted chat
 > while members are present and do not keep message history. Durable room
 > membership/roles and Room Owner controls are in the C++ client. Registration
-> has proof-of-work, open/closed registration modes, and per-IP/account quotas. Channels and
-> mesh are otherwise still v1. Private hosted rooms, file-transfer load, and
-> broader abuse tooling are unfinished. Do not treat this as public-launch ready.
+> has proof-of-work, open/closed registration modes, and per-IP/account quotas.
+> Channels and mesh are otherwise still v1. Private hosted rooms,
+> high-concurrency TURN, and broader abuse tooling are unfinished. Do not treat
+> this as public-launch ready.
 
 ![RoseWire](docs/screenshot.png)
 
@@ -231,18 +232,22 @@ live; older rooms pause and show **Activate**.
 
 ## TURN
 
-`scripts/turn-debian.sh` installs and configures coturn on a Debian VPS. Clients
-accept `--turn`, `--turn-user`, and `--turn-pass`, or the persistent
-`<config>/turn.conf`:
+`scripts/turn-debian.sh` installs coturn in TURN REST secret mode on a Debian
+VPS. Put the generated secret in the control service environment:
 
-```ini
-url=turn:turn.rosewire.network:3478
-user=rosewire
-pass=replace-with-the-password
+```sh
+TURN_URL=turn:turn.rosewire.network:3478
+TURN_SECRET=<shared coturn secret>
+TURN_TTL=24h
 ```
 
-TURN credentials are static today. Keep the config `0600`; do not commit it.
-Relayed WebRTC is rate-limited to roughly 640 KiB/s for stability.
+The C++ client fetches a short-lived username/password from
+`GET /v2/turn-credentials` after login; the secret never reaches the client.
+Manual `--turn`, `--turn-user`, and `--turn-pass` or `<config>/turn.conf` remain
+available for a separate local/static TURN server and legacy tools. The
+production coturn deployment uses secret mode and will reject static
+credentials. Keep manual credentials `0600`; do not commit them. Relayed WebRTC is rate-limited to roughly 320 KiB/s
+per link for stability.
 
 ## Testing and load
 
@@ -256,6 +261,13 @@ ROSEWIRE_ACCOUNT_URL=http://127.0.0.1:8080 ./build/rosewire-accounttest
 ./build/rosewire-loadtest --hosted --clients 100 --messages 5 --wait 120 \
   --account-url http://127.0.0.1:8080 \
   --hosted-url ws://127.0.0.1:8080/v2/rooms
+./build/rosewire-loadtest --webrtc --clients 50 --messages 1 --wait 120
+
+./build/rosewire-transferloadtest --clients 10 --file-size-mb 16 --transport tcp
+./build/rosewire-transferloadtest --clients 10 --file-size-mb 8 --transport webrtc
+./build/rosewire-transferloadtest --clients 4 --file-size-mb 4 --transport turn \
+  --turn "$ROSEWIRE_TURN_URL" --turn-user "$ROSEWIRE_TURN_USER" \
+  --turn-pass "$ROSEWIRE_TURN_PASS"
 ```
 
 For hosted runs the harness registers one account per client, joins the
@@ -299,6 +311,26 @@ Recent local hosted-room results:
 Registration time is included in readiness; delivery latency starts after all
 clients are promoted.
 
+Recent local file-transfer results:
+
+| Transport | Clients | File size | Transfers | Missing/failed | Throughput |
+|---|---:|---:|---:|---:|---:|
+| TCP | 10 | 16 MiB | 9 | 0 | 98.6 MiB/s |
+| WebRTC | 10 | 8 MiB | 9 | 0 | 20.6 MiB/s |
+| WebRTC | 10 | 16 MiB | 9 | 0 | 20.8 MiB/s |
+| TURN | 10 | 2 MiB | 9 | 0 | 1.9–2.1 MiB/s |
+| TURN | 4 | 4 MiB | 3 | 0 | 0.9 MiB/s |
+
+The transfer harness creates one source file, hashes it, downloads it from the
+source to every other client, verifies every downloaded hash, and reports
+throughput and RSS. Direct WebRTC and TCP are stable at these sizes. TURN is
+stable for small concurrent runs; larger TURN runs (for example 10 clients ×
+8 MiB) still show relay/link failures in a single harness process and need a
+separate-process test or more relay capacity.
+
+A 50-client WebRTC chat run delivered 2,500/2,500 messages with p95 125 ms and
+~100 MB RSS.
+
 Account/hosted integration tests, requiring a running control service:
 
 ```sh
@@ -308,6 +340,22 @@ ROSEWIRE_ACCOUNT_URL=https://rosewire.network ./build/rosewire-hostedroomtest
 
 `rosewire-hostednettest` needs a control service configured with
 `ROOM_HOST_ENTER=1 ROOM_HOST_LEAVE=0` and a local account-bound bootstrap.
+
+## Production operations
+
+The control database is backed up nightly by `rosewire-backup.timer` using
+`scripts/backup-rosewire.sh`. It writes compressed custom-format dumps to
+`/var/backups/rosewire`, keeps 14 days by default, and is safe to inspect with:
+
+```sh
+pg_restore --list /var/backups/rosewire/rosewire-control-<timestamp>.dump
+```
+
+Install the unit files from `deploy/systemd/` on the host and enable
+`rosewire-backup.timer`. TURN uses a shared REST secret (`TURN_SECRET`) between
+coturn and the control service; clients fetch per-account, time-limited
+credentials through `/v2/turn-credentials`. Backups and TURN credentials must
+not be committed to the repository.
 
 ## Security model, briefly
 
@@ -358,7 +406,8 @@ ROSEWIRE_ACCOUNT_URL=https://rosewire.network ./build/rosewire-hostedroomtest
 - No public-launch privacy/terms/abuse/security docs or operator tooling.
 - Bootstrap transport is plaintext; TLS and stronger rate limits are pending.
 - Inbound connection budgeting is incomplete.
-- No live 100-client WebRTC/TURN or concurrent file-transfer load test.
+- No 100-client WebRTC/TURN load test. Concurrent file-transfer tests pass for
+  TCP and direct WebRTC; high-concurrency TURN still shows relay/link failures.
 - Anti-entropy replay is implemented but not yet tested under real packet loss.
 
 ## Repository notes

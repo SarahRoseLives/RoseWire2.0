@@ -51,6 +51,22 @@ ADMIN_TOKEN=... go run ./cmd/rosewire-admin accounts --q ali
 ADMIN_TOKEN=... go run ./cmd/rosewire-admin audit --limit 20
 ```
 
+## TURN credentials
+
+The control service can issue time-limited coturn REST credentials to
+authenticated accounts:
+
+```text
+GET /v2/turn-credentials
+Authorization: Bearer <access token>
+```
+
+Set `TURN_URL` and `TURN_SECRET` in the service environment. `TURN_TTL`
+defaults to 24h. The response contains `url`, `username`, `password`, and
+`expires_at`. The username/password are derived with coturn's standard
+HMAC-SHA1 secret scheme, so the control service and coturn must share the same
+secret. The client never receives the secret itself.
+
 ## Hosted room hub
 
 The control service also hosts the WebSocket room hub:

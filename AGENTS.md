@@ -16,9 +16,9 @@ membership/roles, and direct messages. Channels and mesh are still v1. The
 latest local TCP-only load test passed with 100 concurrent clients and zero
 missing messages. Local hosted-room load tests also passed with 100 clients and
 500 messages; a separate 100-client run passed a control-service restart and
-post-restart delivery. WebRTC/TURN, TURN file transfers,
-private hosted rooms, broader abuse tooling, packaging, and public operations
-are not finished.
+post-restart delivery. TCP and direct-WebRTC file-transfer load tests pass, but
+high-concurrency TURN, private hosted rooms, broader abuse tooling, packaging,
+and public operations are not finished.
 
 ## Ground rules
 
@@ -92,6 +92,11 @@ keys, bootstrap presence, mesh chat, and mesh search.
 ./build/rosewire-loadtest --hosted --clients 100 --messages 5 --wait 120 \
   --account-url http://127.0.0.1:8080 \
   --hosted-url ws://127.0.0.1:8080/v2/rooms
+./build/rosewire-loadtest --webrtc --clients 50 --messages 1 --wait 120
+./build/rosewire-transferloadtest --clients 10 --file-size-mb 16 --transport webrtc
+./build/rosewire-transferloadtest --clients 4 --file-size-mb 4 --transport turn \
+  --turn "$ROSEWIRE_TURN_URL" --turn-user "$ROSEWIRE_TURN_USER" \
+  --turn-pass "$ROSEWIRE_TURN_PASS"
 ```
 
 Default is TCP-only for repeatable local results. The harness starts its own
@@ -99,7 +104,9 @@ bootstrap, joins the built-in channel, waits for readiness, sends messages, and
 reports delivery, latency percentiles, and RSS. With `--hosted` it registers
 one account per client and waits for hosted promotion. Add
 `--restart-cmd 'systemctl restart rosewire-control'` to test reconnect and a
-second delivery round against the new ephemeral room state.
+second delivery round against the new ephemeral room state. `transferloadtest`
+creates a source file, has multiple clients download it concurrently, verifies
+hashes, and accepts `--transport tcp|webrtc|turn`.
 
 ## Layout
 
@@ -202,9 +209,15 @@ second delivery round against the new ephemeral room state.
 - **Mesh search**: encrypted query → bootstrap fan-out → encrypted results.
 - **Anti-entropy**: recent-message digests every five seconds; missing messages
   are replayed by ID. Not yet tested under real packet loss.
-- **TURN**: `--turn`, `--turn-user`, `--turn-pass`; env vars and
-  `<config>/turn.conf` are supported. Relayed WebRTC is rate-limited to keep
-  TURN/SCTP stable.
+- **Backups**: `scripts/backup-rosewire.sh` writes compressed `pg_dump` files
+  under `/var/backups/rosewire`; `deploy/systemd/rosewire-backup.timer` runs it
+  nightly. Keep backups out of the repository.
+- **TURN**: production clients fetch time-limited credentials from
+  `GET /v2/turn-credentials`; the control service derives them from
+  `TURN_URL`/`TURN_SECRET` with coturn's HMAC-SHA1 REST scheme. Manual
+  `--turn`/`--turn-user`/`--turn-pass`, env vars, and `<config>/turn.conf` remain
+  for local/legacy tools. Relayed WebRTC is rate-limited to keep TURN/SCTP
+  stable.
 
 ## Known gaps
 
@@ -216,7 +229,9 @@ second delivery round against the new ephemeral room state.
   moderation, donation privileges, ASN-level abuse controls, and broader
   automated signup tooling are not implemented yet.
 - Inbound connection budget is incomplete.
-- No live WebRTC/TURN 100-client load test or concurrent file-transfer load test.
+- No 100-client WebRTC/TURN load test. TCP and direct-WebRTC concurrent
+  transfers pass; high-concurrency TURN still shows relay/link failures in the
+  single-process harness.
 - No public-launch legal/privacy/abuse docs, packaging, code signing, TLS
   bootstrap, or operational monitoring.
 - No moderation beyond local block/mute; public rooms are cooperative.

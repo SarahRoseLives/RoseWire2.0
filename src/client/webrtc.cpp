@@ -20,9 +20,13 @@ Key32 keyFromHexLocal(const std::string& hex) {
     return k;
 }
 
-constexpr size_t kRtcBufferLimit = 256ull * 1024;
-constexpr size_t kRtcRateDirectPerWindow = 512ull * 1024;
-constexpr size_t kRtcRateRelayPerWindow = 64ull * 1024;
+// Keep per-link queues bounded. A small SCTP/TURN queue matters more than a
+// large burst when many peers transfer at once: overrunning libdatachannel's
+// send buffer can corrupt a framed stream and force the link to close.
+constexpr size_t kRtcBufferLimitDirect = 128ull * 1024;
+constexpr size_t kRtcBufferLimitRelayed = 64ull * 1024;
+constexpr size_t kRtcRateDirectPerWindow = 256ull * 1024;
+constexpr size_t kRtcRateRelayPerWindow = 32ull * 1024;
 constexpr uint64_t kRtcRateWindowMs = 100;
 
 } // namespace
@@ -518,8 +522,9 @@ bool NetworkClient::carrierWritable(int carrier, size_t bytes) {
     // Count both our queue and libdatachannel's SCTP send buffer. Keeping the
     // total in flight bounded avoids SCTP send-buffer overruns, which would
     // otherwise drop a fragment and desynchronise the framed stream.
+    size_t limit = link->relayed ? kRtcBufferLimitRelayed : kRtcBufferLimitDirect;
     size_t inFlight = link->outBytes + link->dc->bufferedAmount();
-    return inFlight + bytes <= kRtcBufferLimit;
+    return inFlight + bytes <= limit;
 }
 
 bool NetworkClient::sendCarrierPayload(int carrier, const std::vector<uint8_t>& inner) {
@@ -533,7 +538,8 @@ bool NetworkClient::sendCarrierPayload(int carrier, const std::vector<uint8_t>& 
     // The WebRTC carrier is a framed byte stream, so a 256 KB file chunk can be
     // split across as many SCTP messages as maxMessageSize() requires.
     auto framed = makeFrame(inner);
-    if (link->outBytes + framed.size() > kRtcBufferLimit) {
+    size_t limit = link->relayed ? kRtcBufferLimitRelayed : kRtcBufferLimitDirect;
+    if (link->outBytes + framed.size() > limit) {
         logWarn("WebRTC send queue full for %s", shortId(link->peerId, 4, 4).c_str());
         return false;
     }
@@ -563,16 +569,17 @@ void NetworkClient::flushWebRtc() {
             maxMsg = 0;
         }
         if (maxMsg == 0) maxMsg = 64 * 1024;
-        maxMsg = std::min<size_t>(maxMsg, 16 * 1024);
+        maxMsg = std::min<size_t>(maxMsg, link->relayed ? 1024 : 8 * 1024);
 
         size_t offset = 0;
-        size_t budget = std::min(kRtcBufferLimit, rateAllowance);
+        size_t limit = link->relayed ? kRtcBufferLimitRelayed : kRtcBufferLimitDirect;
+        size_t budget = std::min(limit, rateAllowance);
         bool failed = false;
         while (offset < link->out.size() && budget > 0) {
             size_t n = std::min(maxMsg, link->out.size() - offset);
             n = std::min(n, budget);
             if (n == 0) break;
-            if (link->dc->bufferedAmount() + n > kRtcBufferLimit) break;
+            if (link->dc->bufferedAmount() + n > limit) break;
 
             bool sent = false;
             try {

@@ -38,6 +38,13 @@ struct RoomMember {
     std::string lastSeen;
 };
 
+struct TurnCredentials {
+    std::string url;
+    std::string username;
+    std::string password;
+    std::string expiresAt;
+};
+
 struct AuditEntry {
     std::string actor;
     std::string action;
@@ -66,6 +73,7 @@ public:
                         const std::string& newPassword, const Identity& identity,
                         std::string& err);
     bool logout(std::string& err);
+    bool fetchTurnCredentials(TurnCredentials& out, std::string& err);
 
     const std::vector<std::string>& recoveryCodes() const { return recoveryCodes_; }
     void clearRecoveryCodes() { recoveryCodes_.clear(); }

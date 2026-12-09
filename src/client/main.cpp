@@ -226,6 +226,17 @@ int main(int argc, char** argv) {
         cfg.accountDeviceCert = account.info().deviceCert;
         cfg.accountSigningKey = account.info().serverSigningKey;
         if (!account.info().handle.empty()) cfg.nickname = account.info().handle;
+        if (account.hasSession() && (cfg.turnUser.empty() || cfg.turnPass.empty())) {
+            TurnCredentials turn;
+            std::string turnErr;
+            if (account.fetchTurnCredentials(turn, turnErr)) {
+                cfg.turnServer = turn.url;
+                cfg.turnUser = turn.username;
+                cfg.turnPass = turn.password;
+            } else if (turnErr.find("HTTP 404") == std::string::npos) {
+                logWarn("TURN credentials unavailable: %s", turnErr.c_str());
+            }
+        }
         if (!net.start(cfg, identity, err)) {
             std::fprintf(stderr, "failed to start RoseWire: %s\n", err.c_str());
             return false;

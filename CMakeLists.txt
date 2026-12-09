@@ -140,6 +140,9 @@ target_link_libraries(rosewire-automeshtest PRIVATE rosewire_client_core)
 add_executable(rosewire-loadtest tests/loadtest.cpp)
 target_link_libraries(rosewire-loadtest PRIVATE rosewire_client_core rosewire_account)
 
+add_executable(rosewire-transferloadtest tests/transferloadtest.cpp)
+target_link_libraries(rosewire-transferloadtest PRIVATE rosewire_client_core)
+
 add_executable(rosewire-dmtest tests/dmtest.cpp)
 target_link_libraries(rosewire-dmtest PRIVATE rosewire_client_core)
 

@@ -49,6 +49,7 @@ func (s *Server) PublicHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.health)
 	mux.HandleFunc("GET /v2/server", s.serverInfo)
+	mux.HandleFunc("GET /v2/turn-credentials", s.turnCredentials)
 	mux.HandleFunc("POST /v2/accounts/register/challenge", s.registrationChallenge)
 	mux.HandleFunc("POST /v2/accounts/register", s.register)
 	mux.HandleFunc("POST /v2/accounts/login/start", s.loginStart)
@@ -130,6 +131,31 @@ type authResponse struct {
 	AccessToken      string          `json:"access_token"`
 	RefreshToken     string          `json:"refresh_token"`
 	RecoveryCodes    []string        `json:"recovery_codes,omitempty"`
+}
+
+func (s *Server) turnCredentials(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.TurnURL == "" || s.cfg.TurnSecret == "" {
+		writeError(w, http.StatusNotFound, "turn_unavailable", "TURN credentials are not configured")
+		return
+	}
+	session, ok := s.requireSession(w, r, false)
+	if !ok {
+		return
+	}
+	ip := clientIP(r)
+	if !s.limiter.Allow("turn:"+ip, 120, time.Hour) {
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "too many TURN credential requests")
+		return
+	}
+	expires := time.Now().Add(s.cfg.TurnTTL)
+	username, password := turnCredentialAt(s.cfg.TurnSecret, session.AccountID.String(), expires)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"url":         s.cfg.TurnURL,
+		"username":    username,
+		"password":    password,
+		"expires_at":  expires,
+		"ttl_seconds": int64(s.cfg.TurnTTL.Seconds()),
+	})
 }
 
 type registerChallengeResponse struct {

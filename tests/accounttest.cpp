@@ -94,6 +94,18 @@ int main() {
         return 1;
     }
     std::printf("logged in @%s\n", account.info().handle.c_str());
+    if (std::getenv("ROSEWIRE_EXPECT_TURN")) {
+        TurnCredentials turn;
+        if (!account.fetchTurnCredentials(turn, err)) {
+            std::fprintf(stderr, "turn credentials failed: %s\n", err.c_str());
+            return 1;
+        }
+        if (turn.url.empty() || turn.username.empty() || turn.password.empty()) {
+            std::fprintf(stderr, "turn credentials incomplete\n");
+            return 1;
+        }
+        std::printf("got TURN credentials for %s\n", turn.url.c_str());
+    }
 
     if (!account.recoverAccount(handle, firstCode, "a new correct horse battery", identity, err)) {
         std::fprintf(stderr, "recover failed: %s\n", err.c_str());

@@ -3,17 +3,16 @@
 #
 # Run as root on the bootstrap/TURN VPS after DNS for turn.<realm> points here.
 #
-# Required environment:
-#   TURN_USER          TURN username (default: rosewire)
-#   TURN_PASS          TURN password; generated and printed if omitted
 # Optional:
+#   TURN_SECRET        shared secret for time-limited TURN REST credentials;
+#                      generated and printed if omitted
 #   TURN_REALM         default: rosewire.network
 #   TURN_EXTERNAL_IP   public IPv4 (auto-detected if omitted)
 #   TURN_MIN_PORT      default: 49152
 #   TURN_MAX_PORT      default: 65535
 #
-# The resulting config uses long-term credentials because the current client
-# does not yet obtain time-limited TURN credentials from the bootstrap.
+# Put the same TURN_SECRET in /etc/rosewire-control.env. Clients fetch a
+# time-limited username/password from the authenticated control API.
 set -euo pipefail
 
 if [[ "$(id -u)" -ne 0 ]]; then
@@ -22,16 +21,16 @@ if [[ "$(id -u)" -ne 0 ]]; then
 fi
 
 TURN_REALM="${TURN_REALM:-rosewire.network}"
-TURN_USER="${TURN_USER:-rosewire}"
-TURN_PASS="${TURN_PASS:-}"
+TURN_USER_QUOTA="${TURN_USER_QUOTA:-1500}"
+TURN_SECRET="${TURN_SECRET:-}"
 TURN_EXTERNAL_IP="${TURN_EXTERNAL_IP:-}"
 TURN_MIN_PORT="${TURN_MIN_PORT:-49152}"
 TURN_MAX_PORT="${TURN_MAX_PORT:-65535}"
-GENERATED_PASS=0
+GENERATED_SECRET=0
 
-if [[ -z "$TURN_PASS" ]]; then
-  TURN_PASS="$(openssl rand -hex 16)"
-  GENERATED_PASS=1
+if [[ -z "$TURN_SECRET" ]]; then
+  TURN_SECRET="$(openssl rand -hex 32)"
+  GENERATED_SECRET=1
 fi
 
 if [[ -z "$TURN_EXTERNAL_IP" ]]; then
@@ -54,10 +53,10 @@ cat > "$CONF" <<EOF
 listening-port=3478
 tls-listening-port=5349
 fingerprint
-lt-cred-mech
+use-auth-secret
+static-auth-secret=$TURN_SECRET
 realm=$TURN_REALM
 server-name=turn.$TURN_REALM
-user=$TURN_USER:$TURN_PASS
 external-ip=$TURN_EXTERNAL_IP
 min-port=$TURN_MIN_PORT
 max-port=$TURN_MAX_PORT
@@ -67,7 +66,7 @@ stale-nonce=600
 channel-lifetime=600
 permission-lifetime=300
 total-quota=2000
-user-quota=20
+user-quota=$TURN_USER_QUOTA
 
 # Do not let TURN be used to probe private/internal networks.
 denied-peer-ip=10.0.0.0-10.255.255.255
@@ -123,13 +122,15 @@ systemctl --no-pager --lines=8 status coturn || true
 
 echo
 echo "TURN endpoint: turn:$TURN_REALM:3478"
-echo "TURN user:     $TURN_USER"
-if [[ "$GENERATED_PASS" -eq 1 ]]; then
-  echo "TURN password: $TURN_PASS"
+if [[ "$GENERATED_SECRET" -eq 1 ]]; then
+  echo "TURN secret:   $TURN_SECRET"
   echo "Store this now; it is not recoverable from the config later."
 else
-  echo "TURN password: (provided via TURN_PASS)"
+  echo "TURN secret:   (provided via TURN_SECRET)"
 fi
 echo
-echo "Test from a client host:"
-echo "  turnutils_uclient -v -u '$TURN_USER' -w '<password>' -p 3478 '$TURN_REALM'"
+echo "Add to /etc/rosewire-control.env:"
+echo "  TURN_URL=turn:$TURN_REALM:3478"
+echo "  TURN_SECRET=<the secret above>"
+echo "  TURN_TTL=24h"
+echo "Then restart rosewire-control."

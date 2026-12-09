@@ -30,6 +30,9 @@ type Config struct {
 	RegisterChallengeTTL     time.Duration
 	LoginPerHour             int
 	LoginPerHandlePerHour    int
+	TurnURL                  string
+	TurnSecret               string
+	TurnTTL                  time.Duration
 	RoomHostEnter            int
 	RoomHostLeave            int
 	RoomMessagePerMinute     int
@@ -59,6 +62,9 @@ func Load() (Config, error) {
 		RegisterChallengeTTL:     durationEnv("REGISTER_CHALLENGE_TTL", 10*time.Minute),
 		LoginPerHour:             intEnv("LOGIN_PER_HOUR", 120),
 		LoginPerHandlePerHour:    intEnv("LOGIN_PER_HANDLE_PER_HOUR", 20),
+		TurnURL:                  strings.TrimSpace(os.Getenv("TURN_URL")),
+		TurnSecret:               os.Getenv("TURN_SECRET"),
+		TurnTTL:                  durationEnv("TURN_TTL", 24*time.Hour),
 		RoomHostEnter:            intEnv("ROOM_HOST_ENTER", 30),
 		RoomHostLeave:            nonNegativeIntEnv("ROOM_HOST_LEAVE", 24),
 		RoomMessagePerMinute:     intEnv("ROOM_MESSAGE_PER_MINUTE", 30),
@@ -94,6 +100,12 @@ func Load() (Config, error) {
 	}
 	if cfg.RegisterChallengeTTL <= 0 {
 		return Config{}, fmt.Errorf("REGISTER_CHALLENGE_TTL must be positive")
+	}
+	if cfg.TurnSecret != "" && cfg.TurnURL == "" {
+		return Config{}, fmt.Errorf("TURN_URL is required when TURN_SECRET is set")
+	}
+	if cfg.TurnTTL <= 0 {
+		return Config{}, fmt.Errorf("TURN_TTL must be positive")
 	}
 	if cfg.RoomHostLeave >= cfg.RoomHostEnter {
 		return Config{}, fmt.Errorf("ROOM_HOST_LEAVE must be below ROOM_HOST_ENTER")

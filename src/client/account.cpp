@@ -507,6 +507,33 @@ bool AccountClient::setRoomMemberRole(const std::string& roomId, const std::stri
                         body.dump(), response, err);
 }
 
+bool AccountClient::fetchTurnCredentials(TurnCredentials& out, std::string& err) {
+    out = {};
+    std::string response;
+    int status = 0;
+    bool ok = request("GET", "/v2/turn-credentials", "", response, true, err, &status);
+    if (!ok && status == 401 && refreshSession(err)) {
+        status = 0;
+        ok = request("GET", "/v2/turn-credentials", "", response, true, err, &status);
+    }
+    if (!ok) return false;
+    try {
+        auto j = json::parse(response);
+        out.url = j.value("url", "");
+        out.username = j.value("username", "");
+        out.password = j.value("password", "");
+        out.expiresAt = j.value("expires_at", "");
+        if (out.url.empty() || out.username.empty() || out.password.empty()) {
+            err = "account server returned incomplete TURN credentials";
+            return false;
+        }
+        return true;
+    } catch (const std::exception& e) {
+        err = std::string("invalid TURN credential response: ") + e.what();
+        return false;
+    }
+}
+
 bool AccountClient::logout(std::string& err) {
     if (haveSession_ && !accessToken_.empty()) {
         std::string response;
