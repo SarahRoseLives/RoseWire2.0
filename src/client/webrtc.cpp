@@ -590,7 +590,12 @@ void NetworkClient::flushWebRtc() {
                 failed = true;
                 break;
             }
-            if (!sent) break;
+            // libdatachannel's DataChannel::send() returns false when the
+            // message was accepted into its SCTP send queue instead of being
+            // written immediately. It has still been consumed, so advancing
+            // the offset is mandatory; retrying the same bytes duplicates
+            // them on the ordered stream and desynchronises the frame parser.
+            (void)sent;
             offset += n;
             budget -= n;
         }
