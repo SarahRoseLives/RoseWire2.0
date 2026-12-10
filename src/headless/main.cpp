@@ -262,6 +262,7 @@ int main(int argc, char** argv) {
     bool said = false;
     bool inviteSent = false;
     uint64_t lastShareScan = start;
+    uint64_t bootstrapDownSince = 0;
     bool joinIssued = false;
     bool requested = false;
     uint64_t requestAt = 0;
@@ -344,6 +345,17 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+        }
+
+        if (bootstrapOnline) {
+            bootstrapDownSince = 0;
+        } else if (bootstrapDownSince == 0) {
+            bootstrapDownSince = now;
+        } else if (now - bootstrapDownSince > 20000) {
+            // The socket can remain open after the bootstrap has gone away.
+            // Force a clean reconnect instead of waiting forever.
+            net.reconnectBootstrap();
+            bootstrapDownSince = now;
         }
 
         for (auto& line : newChats) {
