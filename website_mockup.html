@@ -3,389 +3,559 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>RoseWire — a quieter place to talk and share</title>
-<meta name="description" content="RoseWire is an early-alpha chat and file-sharing app for small groups, with encrypted messages, direct file transfers, and relay-assisted public rooms.">
+<title>RoseWire — an early-alpha place to talk and share</title>
+<meta name="description" content="RoseWire is an early-alpha chat and file-sharing app for small groups. Encrypted messages, direct file transfers, account handles without email, and relay assistance for busy public rooms.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
 <style>
   :root {
+    color-scheme: light;
+    --canvas: #ffffff;
+    --canvas-subtle: #f6f8fa;
+    --border: #d0d7de;
+    --border-muted: #d8dee4;
+    --fg: #1f2328;
+    --fg-muted: #656d76;
+    --link: #0969da;
+    --rose: #cf3e62;
+    --rose-hover: #b83254;
+    --btn-bg: #f6f8fa;
+    --btn-hover: #eef1f4;
+    --code-bg: #f6f8fa;
+    --green: #1a7f37;
+    --amber: #9a6700;
+    --amber-bg: #fff8c5;
+    --shadow: 0 1px 0 rgba(27, 31, 36, .04);
+  }
+  html.dark {
     color-scheme: dark;
-    --bg: #100d14;
-    --panel: #19151f;
-    --panel-2: #211b29;
-    --text: #f1ecf4;
-    --muted: #a39aab;
-    --line: #352d3e;
-    --rose: #e76f91;
-    --rose-soft: #3a1f2b;
-    --green: #79d7a0;
-    --amber: #f1bd6a;
-    --red: #f0808b;
+    --canvas: #0d1117;
+    --canvas-subtle: #161b22;
+    --border: #30363d;
+    --border-muted: #21262d;
+    --fg: #e6edf3;
+    --fg-muted: #848d97;
+    --link: #58a6ff;
+    --rose: #e05a7a;
+    --rose-hover: #ea6c8a;
+    --btn-bg: #21262d;
+    --btn-hover: #30363d;
+    --code-bg: #161b22;
+    --green: #3fb950;
+    --amber: #d29922;
+    --amber-bg: #2b2413;
+    --shadow: 0 1px 0 rgba(255, 255, 255, .03);
   }
   * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
   body {
     margin: 0;
-    background: radial-gradient(900px 500px at 70% -10%, #2a1822 0, transparent 60%), var(--bg);
-    color: var(--text);
-    font: 16px/1.6 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+    background: var(--canvas);
+    color: var(--fg);
+    font: 15px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans", Helvetica, Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
   }
-  code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-  a { color: var(--rose); text-decoration: none; }
+  code, pre, .mono { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  a { color: var(--link); text-decoration: none; }
   a:hover { text-decoration: underline; }
-  .wrap { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
-  header {
-    border-bottom: 1px solid var(--line);
-    background: rgba(16,13,20,.9);
-    position: sticky; top: 0; z-index: 2;
-    backdrop-filter: blur(12px);
-  }
-  .nav { display: flex; align-items: center; gap: 16px; padding: 16px 0; }
-  .brand { font-weight: 800; letter-spacing: -.02em; color: var(--rose); font-size: 18px; }
-  .nav .spacer { flex: 1; }
-  .badge {
-    display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
-    border: 1px solid var(--line); border-radius: 999px; color: var(--muted);
-    font-size: 12px; letter-spacing: .04em; text-transform: uppercase;
-  }
-  .badge::before { content:""; width: 7px; height: 7px; border-radius: 50%; background: var(--amber); }
-  main { padding: 72px 0 48px; }
-  .hero { max-width: 820px; }
-  .kicker { color: var(--rose); font: 600 13px/1.2 ui-monospace, monospace; letter-spacing: .12em; text-transform: uppercase; }
-  h1 { margin: 14px 0 18px; font-size: clamp(38px, 6vw, 68px); line-height: 1.02; letter-spacing: -.045em; }
-  h1 span { color: var(--rose); }
-  .lede { color: #cfc6d5; font-size: clamp(17px, 2.2vw, 21px); line-height: 1.55; max-width: 760px; }
-  .notice {
-    margin-top: 32px; padding: 18px 20px; border: 1px solid #624055;
-    background: linear-gradient(110deg, #2b1722, #1d1721); border-radius: 12px;
-    color: #f0dce4;
-  }
-  .notice strong { color: var(--rose); }
-  .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; margin-top: 28px; }
-  .card {
-    padding: 24px; border: 1px solid var(--line); border-radius: 14px;
-    background: linear-gradient(180deg, var(--panel-2), var(--panel));
-  }
-  .card h2 { margin: 0 0 10px; font-size: 18px; letter-spacing: -.01em; }
-  .card p { margin: 0; color: var(--muted); }
-  .card p + p { margin-top: 12px; }
-  section { margin-top: 72px; }
-  .section-title { display: flex; align-items: baseline; gap: 12px; margin-bottom: 18px; }
-  .section-title h2 { margin: 0; font-size: 25px; letter-spacing: -.02em; }
-  .section-title span { color: var(--muted); font-size: 13px; }
-  .status-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
-  .status-list { margin: 0; padding: 0; list-style: none; }
-  .status-list li { position: relative; padding: 10px 0 10px 27px; border-bottom: 1px solid var(--line); color: #d8d0dd; }
-  .status-list li:last-child { border-bottom: 0; }
-  .status-list li::before { position: absolute; left: 0; top: 10px; font-weight: 800; }
-  .yes li::before { content: "✓"; color: var(--green); }
-  .no li::before { content: "—"; color: var(--red); }
-  .flow { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
-  .step { padding: 18px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); }
-  .step .num { color: var(--rose); font: 700 12px/1 ui-monospace, monospace; letter-spacing: .08em; }
-  .step h3 { margin: 10px 0 6px; font-size: 16px; }
-  .step p { margin: 0; color: var(--muted); font-size: 14px; }
-  .privacy { border-left: 2px solid var(--rose); padding-left: 20px; color: #d4ccd9; }
-  .privacy p { margin: 0 0 12px; }
-  .privacy p:last-child { margin-bottom: 0; }
-  .no-download { display: flex; gap: 18px; align-items: flex-start; justify-content: space-between; padding: 24px; border: 1px solid var(--line); border-radius: 14px; background: var(--panel); }
-  .no-download h2 { margin: 0 0 8px; font-size: 20px; }
-  .no-download p { margin: 0; color: var(--muted); max-width: 720px; }
-  .pill { flex: none; color: var(--amber); border: 1px solid #6b4d2f; background: #2b2117; padding: 6px 10px; border-radius: 999px; font: 600 12px/1.2 ui-monospace, monospace; }
-  footer { border-top: 1px solid var(--line); margin-top: 72px; padding: 26px 0 40px; color: var(--muted); font-size: 13px; }
-  .footer-row { display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; }
-  .screenshot { margin: 36px 0 0; }
-  .screenshot a { display: block; border-radius: 14px; overflow: hidden; border: 1px solid var(--line); box-shadow: 0 28px 80px rgba(0,0,0,.35); }
-  .screenshot img { display: block; width: 100%; height: auto; }
-  .screenshot figcaption { margin-top: 10px; color: var(--muted); font-size: 13px; }
+  .wrap { width: 100%; max-width: 920px; margin: 0 auto; padding: 0 24px; }
 
-  .release-card h2 { margin: 4px 0 6px; font-size: 32px; }
-  .release-kicker { color: var(--rose); font: 600 12px/1.2 ui-monospace, monospace; letter-spacing: .08em; text-transform: uppercase; }
-  .release-date { margin: 0 0 12px; color: var(--muted); font-size: 14px; }
-  .release-links { display: flex; flex-wrap: wrap; gap: 10px; margin: 18px 0; }
-  .download-button {
-    display: inline-flex; align-items: center; justify-content: center;
-    min-height: 40px; padding: 9px 16px; border-radius: 9px;
-    background: var(--rose); color: #1b1015; font-weight: 700;
-    border: 1px solid var(--rose); text-decoration: none;
+  .site-header {
+    border-bottom: 1px solid var(--border);
+    background: var(--canvas-subtle);
   }
-  .download-button:hover { filter: brightness(1.08); text-decoration: none; }
-  .download-button.secondary {
-    color: var(--text); background: transparent; border-color: var(--line);
+  .header-inner {
+    min-height: 54px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 20px;
+    padding-top: 8px;
+    padding-bottom: 8px;
   }
-  .release-warning {
-    padding: 10px 12px; border-left: 2px solid var(--amber);
-    color: #d7c7b3; font-size: 13px;
+  .breadcrumb { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+  .breadcrumb strong { color: var(--fg); }
+  .breadcrumb .slash { color: var(--fg-muted); }
+  .repo-mark { width: 15px; height: 15px; border-radius: 3px; background: var(--rose); display: inline-block; flex: none; }
+  .site-nav { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; font-size: 13px; }
+  .site-nav a { color: var(--fg-muted); }
+  .site-nav a:hover { color: var(--fg); text-decoration: none; }
+
+  .btn, .btn-primary {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 32px;
+    padding: 5px 12px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--btn-bg);
+    color: var(--fg);
+    font-size: 13px;
+    font-weight: 500;
+    line-height: 20px;
+    text-decoration: none;
+    cursor: pointer;
+    transition: background-color 120ms ease, border-color 120ms ease;
   }
-  .release-meta { margin-top: 12px; color: var(--muted); font-size: 13px; }
-  .release-meta a { color: var(--muted); }
+  .btn:hover { background: var(--btn-hover); text-decoration: none; }
+  .btn-primary {
+    color: #fff;
+    background: var(--rose);
+    border-color: rgba(27, 31, 36, .15);
+    font-weight: 600;
+  }
+  .btn-primary:hover { background: var(--rose-hover); }
+  .btn-small { min-height: 28px; padding: 3px 10px; font-size: 12px; }
+
+  main { padding-top: 34px; padding-bottom: 56px; }
+  .gh-h1 {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 0;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--border-muted);
+    font-size: clamp(28px, 4vw, 36px);
+    font-weight: 650;
+    line-height: 1.2;
+    letter-spacing: -.03em;
+  }
+  .gh-h2 {
+    margin: 42px 0 14px;
+    padding-bottom: 7px;
+    border-bottom: 1px solid var(--border-muted);
+    font-size: 22px;
+    font-weight: 600;
+    line-height: 1.3;
+    letter-spacing: -.02em;
+  }
+  .badges { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 14px; }
+  .badge {
+    display: inline-flex;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    font: 500 11px/1.4 "JetBrains Mono", ui-monospace, monospace;
+  }
+  .badge span { padding: 3px 7px; }
+  .badge .badge-label { color: var(--fg-muted); background: var(--canvas-subtle); }
+  .badge .badge-value { color: var(--fg); background: var(--canvas); }
+  .badge .badge-value.rose { color: #fff; background: var(--rose); }
+  .badge .badge-value.green { color: var(--green); }
+  .lead { margin: 18px 0 0; max-width: 780px; font-size: 16px; }
+  .section-note { margin: -4px 0 16px; color: var(--fg-muted); font-size: 14px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 18px; }
+  .notice {
+    margin-top: 22px;
+    padding: 12px 15px;
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--amber);
+    border-radius: 6px;
+    background: var(--amber-bg);
+    color: var(--fg);
+    font-size: 14px;
+  }
+  .notice strong { color: var(--amber); }
+  .card {
+    padding: 18px 20px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--canvas);
+    box-shadow: var(--shadow);
+  }
+  .card h3 { margin: 0 0 8px; font-size: 16px; }
+  .card p { margin: 0; color: var(--fg-muted); }
+  .card p + p { margin-top: 10px; }
+  .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 16px; }
+  .steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 16px; }
+  .step { padding: 16px; border: 1px solid var(--border); border-radius: 8px; background: var(--canvas-subtle); }
+  .step .num { color: var(--rose); font: 700 11px/1 "JetBrains Mono", monospace; letter-spacing: .08em; }
+  .step h3 { margin: 9px 0 5px; font-size: 15px; }
+  .step p { margin: 0; color: var(--fg-muted); font-size: 14px; }
+  .checklist { margin: 8px 0 0; padding: 0; list-style: none; }
+  .checklist li { position: relative; padding: 7px 0 7px 22px; border-bottom: 1px solid var(--border-muted); color: var(--fg-muted); font-size: 14px; }
+  .checklist li:last-child { border-bottom: 0; }
+  .checklist li::before { position: absolute; left: 0; top: 7px; font-weight: 700; }
+  .checklist.yes li::before { content: "✓"; color: var(--green); }
+  .checklist.no li::before { content: "—"; color: var(--rose); }
+
+  .screenshot { margin: 16px 0 0; }
+  .screenshot-frame { overflow: hidden; border: 1px solid var(--border); border-radius: 8px; background: #141218; }
+  .screenshot img { display: block; width: 100%; height: auto; }
+  .screenshot figcaption { margin-top: 8px; color: var(--fg-muted); font-size: 12px; }
+
+  .release-top { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px 16px; }
+  .release-version { margin: 0; font-size: 24px; letter-spacing: -.02em; }
+  .release-date { margin: 0; color: var(--fg-muted); font-size: 13px; }
+  .release-notes { margin: 8px 0 0; color: var(--fg-muted); }
+  .release-links { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+  .release-meta { margin: 14px 0 0; color: var(--fg-muted); font-size: 12px; }
+
+  .gh-table { width: 100%; border-collapse: collapse; margin-top: 14px; font-size: 14px; }
+  .gh-table th, .gh-table td { padding: 8px 11px; border: 1px solid var(--border); text-align: left; vertical-align: top; }
+  .gh-table th { background: var(--canvas-subtle); font-weight: 600; }
+  .gh-table td { background: var(--canvas); }
+  .gh-table tr:nth-child(even) td { background: var(--canvas-subtle); }
+  .code-inline { padding: 1px 5px; border: 1px solid var(--border); border-radius: 4px; background: var(--code-bg); font: 12px/1.5 "JetBrains Mono", monospace; word-break: break-word; }
+  .muted { color: var(--fg-muted); }
+  .warn-text { color: var(--amber); }
+  .privacy { margin-top: 16px; border-left: 3px solid var(--rose); padding-left: 16px; }
+  .privacy p { margin: 0 0 10px; color: var(--fg-muted); }
+  .privacy p:last-child { margin-bottom: 0; }
+  .privacy strong { color: var(--fg); }
+
+  details.faq { border-bottom: 1px solid var(--border-muted); }
+  details.faq:first-of-type { border-top: 1px solid var(--border-muted); }
+  details.faq summary { cursor: pointer; padding: 12px 0; font-weight: 600; }
+  details.faq p { margin: 0 0 14px; color: var(--fg-muted); font-size: 14px; }
+
+  footer { margin-top: 42px; padding-top: 16px; border-top: 1px solid var(--border-muted); color: var(--fg-muted); font-size: 12px; }
+  .footer-row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 16px; }
+
   @media (max-width: 760px) {
-    main { padding-top: 48px; }
-    .grid, .status-grid, .flow { grid-template-columns: 1fr; }
-    .no-download { flex-direction: column; }
-    .nav { flex-wrap: wrap; }
+    .wrap { padding: 0 16px; }
+    .site-nav { gap: 9px; }
+    .grid, .steps { grid-template-columns: 1fr; }
+    .gh-h2 { margin-top: 34px; }
+    .notice { font-size: 13px; }
+    .gh-table { font-size: 13px; }
+    .gh-table th, .gh-table td { padding: 7px 8px; }
   }
 </style>
 </head>
 <body>
-<header>
-  <div class="wrap nav">
-    <div class="brand">RoseWire</div>
-    <span class="badge">early alpha</span>
-    <div class="spacer"></div>
-    <span class="mono" style="color:var(--muted);font-size:13px">peer-to-peer chat &amp; files</span>
+<header class="site-header">
+  <div class="wrap header-inner">
+    <div class="breadcrumb">
+      <span class="repo-mark" aria-hidden="true"></span>
+      <strong>RoseWire</strong>
+      <span class="slash">/</span>
+      <span>alpha</span>
+    </div>
+    <nav class="site-nav" aria-label="Page sections">
+      <a href="#status">Status</a>
+      <a href="#screenshot">Screenshot</a>
+      <a href="#releases">Releases</a>
+      <a href="#privacy">Privacy</a>
+      <a href="#faq">FAQ</a>
+      <button id="themeToggle" class="btn btn-small" type="button">Dark mode</button>
+    </nav>
   </div>
 </header>
 
 <main class="wrap">
-  <section class="hero" style="margin-top:0">
-    <div class="kicker">RoseWire 2.0</div>
-    <h1>A quieter place<br>to <span>talk and share.</span></h1>
-    <p class="lede">
-      RoseWire is a chat and file-sharing app for small groups. You create a
-      room, invite people you know, and share messages and files without
-      handing the whole conversation to a big platform. Small rooms stay direct
-      between members. Busy public rooms get help from a relay, but the relay
-      only passes along locked data it cannot read.
-    </p>
-    <div class="notice">
-      <strong>Alpha builds are available.</strong> RoseWire is still an early
-      alpha. The Linux tarball and the unsigned Windows preview are listed in
-      Releases below. There is no installer and no web sign-up link.
-    </div>
-  </section>
+  <h1 class="gh-h1"><span class="repo-mark" aria-hidden="true"></span> RoseWire</h1>
 
+  <div class="badges" aria-label="Project details">
+    <span class="badge"><span class="badge-label">release</span><span class="badge-value rose" id="release-badge">v0.1.4-alpha</span></span>
+    <span class="badge"><span class="badge-label">platforms</span><span class="badge-value">Linux + Windows preview</span></span>
+    <span class="badge"><span class="badge-label">identity</span><span class="badge-value">handle without email</span></span>
+    <span class="badge"><span class="badge-label">transport</span><span class="badge-value green">P2P + encrypted relay</span></span>
+  </div>
+
+  <p class="lead">
+    <strong>RoseWire</strong> is an early-alpha desktop chat and file-sharing app
+    for small groups. You create a room, talk with people you know, and share
+    files that stay on the machines of the people sharing them. Small rooms
+    connect directly. Busy public rooms can hand delivery to a relay that only
+    sees locked data.
+  </p>
+
+  <div class="actions">
+    <a id="hero-linux-download" class="btn-primary" href="/updates/alpha/rosewire-0.1.4-linux-x86_64.tar.gz" download>Download for Linux</a>
+    <a id="hero-windows-download" class="btn" href="/updates/alpha/rosewire-0.1.4-windows-x86_64.zip" download>Windows preview</a>
+    <a class="btn" href="#releases">All releases</a>
+  </div>
+
+  <div class="notice">
+    <strong>Early alpha, honestly labelled.</strong> There is no installer, no
+    web sign-up link, and no macOS build. The Windows preview is unsigned and
+    has only been tested under Wine. Read the limits below before running it.
+  </div>
+
+  <h2 class="gh-h2" id="screenshot">Screenshot</h2>
   <figure class="screenshot">
-    <a href="/screenshot.png" target="_blank" rel="noopener">
-      <img src="/screenshot.png" alt="RoseWire development client showing channels, chat, peer file browser, and transfers" loading="lazy">
-    </a>
+    <div class="screenshot-frame">
+      <img src="screenshot.png" alt="RoseWire development client showing channels, room chat, peer file browser, and transfers" loading="lazy">
+    </div>
     <figcaption>An early development build. The interface and features are still changing.</figcaption>
   </figure>
 
-  <section>
-    <div class="section-title"><h2>Why this exists</h2><span>a small, independent project</span></div>
-    <div class="card">
-      <p>
-        Group chat should feel more like a room and less like a feed. You should
-        be able to talk with people you know, share a file, and leave without
-        your conversation becoming someone else's data or an endless archive.
-        RoseWire is not trying to replace every messaging app. It is trying to
-        be a good place for a few communities that want something calmer.
-      </p>
-    </div>
-  </section>
+  <h2 class="gh-h2">Why this exists</h2>
+  <p>
+    Group chat should feel more like a room and less like a feed. You should be
+    able to talk with people you know, share a file, and leave without your
+    conversation becoming someone else's data or an endless archive. RoseWire is
+    not trying to replace every messaging app. It is trying to be a good place
+    for a few communities that want something calmer.
+  </p>
 
+  <h2 class="gh-h2">What it is — and what it is not</h2>
   <div class="grid">
     <div class="card">
-      <h2>What RoseWire is</h2>
+      <h3>What RoseWire is</h3>
       <p>
         A desktop chat and file-sharing app. You get a permanent handle without
-        giving us an email address, and you save recovery codes in case you lose
+        giving an email address, and you save recovery codes in case you lose
         your password. You can talk in a room or send a private message to one
         person.
       </p>
       <p>
-        Files stay on the machines of the people sharing them. Downloads go
-        straight from one person to another when possible, or through an
-        encrypted relay when a direct connection is not available.
+        Files stay with the people sharing them. Downloads go straight from one
+        person to another when possible, or through an encrypted relay when a
+        direct connection is not available.
       </p>
     </div>
     <div class="card">
-      <h2>What RoseWire is not</h2>
+      <h3>What RoseWire is not</h3>
       <p>
         It is not finished, not a cloud drive, and not a social network. It is
         not anonymous: the network operator can see who you are and which rooms
         you join, but cannot read your messages or files. Public rooms are
-        cooperative places, and moderation is limited to removing or banning
-        members.
+        cooperative, and moderation is limited to removing or banning members.
       </p>
       <p>
-        It is not a Windows release yet. There is a Windows preview build, but
-        it has only been tested under Wine and it is not signed. There is no
-        macOS build, no installer, and no production support promise.
+        It is not a macOS app or a signed Windows release. There is no installer
+        and no production support promise.
       </p>
     </div>
   </div>
 
-  <section>
-    <div class="section-title"><h2>How it works</h2><span>in plain English</span></div>
-    <div class="flow">
-      <div class="step">
-        <div class="num">01</div>
-        <h3>Small rooms go direct</h3>
-        <p>When a room is small, members connect to each other. Messages and files travel between them, not through a central server. If two people cannot connect directly, the network can pass encrypted traffic along.</p>
-      </div>
-      <div class="step">
-        <div class="num">02</div>
-        <h3>Busy rooms get help</h3>
-        <p>When a lot of people are in a public room, a relay takes over delivery so everyone can keep up. It sees locked boxes of data and passes them along. It does not have the key and cannot open them.</p>
-      </div>
-      <div class="step">
-        <div class="num">03</div>
-        <h3>Then it quiets down</h3>
-        <p>When the room empties out, it goes back to direct connections. Hosted rooms are live only. When the last person leaves, the temporary room state goes away. There is no server-side chat history to scroll back through.</p>
-      </div>
+  <h2 class="gh-h2">How it works</h2>
+  <div class="steps">
+    <div class="step">
+      <div class="num">01</div>
+      <h3>Small rooms go direct</h3>
+      <p>Members connect to each other. Messages and files travel between them, not through a central server. If two people cannot connect directly, encrypted traffic can be passed along.</p>
     </div>
-  </section>
-
-  <section>
-    <div class="section-title"><h2>Where the project is</h2><span>as of today</span></div>
-    <div class="status-grid">
-      <div class="card">
-        <h2>Working today</h2>
-        <ul class="status-list yes">
-          <li>A Linux desktop app with encrypted chat, rooms, and file sharing</li>
-          <li>Permanent handles, no email, recovery codes, and account bans</li>
-          <li>Private messages with unread badges and notifications</li>
-          <li>Rooms that stay direct when small and move to a relay when busy</li>
-          <li>Room owners and moderators can remove or ban members</li>
-          <li>A Windows preview build, tested under Wine</li>
-          <li>Encrypted connections to the introduction server, with abuse limits</li>
-          <li>Room keys that survive restarts and rotate when someone is removed</li>
-          <li>Signed in-app alpha updates with download and restart prompts</li>
-          <li>Nightly backups, health checks, and basic server health numbers</li>
-        </ul>
-      </div>
-      <div class="card">
-        <h2>Still missing</h2>
-        <ul class="status-list no">
-          <li>A proper installer or signed release channel</li>
-          <li>Windows code signing. Certificates cost money, so the Windows preview is unsigned and may trigger a SmartScreen warning</li>
-          <li>Testing on real Windows hardware and a proper Windows installer</li>
-          <li>A macOS app</li>
-          <li>Private relay-assisted rooms. Private rooms still use direct connections only</li>
-          <li>Automatic recovery when every person holding a room key is offline</li>
-          <li>Reliable very large relay and file-transfer loads</li>
-          <li>Email or push alerts when something breaks</li>
-          <li>Public-launch privacy, terms, abuse, and moderation processes</li>
-        </ul>
-      </div>
+    <div class="step">
+      <div class="num">02</div>
+      <h3>Busy rooms get help</h3>
+      <p>When a public room gets busy, a relay can take over delivery so everyone can keep up. It sees locked boxes of data and passes them along. It does not have the key.</p>
     </div>
-  </section>
+    <div class="step">
+      <div class="num">03</div>
+      <h3>Then it quiets down</h3>
+      <p>When the room empties, it goes back to direct connections. Hosted rooms are live only. When the last person leaves, the temporary room state goes away. There is no server-side chat history to scroll back through.</p>
+    </div>
+  </div>
 
-  <section>
-    <div class="section-title"><h2>The Windows preview</h2><span>unsigned on purpose</span></div>
+  <h2 class="gh-h2" id="status">Where the project is</h2>
+  <p class="section-note">As of today. This is a status page, not a launch announcement.</p>
+  <div class="grid">
     <div class="card">
-      <p>
-        There is a 64-bit Windows preview build. It starts and connects in our
-        Wine tests (Wine is a compatibility layer that runs Windows programs on
-        Linux), including an encrypted connection to the introduction server.
-        It has not been tested on a physical Windows machine, and there is no
-        installer.
-      </p>
-      <p>
-        We are not buying a Windows code-signing certificate right now because
-        of the cost. That means the preview is unsigned. Windows may warn you,
-        hide the file behind SmartScreen, or make you click through extra
-        prompts. Only run a build you made yourself or received from someone you
-        trust. The Windows preview ZIP is linked in Releases below.
-      </p>
+      <h3>Working today</h3>
+      <ul class="checklist yes">
+        <li>A Linux desktop app with encrypted chat, rooms, and file sharing</li>
+        <li>Permanent handles, no email, recovery codes, and account bans</li>
+        <li>Private messages with unread badges and notifications</li>
+        <li>Rooms that stay direct when small and move to a relay when busy</li>
+        <li>Room owners and moderators can remove or ban members</li>
+        <li>A Windows preview build, tested under Wine</li>
+        <li>Encrypted connections to the introduction server, with abuse limits</li>
+        <li>Room keys that survive restarts and rotate when someone is removed</li>
+        <li>Signed in-app alpha updates with download and restart prompts</li>
+        <li>Nightly backups, health checks, and basic server health numbers</li>
+      </ul>
     </div>
-  </section>
-
-  <section>
-    <div class="section-title"><h2>Privacy, without the jargon</h2><span>what the network can see</span></div>
-    <div class="privacy">
-      <p><strong>Your messages and files are locked on your device.</strong> People in the room can open them. The relay can pass them along, but it does not hold the key.</p>
-      <p><strong>The network still sees some things.</strong> It can see your handle, your network address, which rooms you join, when you are online, and technical details needed to connect people. It cannot read chat or file contents. Direct transfers can reveal your address to the person you are sending to, unless you use a relay or VPN.</p>
-      <p><strong>The operator can step in, but not read.</strong> Accounts can be suspended and addresses can be blocked. Room owners and moderators can remove or ban members. Because content is encrypted, nobody can read it to moderate it.</p>
-    </div>
-  </section>
-
-  <section>
-    <div class="section-title"><h2>What comes next</h2><span>no dates, no hype</span></div>
     <div class="card">
-      <p>
-        The next work is packaging and a proper installer, testing on physical
-        Windows hardware, alerts when something breaks, private relay-assisted
-        rooms, and more realistic large-room and file-transfer tests. Before a public
-        launch we also need privacy, terms, abuse, and moderation documents that
-        are honest about what the network can and cannot do.
-      </p>
-      <p>
-        Windows code signing is not on the roadmap while the certificate cost is
-        out of reach. The Windows build will stay a clearly labelled, unsigned
-        preview.
-      </p>
+      <h3>Still missing</h3>
+      <ul class="checklist no">
+        <li>A proper installer or signed release channel</li>
+        <li>Windows code signing. Certificates cost money, so the Windows preview is unsigned and may trigger a SmartScreen warning</li>
+        <li>Testing on real Windows hardware and a proper Windows installer</li>
+        <li>A macOS app</li>
+        <li>Private relay-assisted rooms. Private rooms still use direct connections only</li>
+        <li>Automatic recovery when every person holding a room key is offline</li>
+        <li>Reliable very large relay and file-transfer loads</li>
+        <li>Email or push alerts when something breaks</li>
+        <li>Public-launch privacy, terms, abuse, and moderation processes</li>
+      </ul>
     </div>
-  </section>
+  </div>
 
-  <section id="releases">
-    <div class="section-title"><h2>Releases</h2><span>alpha channel</span></div>
-    <div class="grid">
-      <div class="card release-card">
-        <div class="release-kicker">Latest alpha build</div>
-        <h2 id="release-version">0.1.1</h2>
-        <p id="release-date" class="release-date">Loading release information...</p>
-        <p id="release-notes">Check back shortly for the current release notes.</p>
-        <div class="release-links">
-          <a id="linux-download" class="download-button"
-             href="/updates/alpha/rosewire-0.1.1-linux-x86_64.tar.gz" download>
-            Download for Linux
-          </a>
-          <a id="windows-download" class="download-button secondary"
-             href="/updates/alpha/rosewire-0.1.1-windows-x86_64.zip" download>
-            Download Windows preview
-          </a>
-        </div>
-        <p class="release-warning">
-          Windows builds are unsigned because code-signing certificates cost
-          money. Windows may show a SmartScreen warning. The Windows build has
-          only been tested under Wine so far.
-        </p>
-        <p class="release-meta">
-          <a href="/updates/alpha/manifest.json">Release metadata</a> ·
-          <a href="/updates/alpha/manifest.json.sig">Signature</a>
-        </p>
-      </div>
-      <div class="card">
-        <h2>How updates work</h2>
-        <p>
-          Installed clients check this alpha feed at startup and once a day. When
-          a newer build exists, RoseWire asks before downloading and asks again
-          before restarting. Updates are verified with a signed manifest and a
-          file hash before they are installed.
-        </p>
-        <p>
-          The release feed is public, but this page intentionally does not
-          create accounts or link to a web sign-up form. Accounts are created in
-          the desktop client.
-        </p>
-      </div>
+  <h2 class="gh-h2" id="releases">Releases</h2>
+  <p class="section-note">The alpha feed is signed. This page reads the same manifest the desktop client uses.</p>
+  <div class="card">
+    <div class="release-top">
+      <h3 class="release-version">RoseWire <span id="release-version">0.1.4</span> <span class="muted">alpha</span></h3>
+      <p class="release-date" id="release-date">Latest signed alpha release</p>
     </div>
-  </section>
+    <p class="release-notes" id="release-notes">Release notes are loaded from the signed update feed.</p>
+    <div class="release-links">
+      <a id="linux-download" class="btn-primary" href="/updates/alpha/rosewire-0.1.4-linux-x86_64.tar.gz" download>Download Linux tarball</a>
+      <a id="windows-download" class="btn" href="/updates/alpha/rosewire-0.1.4-windows-x86_64.zip" download>Download Windows preview ZIP</a>
+    </div>
+  </div>
+
+  <table class="gh-table" aria-label="Current alpha downloads">
+    <thead>
+      <tr>
+        <th>Platform</th>
+        <th>Architecture</th>
+        <th>Package</th>
+        <th>Size</th>
+        <th>Download</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Linux</td>
+        <td>x86_64</td>
+        <td><code class="code-inline" id="linux-package">rosewire-0.1.4-linux-x86_64.tar.gz</code></td>
+        <td id="linux-size">~21 MB</td>
+        <td><a id="linux-table-download" href="/updates/alpha/rosewire-0.1.4-linux-x86_64.tar.gz" download>Download</a></td>
+      </tr>
+      <tr>
+        <td>Windows 10 / 11 preview</td>
+        <td>x86_64</td>
+        <td><code class="code-inline" id="windows-package">rosewire-0.1.4-windows-x86_64.zip</code></td>
+        <td id="windows-size">~26 MB</td>
+        <td><a id="windows-table-download" href="/updates/alpha/rosewire-0.1.4-windows-x86_64.zip" download>Download</a></td>
+      </tr>
+    </tbody>
+  </table>
+
+  <div class="notice" style="margin-top: 14px">
+    <strong>Windows preview:</strong> unsigned because code-signing certificates
+    cost money. Windows may show a SmartScreen warning. It has only been tested
+    under Wine so far, not on a physical Windows machine. The ZIP is the manual
+    download; updates are handled by the desktop client after that.
+  </div>
+
+  <p class="release-meta">
+    <a href="/updates/alpha/manifest.json">Signed release metadata</a> ·
+    <a href="/updates/alpha/manifest.json.sig">Signature file</a> ·
+    The update feed is public; accounts are created in the desktop client.
+  </p>
+
+  <h2 class="gh-h2">How updates work</h2>
+  <p>
+    Installed clients check this alpha feed at startup and once a day. When a
+    newer build exists, RoseWire asks before downloading and asks again before
+    restarting. Updates are verified with a signed manifest and a file hash
+    before they are installed. The update key is kept offline.
+  </p>
+
+  <h2 class="gh-h2" id="privacy">Privacy, without the jargon</h2>
+  <div class="privacy">
+    <p><strong>Your messages and files are locked on your device.</strong> People in the room can open them. The relay can pass them along, but it does not hold the key.</p>
+    <p><strong>The network still sees some things.</strong> It can see your handle, your network address, which rooms you join, when you are online, and technical details needed to connect people. It cannot read chat or file contents. Direct transfers can reveal your address to the person you are sending to, unless you use a relay or VPN.</p>
+    <p><strong>The operator can step in, but not read.</strong> Accounts can be suspended and addresses can be blocked. Room owners and moderators can remove or ban members. Because content is encrypted, nobody can read it to moderate it.</p>
+  </div>
+
+  <h2 class="gh-h2" id="faq">FAQ</h2>
+  <details class="faq">
+    <summary>Do I need an email address?</summary>
+    <p>No. RoseWire uses a permanent handle and a password. You save recovery codes in case you lose the password. Account creation happens in the desktop client, not on this website.</p>
+  </details>
+  <details class="faq">
+    <summary>Do my files stay online after I close the app?</summary>
+    <p>No. Shared files stay on the machine of the person sharing them. Nothing is uploaded to a central file store. Your sharing folder is only available while your client is running.</p>
+  </details>
+  <details class="faq">
+    <summary>Do I need to configure port forwarding?</summary>
+    <p>Usually not. WebRTC/ICE handles NAT traversal, and a relay can carry encrypted traffic when a direct connection is unavailable. Some strict networks can still prevent direct or relayed connections.</p>
+  </details>
+  <details class="faq">
+    <summary>Is RoseWire anonymous?</summary>
+    <p>No. The operator can see account handles, addresses, room membership, and connection metadata. Messages and file contents stay encrypted and are not readable by the relay or operator.</p>
+  </details>
+  <details class="faq">
+    <summary>Is there a macOS build or a Windows installer?</summary>
+    <p>No macOS build. Windows is an unsigned preview ZIP only. There is no installer, code signing, or physical Windows hardware testing yet.</p>
+  </details>
+  <details class="faq">
+    <summary>Does it update itself?</summary>
+    <p>Alpha clients check the signed feed at startup and once a day, then prompt before downloading and before restarting. You can also download a release manually from this page.</p>
+  </details>
 
   <footer>
     <div class="footer-row">
-      <span><strong style="color:var(--text)">RoseWire 2.0</strong> · early-alpha testing</span>
-      <span>Alpha downloads available · no web signup</span>
+      <span><strong>RoseWire 2.0</strong> · early-alpha testing · private source</span>
+      <span>No public sign-up link · alpha downloads are unsigned previews</span>
     </div>
   </footer>
 </main>
 
 <script>
-(async function () {
-  const version = document.getElementById('release-version');
-  const date = document.getElementById('release-date');
-  const notes = document.getElementById('release-notes');
-  const linux = document.getElementById('linux-download');
-  const windows = document.getElementById('windows-download');
-  try {
-    const response = await fetch('/updates/alpha/manifest.json', { cache: 'no-store' });
-    if (!response.ok) throw new Error('not found');
-    const manifest = await response.json();
-    if (manifest.channel !== 'alpha' || !manifest.platforms) throw new Error('invalid');
-    version.textContent = manifest.version;
-    date.textContent = manifest.published_at
-      ? 'Published ' + new Date(manifest.published_at).toLocaleDateString(undefined, {
-          year: 'numeric', month: 'short', day: 'numeric'
-        })
-      : 'Latest alpha release';
-    notes.textContent = manifest.notes || 'No release notes provided.';
-    const linuxAsset = manifest.platforms['linux-x86_64'];
-    const windowsAsset = manifest.platforms['windows-x86_64'];
-    if (linuxAsset) linux.href = linuxAsset.archive_url || linuxAsset.url;
-    if (windowsAsset) windows.href = windowsAsset.archive_url || windowsAsset.url;
-  } catch (error) {
-    date.textContent = 'The release feed could not be loaded right now. The links below still point to release 0.1.1.';
+(function () {
+  const root = document.documentElement;
+  const toggle = document.getElementById('themeToggle');
+  function applyTheme(dark) {
+    root.classList.toggle('dark', dark);
+    toggle.textContent = dark ? 'Light mode' : 'Dark mode';
   }
+  let saved = null;
+  try { saved = localStorage.getItem('rosewire-theme'); } catch (_) {}
+  const prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+  applyTheme(saved ? saved === 'dark' : prefersDark);
+  toggle.addEventListener('click', function () {
+    const dark = !root.classList.contains('dark');
+    applyTheme(dark);
+    try { localStorage.setItem('rosewire-theme', dark ? 'dark' : 'light'); } catch (_) {}
+  });
+
+  function humanSize(bytes) {
+    if (!bytes) return '—';
+    const mb = bytes / (1024 * 1024);
+    return (mb >= 10 ? mb.toFixed(0) : mb.toFixed(1)) + ' MB';
+  }
+
+  const versionEl = document.getElementById('release-version');
+  const badgeEl = document.getElementById('release-badge');
+  const dateEl = document.getElementById('release-date');
+  const notesEl = document.getElementById('release-notes');
+  const linuxEls = [
+    document.getElementById('linux-download'),
+    document.getElementById('linux-table-download'),
+    document.getElementById('hero-linux-download')
+  ];
+  const windowsEls = [
+    document.getElementById('windows-download'),
+    document.getElementById('windows-table-download'),
+    document.getElementById('hero-windows-download')
+  ];
+
+  (async function () {
+    try {
+      const response = await fetch('/updates/alpha/manifest.json', { cache: 'no-store' });
+      if (!response.ok) throw new Error('release feed unavailable');
+      const manifest = await response.json();
+      if (manifest.channel !== 'alpha' || !manifest.platforms) throw new Error('invalid release feed');
+
+      const version = manifest.version || '0.1.4';
+      versionEl.textContent = version;
+      badgeEl.textContent = 'v' + version + '-alpha';
+      dateEl.textContent = manifest.published_at
+        ? 'Published ' + new Date(manifest.published_at).toLocaleDateString(undefined, {
+            year: 'numeric', month: 'short', day: 'numeric'
+          })
+        : 'Latest signed alpha release';
+      notesEl.textContent = manifest.notes || 'No release notes provided.';
+
+      const linux = manifest.platforms['linux-x86_64'];
+      const windows = manifest.platforms['windows-x86_64'];
+      if (linux) {
+        const url = linux.archive_url || linux.url;
+        linuxEls.forEach(function (el) { if (el) el.href = url; });
+        document.getElementById('linux-package').textContent = url.split('/').pop();
+        document.getElementById('linux-size').textContent = humanSize(linux.size);
+      }
+      if (windows) {
+        const url = windows.archive_url || windows.url;
+        windowsEls.forEach(function (el) { if (el) el.href = url; });
+        document.getElementById('windows-package').textContent = url.split('/').pop();
+        document.getElementById('windows-size').textContent = humanSize(windows.size);
+      }
+    } catch (error) {
+      dateEl.textContent = 'The signed release feed is unavailable right now. The fallback links point to 0.1.4.';
+    }
+  })();
 })();
 </script>
 </body>
