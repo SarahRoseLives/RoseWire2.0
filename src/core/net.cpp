@@ -163,21 +163,13 @@ int finishConnect(int fd) {
     // Windows). Only writability proves the handshake completed. Returning 0
     // keeps the connection pending so the poll loop retries; otherwise Windows
     // reports WSAENOTCONN when SSL/send touches a still-connecting socket.
-    fd_set wf;
-    FD_ZERO(&wf);
-#ifdef _WIN32
-    FD_SET((SOCKET)fd, &wf);
-#else
-    FD_SET(fd, &wf);
-#endif
-    struct timeval tv {};
-    tv.tv_sec = 0;
-    tv.tv_usec = 0;
-#ifdef _WIN32
-    int sel = select(0, nullptr, &wf, nullptr, &tv);
-#else
-    int sel = select(fd + 1, nullptr, &wf, nullptr, &tv);
-#endif
+    // poll() has no FD_SETSIZE limit. select() overflows its fd_set once a
+    // process has more than 1024 descriptors open, which happens quickly in
+    // multi-client load tests.
+    struct pollfd pfd {};
+    pfd.fd = (SOCKET)fd;
+    pfd.events = POLLOUT;
+    int sel = poll(&pfd, 1, 0);
     if (sel == 0) return 0;
     if (sel < 0) {
 #ifdef _WIN32
@@ -186,6 +178,7 @@ int finishConnect(int fd) {
         return errno == EINTR ? 0 : -1;
 #endif
     }
+    if (!(pfd.revents & (POLLOUT | POLLERR | POLLHUP))) return 0;
     // Re-check after writability so a connection that failed while pending is
     // not mistaken for a success.
 #ifdef _WIN32
