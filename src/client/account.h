@@ -67,13 +67,15 @@ public:
     const std::string& serverUrl() const { return serverUrl_; }
 
     bool registerAccount(const std::string& handle, const std::string& password,
-                         const Identity& identity, std::string& err);
+                         const Identity& identity, std::string& err,
+                         const std::string& termsVersion = "1.0");
     bool login(const std::string& handle, const std::string& password,
                const Identity& identity, std::string& err);
     bool recoverAccount(const std::string& handle, const std::string& recoveryCode,
                         const std::string& newPassword, const Identity& identity,
                         std::string& err);
     bool logout(std::string& err);
+    bool deleteAccount(std::string& err);
     bool fetchTurnCredentials(TurnCredentials& out, std::string& err);
 
     const std::vector<std::string>& recoveryCodes() const { return recoveryCodes_; }

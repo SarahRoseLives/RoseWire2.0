@@ -121,7 +121,7 @@ target_link_libraries(rosewire-bootstrap PRIVATE rosewire_core CURL::libcurl)
 # Headless peer (for servers/VPS NAT testing)
 # ---------------------------------------------------------------------------
 add_executable(rosewire-headless src/headless/main.cpp)
-target_link_libraries(rosewire-headless PRIVATE rosewire_client_core)
+target_link_libraries(rosewire-headless PRIVATE rosewire_client_core rosewire_account)
 
 # ---------------------------------------------------------------------------
 # Desktop client (Dear ImGui)

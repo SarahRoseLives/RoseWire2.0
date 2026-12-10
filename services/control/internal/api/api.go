@@ -59,6 +59,7 @@ func (s *Server) PublicHandler() http.Handler {
 	mux.HandleFunc("POST /v2/accounts/recover", s.recover)
 	mux.HandleFunc("POST /v2/auth/refresh", s.refresh)
 	mux.HandleFunc("POST /v2/auth/logout", s.logout)
+	mux.HandleFunc("DELETE /v2/account", s.deleteAccount)
 	mux.HandleFunc("GET /v2/me", s.me)
 	mux.HandleFunc("GET /v2/manage/accounts", s.manageAccounts)
 	mux.HandleFunc("POST /v2/manage/accounts/ban", s.manageBan)
@@ -230,6 +231,7 @@ type registerRequest struct {
 	DeviceName      string `json:"device_name"`
 	ChallengeID     string `json:"challenge_id"`
 	Nonce           uint64 `json:"nonce"`
+	TermsVersion    string `json:"terms_version"`
 }
 
 func (s *Server) register(w http.ResponseWriter, r *http.Request) {
@@ -333,6 +335,10 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 	if s.adminKeyMatches(hex.EncodeToString(devicePub)) {
 		role = "admin"
 	}
+	termsVersion := strings.TrimSpace(req.TermsVersion)
+	if termsVersion == "" {
+		termsVersion = "1.0"
+	}
 	now := time.Now()
 	err = s.store.Register(r.Context(), store.RegisterInput{
 		AccountID:       accountID,
@@ -351,6 +357,7 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request) {
 		RefreshExpires:  now.Add(s.cfg.RefreshTTL),
 		ClientIP:        ip,
 		UserAgent:       r.UserAgent(),
+		TermsVersion:    termsVersion,
 	})
 	if errors.Is(err, store.ErrDuplicate) {
 		writeError(w, http.StatusConflict, "handle_taken", "handle or device key is already in use")
@@ -1117,6 +1124,19 @@ func (s *Server) manageAudit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
+}
+
+func (s *Server) deleteAccount(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.requireSession(w, r, false)
+	if !ok {
+		return
+	}
+	if err := s.store.DeleteAccount(r.Context(), session.AccountID, "self:"+session.Handle, clientIP(r)); err != nil {
+		log.Printf("delete account: %v", err)
+		writeError(w, http.StatusInternalServerError, "internal", "could not delete account")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) requireSession(w http.ResponseWriter, r *http.Request, allowBanned bool) (store.AuthSession, bool) {

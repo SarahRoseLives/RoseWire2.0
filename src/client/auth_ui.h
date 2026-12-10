@@ -25,6 +25,7 @@ private:
     const Identity& identity_;
     bool authenticated_ = false;
     bool startOnRegister_ = false;
+    bool termsAccepted_ = false;
     std::string error_;
     std::string notice_;
 

@@ -98,9 +98,16 @@ void AuthUi::drawRegister() {
     ImGui::SetNextItemWidth(-1);
     ImGui::InputTextWithHint("##regconfirm", "Confirm password", confirm_, sizeof confirm_,
                              ImGuiInputTextFlags_Password);
+    ImGui::Checkbox("I agree to the Terms of Use and Community Rules", &termsAccepted_);
+    ImGui::SameLine();
+    ImGui::TextLinkOpenURL("Terms", "https://rosewire.network/terms.html");
+    ImGui::SameLine();
+    ImGui::TextLinkOpenURL("Rules", "https://rosewire.network/rules.html");
     ImGui::Spacing();
     if (ImGui::Button("Create account", ImVec2(-1, 0))) {
-        if (std::strcmp(password_, confirm_) != 0) {
+        if (!termsAccepted_) {
+            setError("Accept the Terms of Use and Community Rules to continue");
+        } else if (std::strcmp(password_, confirm_) != 0) {
             setError("Passwords do not match");
         } else {
             std::string err;

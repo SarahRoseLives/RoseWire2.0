@@ -60,6 +60,7 @@ type RegisterInput struct {
 	RefreshExpires  time.Time
 	ClientIP        string
 	UserAgent       string
+	TermsVersion    string
 }
 
 type SessionInput struct {
@@ -149,9 +150,10 @@ func (s *Store) Register(ctx context.Context, in RegisterInput) error {
 	defer tx.Rollback(ctx)
 
 	_, err = tx.Exec(ctx, `
-		INSERT INTO accounts(id, handle, handle_key, password_hash, role)
-		VALUES($1, $2, $3, $4, $5)`,
-		in.AccountID, in.Handle, in.HandleKey, in.PasswordHash, in.Role)
+		INSERT INTO accounts(id, handle, handle_key, password_hash, role,
+			terms_version, terms_accepted_at)
+		VALUES($1, $2, $3, $4, $5, $6, now())`,
+		in.AccountID, in.Handle, in.HandleKey, in.PasswordHash, in.Role, in.TermsVersion)
 	if err != nil {
 		if isUnique(err) {
 			return ErrDuplicate
@@ -181,6 +183,52 @@ func (s *Store) Register(ctx context.Context, in RegisterInput) error {
 		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
 		in.SessionID, in.AccountID, in.DeviceID, in.AccessHash, in.RefreshHash,
 		in.AccessExpiresAt, in.RefreshExpires, in.ClientIP, in.UserAgent); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (s *Store) DeleteAccount(ctx context.Context, accountID uuid.UUID, actor, ip string) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	// Retire the handle but keep a tombstone so it cannot be reused.
+	if _, err := tx.Exec(ctx, `
+		UPDATE accounts
+		SET status='deleted', password_hash='', deleted_at=now(), updated_at=now()
+		WHERE id=$1 AND status <> 'deleted'`, accountID); err != nil {
+		return err
+	}
+	// Remove room ownership and membership, but leave shared room records.
+	if _, err := tx.Exec(ctx, `UPDATE rooms SET owner_account_id=NULL, updated_at=now()
+		WHERE owner_account_id=$1`, accountID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM room_members WHERE account_id=$1`, accountID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM room_bans WHERE account_id=$1 OR banned_by=$1`, accountID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM sessions WHERE account_id=$1`, accountID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM login_challenges WHERE account_id=$1`, accountID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM recovery_codes WHERE account_id=$1`, accountID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM devices WHERE account_id=$1`, accountID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO audit_log(actor, action, target, metadata, source_ip)
+		VALUES($1, 'account.delete', $2, '{}'::jsonb, $3)`,
+		actor, accountID.String(), ip); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

@@ -1,3 +1,4 @@
+#include "client/account.h"
 #include "client/network.h"
 #include "core/crypto.h"
 #include "core/net.h"
@@ -9,6 +10,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <memory>
 #include <set>
 #include <string>
 #include <thread>
@@ -26,6 +29,13 @@ void usage(const char* argv0) {
         "  --bootstrap-tls      use TLS for the bootstrap link\n"
         "  --bootstrap-fallback <port> try this TLS port after repeated failures\n"
         "  --bootstrap-ca <file> CA bundle for bootstrap TLS\n"
+        "  --account-server <url> v2 account server, e.g. https://rosewire.network\n"
+        "  --account-password <p> account password (or ROSEWIRE_ACCOUNT_PASSWORD)\n"
+        "  --register             create the account if no saved session exists\n"
+        "  --join-builtin         join the built-in #RoseWire channel\n"
+        "  --channel-share <dir>  share a directory in the built-in channel\n"
+        "  --run-forever          keep running (for systemd/headless use)\n"
+        "  --quiet                suppress periodic status lines\n"
         "  --share <dir>          shared directory\n"
         "  --downloads <dir>      download directory\n"
         "  --config <dir>         identity/config directory\n"
@@ -71,8 +81,15 @@ int main(int argc, char** argv) {
     std::string bootstrap = "rosewire.network:9447";
     std::string say, getPeer, getFile;
     std::string createPublic, createPrivate, joinPublic, importCode, invitePeer;
+    std::string accountServer, channelShare;
+    std::string accountPassword = getenv("ROSEWIRE_ACCOUNT_PASSWORD") ? getenv("ROSEWIRE_ACCOUNT_PASSWORD") : "";
     int seconds = 0;
     bool json = false;
+    bool bootstrapExplicit = false;
+    bool registerAccount = false;
+    bool joinBuiltin = false;
+    bool runForever = false;
+    bool quiet = false;
 
     if (const char* v = getenv("ROSEWIRE_TURN_URL"); v && *v) cfg.turnServer = v;
     if (const char* v = getenv("ROSEWIRE_TURN_USER"); v && *v) cfg.turnUser = v;
@@ -86,10 +103,17 @@ int main(int argc, char** argv) {
             return true;
         };
         std::string v;
-        if (a == "--bootstrap") { if (!next(bootstrap)) { usage(argv[0]); return 2; } }
+        if (a == "--bootstrap") { if (!next(bootstrap)) { usage(argv[0]); return 2; } bootstrapExplicit = true; }
         else if (a == "--bootstrap-tls") cfg.bootstrapTls = true;
         else if (a == "--bootstrap-fallback") { if (!next(v)) { usage(argv[0]); return 2; } cfg.bootstrapFallbackPort = uint16_t(std::atoi(v.c_str())); }
         else if (a == "--bootstrap-ca") { if (!next(cfg.bootstrapTlsCa)) { usage(argv[0]); return 2; } }
+        else if (a == "--account-server") { if (!next(accountServer)) { usage(argv[0]); return 2; } }
+        else if (a == "--account-password") { if (!next(accountPassword)) { usage(argv[0]); return 2; } }
+        else if (a == "--register") registerAccount = true;
+        else if (a == "--join-builtin") joinBuiltin = true;
+        else if (a == "--channel-share") { if (!next(channelShare)) { usage(argv[0]); return 2; } channelShare = expandHome(channelShare); }
+        else if (a == "--run-forever") runForever = true;
+        else if (a == "--quiet") quiet = true;
         else if (a == "--nick") { if (!next(cfg.nickname)) { usage(argv[0]); return 2; } }
         else if (a == "--share") { if (!next(cfg.shareDir)) { usage(argv[0]); return 2; } cfg.shareDir = expandHome(cfg.shareDir); }
         else if (a == "--downloads") { if (!next(cfg.downloadDir)) { usage(argv[0]); return 2; } cfg.downloadDir = expandHome(cfg.downloadDir); }
@@ -130,11 +154,15 @@ int main(int argc, char** argv) {
     }
 
     if (bootstrap.empty()) bootstrap = "rosewire.network:9447";
+    if (!accountServer.empty() && !bootstrapExplicit) {
+        bootstrap = "rosewire.network:443";
+        cfg.bootstrapTls = true;
+        cfg.bootstrapFallbackPort = 9448;
+    }
     if (cfg.nickname.empty()) cfg.nickname = "peer";
     if (cfg.configDir.empty()) cfg.configDir = defaultConfigDir();
     if (cfg.shareDir.empty()) cfg.shareDir = expandHome("~/RoseWire/shared");
     if (cfg.downloadDir.empty()) cfg.downloadDir = expandHome("~/RoseWire/downloads");
-
     std::string host;
     uint16_t bport = 9447;
     parseHostPort(bootstrap, host, bport, 9447);
@@ -145,12 +173,70 @@ int main(int argc, char** argv) {
     fs::create_directories(cfg.configDir, ec);
     fs::create_directories(cfg.shareDir, ec);
     fs::create_directories(cfg.downloadDir, ec);
+    if (!channelShare.empty()) fs::create_directories(channelShare, ec);
 
     cryptoInit();
     Identity identity = Identity::loadOrCreate(cfg.configDir + "/identity.key");
     identity.nickname = cfg.nickname;
 
+    std::unique_ptr<AccountClient> account;
+    if (!accountServer.empty()) {
+        account = std::make_unique<AccountClient>(accountServer, cfg.configDir);
+        std::string accountErr;
+        bool restored = account->hasStoredSession() && account->loadSession(accountErr);
+        if (!restored) {
+            if (accountPassword.empty()) {
+                std::fprintf(stderr, "account session unavailable and no account password supplied: %s\n",
+                             accountErr.empty() ? "not logged in" : accountErr.c_str());
+                return 1;
+            }
+            bool ok = false;
+            if (registerAccount)
+                ok = account->registerAccount(cfg.nickname, accountPassword, identity, accountErr);
+            else
+                ok = account->login(cfg.nickname, accountPassword, identity, accountErr);
+            if (!ok) {
+                std::fprintf(stderr, "account login failed: %s\n", accountErr.c_str());
+                return 1;
+            }
+        }
+        if (!account->hasSession()) {
+            std::fprintf(stderr, "account session is not active\n");
+            return 1;
+        }
+        const auto& ai = account->info();
+        if (!ai.handle.empty()) cfg.nickname = ai.handle;
+        identity.nickname = cfg.nickname;
+        cfg.accountId = ai.accountId;
+        cfg.accountDeviceId = ai.deviceId;
+        cfg.accountDeviceCert = ai.deviceCert;
+        cfg.accountSigningKey = ai.serverSigningKey;
+        if (cfg.turnUser.empty() || cfg.turnPass.empty()) {
+            TurnCredentials turn;
+            std::string turnErr;
+            if (account->fetchTurnCredentials(turn, turnErr)) {
+                cfg.turnServer = turn.url;
+                cfg.turnUser = turn.username;
+                cfg.turnPass = turn.password;
+            } else if (turnErr.find("HTTP 404") == std::string::npos) {
+                logWarn("TURN credentials unavailable: %s", turnErr.c_str());
+            }
+        }
+        if (!account->recoveryCodes().empty()) {
+            std::string rcPath = cfg.configDir + "/recovery-codes.txt";
+            std::ofstream rc(rcPath, std::ios::trunc);
+            if (rc) {
+                for (const auto& code : account->recoveryCodes()) rc << code << "\n";
+                rc.close();
+                fs::permissions(rcPath, fs::perms::owner_read | fs::perms::owner_write,
+                                fs::perm_options::replace, ec);
+            }
+            std::printf("RECOVERY_CODES %s\n", rcPath.c_str());
+        }
+    }
+
     if (seconds <= 0) seconds = getFile.empty() ? 30 : 90;
+    if (quiet) setLogQuiet(true);
 
     NetworkClient net;
     std::string err;
@@ -162,15 +248,20 @@ int main(int argc, char** argv) {
             cfg.bootstrapHost.c_str(), unsigned(cfg.bootstrapPort),
             cfg.stunServer.empty() ? "none" : cfg.stunServer.c_str(),
             cfg.turnUser.empty() ? "disabled" : cfg.turnServer.c_str());
+    std::string builtinId = channelIdHex(builtinChannelManifest().id);
+    if (joinBuiltin) net.joinPublicChannel(builtinId);
+    if (!channelShare.empty()) net.setChannelShare(builtinId, channelShare);
     if (!createPublic.empty()) net.createChannel(createPublic, "headless", false);
     if (!createPrivate.empty()) net.createChannel(createPrivate, "headless", true);
     if (!importCode.empty()) net.importInviteCode(importCode);
     if (!joinPublic.empty()) net.requestChannelDirectory();
 
     uint64_t start = nowMsLocal();
-    uint64_t deadline = start + uint64_t(seconds) * 1000;
+    uint64_t deadline = runForever ? UINT64_MAX : start + uint64_t(seconds) * 1000;
+    uint64_t statusEvery = runForever ? 60000 : 2000;
     bool said = false;
     bool inviteSent = false;
+    uint64_t lastShareScan = start;
     bool joinIssued = false;
     bool requested = false;
     uint64_t requestAt = 0;
@@ -181,9 +272,15 @@ int main(int argc, char** argv) {
     std::string lastStatus;
     uint64_t lastPrint = 0;
 
-    while (nowMsLocal() < deadline) {
+    while (runForever || nowMsLocal() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
         uint64_t now = nowMsLocal();
+        if (!channelShare.empty() && now - lastShareScan >= 30000) {
+            // Pick up files added to or removed from the share without a
+            // service restart.
+            net.rescanChannelShare(builtinId);
+            lastShareScan = now;
+        }
 
         struct RouteInfo { std::string nick; RouteKind route; bool webrtc; };
         std::vector<RouteInfo> routes;
@@ -301,7 +398,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        if (now - lastPrint > 2000) {
+        if (!quiet && now - lastPrint > statusEvery) {
             lastPrint = now;
             std::string line = "STATUS bootstrap=" + std::string(bootstrapOnline ? "up" : "down");
             for (auto& ri : routes)
@@ -315,9 +412,9 @@ int main(int argc, char** argv) {
             lastStatus = line;
         }
 
-        if (transferDone) break;
-        if (transferFailed) break;
-        if (requested && now - requestAt > 60000) break;
+        if (!runForever && transferDone) break;
+        if (!runForever && transferFailed) break;
+        if (!runForever && requested && now - requestAt > 60000) break;
     }
 
     bool ok = transferDone || (getFile.empty() && !transferFailed);

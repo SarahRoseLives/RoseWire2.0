@@ -49,6 +49,7 @@ private:
     void drawChannelManagerDialog(NetState& st);
     void drawImportInviteDialog(NetState& st);
     void drawShareBrowserDialog(NetState& st);
+    void drawDeleteAccountDialog();
 
     ChannelState* selectedChannel(NetState& st);
     bool amIAdmin(const ChannelState& ch, NetState& st);
@@ -77,6 +78,7 @@ private:
     bool showChannelManager_ = false;
     bool showImportInvite_ = false;
     bool showShareBrowser_ = false;
+    bool showDeleteAccount_ = false;
 
     char nickBuf_[64] = {0};
     char chatBuf_[4096] = {0};
@@ -93,6 +95,8 @@ private:
     char directoryFilter_[128] = {0};
     char inviteCodeInput_[2048] = {0};
     char invitePeerFilter_[64] = {0};
+    char deleteAccountConfirm_[64] = {0};
+    std::string deleteAccountError_;
 
     std::string accountLabel_;
     std::string selectedChannel_;

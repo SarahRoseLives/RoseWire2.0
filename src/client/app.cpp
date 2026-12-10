@@ -223,6 +223,7 @@ void App::draw() {
     drawChannelManagerDialog(st);
     drawImportInviteDialog(st);
     drawShareBrowserDialog(st);
+    drawDeleteAccountDialog();
     if (showMetrics_) drawMetrics(st);
     if (editingNick_) drawNickBar(st);
     drawAdmin();
@@ -333,6 +334,14 @@ void App::drawMenuBar(NetState& st) {
         if (ImGui::MenuItem("Relay-only mode", nullptr, &relayOnly)) net_.setForceRelay(relayOnly);
         if (ImGui::MenuItem("Reconnect to bootstrap")) net_.reconnectBootstrap();
         if (ImGui::MenuItem("Request Channel Directory")) net_.requestChannelDirectory();
+        if (accountBound() && account_ && account_->hasSession()) {
+            ImGui::Separator();
+            if (ImGui::MenuItem("Delete Account...")) {
+                showDeleteAccount_ = true;
+                deleteAccountConfirm_[0] = 0;
+                deleteAccountError_.clear();
+            }
+        }
         ImGui::EndMenu();
     }
 
@@ -1135,6 +1144,41 @@ void App::drawTransfers(NetState& st) {
         }
         ImGui::EndTable();
     }
+    ImGui::End();
+}
+
+void App::drawDeleteAccountDialog() {
+    if (!showDeleteAccount_) return;
+    ImGui::SetNextWindowSize(ImVec2(520, 0), ImGuiCond_Appearing);
+    ImGui::Begin("Delete account", &showDeleteAccount_,
+                 ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_AlwaysAutoResize);
+    ImGui::TextWrapped("Deleting your account revokes all sessions and devices, removes recovery codes and room memberships, and retires this handle permanently. Your handle cannot be reused.");
+    ImGui::Spacing();
+    ImGui::TextWrapped("Messages or files already held by other peers cannot be removed. Limited audit records may remain for 90 days and backups for 14 days.");
+    ImGui::Spacing();
+    ImGui::Text("Type @%s to confirm:", accountLabel_.c_str());
+    ImGui::SetNextItemWidth(-1);
+    ImGui::InputText("##deleteconfirm", deleteAccountConfirm_, sizeof deleteAccountConfirm_);
+    if (!deleteAccountError_.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.95f, 0.38f, 0.45f, 1.0f));
+        ImGui::TextWrapped("%s", deleteAccountError_.c_str());
+        ImGui::PopStyleColor();
+    }
+    std::string expected = "@" + accountLabel_;
+    bool canDelete = !accountLabel_.empty() && expected == deleteAccountConfirm_;
+    if (!canDelete) ImGui::BeginDisabled();
+    if (ImGui::Button("Delete account permanently", ImVec2(-1, 0))) {
+        std::string err;
+        if (account_ && account_->deleteAccount(err)) {
+            showDeleteAccount_ = false;
+            glfwSetWindowShouldClose(window_, GLFW_TRUE);
+        } else {
+            deleteAccountError_ = err.empty() ? "account deletion failed" : err;
+        }
+    }
+    if (!canDelete) ImGui::EndDisabled();
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel")) showDeleteAccount_ = false;
     ImGui::End();
 }
 

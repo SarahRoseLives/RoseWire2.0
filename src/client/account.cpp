@@ -294,7 +294,8 @@ bool AccountClient::refreshSession(std::string& err) {
 }
 
 bool AccountClient::registerAccount(const std::string& handle, const std::string& password,
-                                    const Identity& identity, std::string& err) {
+                                    const Identity& identity, std::string& err,
+                                    const std::string& termsVersion) {
     std::string response;
     if (!request("POST", "/v2/accounts/register/challenge", "{}", response, false, err))
         return false;
@@ -322,6 +323,7 @@ bool AccountClient::registerAccount(const std::string& handle, const std::string
         {"device_name", "desktop"},
         {"challenge_id", challengeId},
         {"nonce", nonce},
+        {"terms_version", termsVersion},
     };
     if (!request("POST", "/v2/accounts/register", body.dump(), response, false, err))
         return false;
@@ -547,6 +549,13 @@ bool AccountClient::fetchTurnCredentials(TurnCredentials& out, std::string& err)
         err = std::string("invalid TURN credential response: ") + e.what();
         return false;
     }
+}
+
+bool AccountClient::deleteAccount(std::string& err) {
+    std::string response;
+    if (!request("DELETE", "/v2/account", "", response, true, err)) return false;
+    clearSession();
+    return true;
 }
 
 bool AccountClient::logout(std::string& err) {
