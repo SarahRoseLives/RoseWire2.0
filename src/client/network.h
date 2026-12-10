@@ -86,7 +86,9 @@ struct NetPeer {
     bool haveIndex = false;
     struct ChannelFiles {
         std::vector<FileEntry> files;
+        std::vector<FileEntry> pendingFiles;
         bool haveIndex = false;
+        bool indexing = false;
         bool haveSummary = false;
         uint32_t count = 0;
         uint64_t bytes = 0;

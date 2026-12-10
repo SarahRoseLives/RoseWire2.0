@@ -830,9 +830,10 @@ void App::drawSearch(NetState& st, ChannelState& channel) {
     uint64_t now = nowMs();
     bool needIndexes = requestedFilesChannel_ != cid;
     for (auto& [pid, p] : st.peers) {
-        if (!peerOnline(p)) continue;
+        if (!peerOnline(p) || !peerInChannel(channel, pid)) continue;
         auto cit = p.channelFiles.find(cid);
-        if (cit == p.channelFiles.end() || !cit->second.haveIndex) {
+        if (cit != p.channelFiles.end() && cit->second.haveSummary &&
+            cit->second.count > 0 && !cit->second.haveIndex) {
             needIndexes = true;
             break;
         }
@@ -993,18 +994,19 @@ void App::drawPeerBrowser(NetState& st) {
     if (!channelEntries) {
         uint32_t expected = 0;
         if (cfIt != peer.channelFiles.end()) expected = cfIt->second.haveSummary ? cfIt->second.count : 0;
-        uint64_t now = nowMs();
-        if (requestedFilesChannel_ != chId || now - requestedFilesAt_ > 15000) {
-            net_.requestChannelFiles(chId);
-            requestedFilesChannel_ = chId;
-            requestedFilesAt_ = now;
-        }
-        if (expected > 0)
+        if (expected > 0) {
+            uint64_t now = nowMs();
+            if (requestedFilesChannel_ != chId || now - requestedFilesAt_ > 15000) {
+                net_.requestChannelFiles(chId);
+                requestedFilesChannel_ = chId;
+                requestedFilesAt_ = now;
+            }
             ImGui::TextDisabled("Requesting @%s's %u files for #%s...", peer.nickname.c_str(),
                                 expected, selected->manifest.name.c_str());
-        else
-            ImGui::TextDisabled("Requesting @%s's file list for #%s...", peer.nickname.c_str(),
+        } else {
+            ImGui::TextDisabled("@%s is not sharing files in #%s.", peer.nickname.c_str(),
                                 selected->manifest.name.c_str());
+        }
         ImGui::EndChild();
         ImGui::End();
         return;

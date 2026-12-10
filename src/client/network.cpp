@@ -883,13 +883,24 @@ void NetworkClient::drainCommands() {
                 if (ch && ch->joined) {
                     auto addTarget = [&](const std::string& pid) {
                         if (pid == selfIdHex()) return;
+                        auto pit = state_.peers.find(pid);
+                        if (pit == state_.peers.end()) return;
+                        auto cit = pit->second.channelFiles.find(cmd.a);
+                        // Only ask peers that reported files and still need
+                        // their full index. Re-asking peers with no files (or
+                        // an already loaded index) resets the display and
+                        // makes file lists flicker.
+                        if (cit == pit->second.channelFiles.end() ||
+                            !cit->second.haveSummary || cit->second.haveIndex ||
+                            cit->second.count == 0)
+                            return;
                         if (std::find(targets.begin(), targets.end(), pid) == targets.end())
                             targets.push_back(pid);
                     };
                     for (auto& key : ch->roster.members)
                         addTarget(channelIdHex(key));
                     // Public-channel rosters can be stale. Ask every connected
-                    // peer; they still verify membership and shares locally.
+                    // peer that reported files; they still verify membership.
                     if (!ch->manifest.isPrivate) {
                         for (auto& [pid, peer] : state_.peers) {
                             if (peer.online || peer.route != RouteKind::Offline)
@@ -3191,8 +3202,10 @@ void NetworkClient::handleChannelFileIndexBegin(Channel& ch, Reader& r) {
     std::lock_guard<std::mutex> lk(stateMu_);
     NetPeer& p = ensurePeerLocked(ch.peerId);
     auto& cf = p.channelFiles[id];
-    cf.files.clear();
-    cf.haveIndex = false;
+    // Keep the last complete list visible while a replacement streams in.
+    // Clearing here makes repeated index requests flicker the file browser.
+    cf.pendingFiles.clear();
+    cf.indexing = true;
 }
 
 void NetworkClient::handleChannelFileIndex(Channel& ch, Reader& r) {
@@ -3209,9 +3222,10 @@ void NetworkClient::handleChannelFileIndex(Channel& ch, Reader& r) {
     std::lock_guard<std::mutex> lk(stateMu_);
     NetPeer& p = ensurePeerLocked(ch.peerId);
     auto& cf = p.channelFiles[id];
+    auto& target = cf.indexing ? cf.pendingFiles : cf.files;
     for (auto& f : add) {
-        if (cf.files.size() >= 200000) break;
-        cf.files.push_back(std::move(f));
+        if (target.size() >= 200000) break;
+        target.push_back(std::move(f));
     }
 }
 
@@ -3221,7 +3235,13 @@ void NetworkClient::handleChannelFileIndexEnd(Channel& ch, Reader& r) {
     std::string id = idHexOf(cid);
     std::lock_guard<std::mutex> lk(stateMu_);
     NetPeer& p = ensurePeerLocked(ch.peerId);
-    p.channelFiles[id].haveIndex = true;
+    auto& cf = p.channelFiles[id];
+    if (cf.indexing) {
+        cf.files = std::move(cf.pendingFiles);
+        cf.pendingFiles.clear();
+        cf.indexing = false;
+    }
+    cf.haveIndex = true;
 }
 
 void NetworkClient::sendPresence(const std::string& peerId) {
