@@ -1143,6 +1143,13 @@ void NetworkClient::tick(uint64_t now) {
             now - c->lastRecv > 180000) {
             c->closing = true;
         }
+        // The bootstrap sends a ping and peer list regularly. If that stops,
+        // force a fresh TLS connection rather than trusting a stale socket.
+        if (c->kind == Conn::Bootstrap && c->registered &&
+            now - c->lastRecv > 45000) {
+            logWarn("bootstrap idle timeout");
+            c->closing = true;
+        }
     }
 
     // Handshake timeouts.
