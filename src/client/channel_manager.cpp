@@ -605,6 +605,11 @@ void NetworkClient::sendChannelSync(const std::string& peerId) {
                 for (auto& key : ch.roster.members) ids.push_back(channelIdHex(key));
                 writeIdList(w, ids);
                 messages.push_back(w.take());
+
+                Writer presence = message(Msg::ChannelPresence);
+                writeKey32(presence, ch.manifest.id);
+                writeKey32(presence, identity_.pk);
+                messages.push_back(presence.take());
             }
         }
     }
@@ -1447,6 +1452,14 @@ void NetworkClient::handleChannelMembers(Channel& conn, Reader& r) {
                 ch->roster.members.push_back(key);
                 changed = true;
             }
+        }
+        // A peer sending a public-channel member list is announcing that it is
+        // in the channel too. Public membership is cooperative, and without
+        // this a stale local roster can hide the peer's shared files forever.
+        Key32 senderKey = channelKeyFromHex(conn.peerId);
+        if (!rosterHasMember(ch->roster, senderKey)) {
+            ch->roster.members.push_back(senderKey);
+            changed = true;
         }
     }
     if (changed) {

@@ -442,6 +442,8 @@ private:
     void channelFeed(Channel& ch, const std::vector<uint8_t>& inner);
     void sendToPeer(const std::string& peerId, const std::vector<uint8_t>& inner);
     bool sendOnChannel(Channel& ch, const std::vector<uint8_t>& inner);
+    void flushPeerQueue(const std::string& peerId, Channel* preferred = nullptr);
+    void flushPeerQueues();
     void installRoute(Channel& ch);
     void closeChannel(uint64_t id, bool notifyCarrier, const std::string& reason);
     Channel* channelById(uint64_t id);

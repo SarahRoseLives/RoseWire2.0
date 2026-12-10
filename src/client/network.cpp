@@ -881,9 +881,20 @@ void NetworkClient::drainCommands() {
                 std::lock_guard<std::mutex> lk(stateMu_);
                 auto* ch = findChannelLocked(cmd.a);
                 if (ch && ch->joined) {
-                    for (auto& key : ch->roster.members) {
-                        std::string pid = channelIdHex(key);
-                        if (pid != selfIdHex()) targets.push_back(pid);
+                    auto addTarget = [&](const std::string& pid) {
+                        if (pid == selfIdHex()) return;
+                        if (std::find(targets.begin(), targets.end(), pid) == targets.end())
+                            targets.push_back(pid);
+                    };
+                    for (auto& key : ch->roster.members)
+                        addTarget(channelIdHex(key));
+                    // Public-channel rosters can be stale. Ask every connected
+                    // peer; they still verify membership and shares locally.
+                    if (!ch->manifest.isPrivate) {
+                        for (auto& [pid, peer] : state_.peers) {
+                            if (peer.online || peer.route != RouteKind::Offline)
+                                addTarget(pid);
+                        }
                     }
                 }
             }
@@ -1223,6 +1234,7 @@ void NetworkClient::tick(uint64_t now) {
     }
 
     pumpUploads(now);
+    flushPeerQueues();
     pumpPings(now);
     drainHostedEvents();
     updateHostedModes(now);
@@ -2584,11 +2596,7 @@ void NetworkClient::installRoute(Channel& ch) {
     sendChannelSync(ch.peerId);
     syncChannelKeys(ch.peerId);
 
-    auto qit = peerQueue_.find(ch.peerId);
-    if (qit != peerQueue_.end()) {
-        for (auto& msg : qit->second) sendOnChannel(ch, msg);
-        peerQueue_.erase(qit);
-    }
+    flushPeerQueue(ch.peerId, &ch);
     wanted_.erase(ch.peerId);
     discovery_[ch.peerId].attempts = 0;
     discovery_[ch.peerId].nextAttempt = 0;
@@ -2687,10 +2695,7 @@ void NetworkClient::sendToPeer(const std::string& peerId, const std::vector<uint
     auto rit = routes_.find(peerId);
     if (rit != routes_.end() && rit->second.ready) {
         Channel* ch = channelById(rit->second.channelId);
-        if (ch && ch->secure) {
-            sendOnChannel(*ch, inner);
-            return;
-        }
+        if (ch && ch->secure && sendOnChannel(*ch, inner)) return;
     }
     auto& q = peerQueue_[peerId];
     if (q.size() < 4096) q.push_back(inner);
@@ -2708,6 +2713,29 @@ void NetworkClient::sendToPeer(const std::string& peerId, const std::vector<uint
             startDirectConnect(peerId, info, nowMs());
         }
     }
+}
+
+void NetworkClient::flushPeerQueue(const std::string& peerId, Channel* preferred) {
+    Channel* ch = preferred;
+    if (!ch || !ch->secure) ch = nullptr;
+    if (!ch && !channelForPeer(peerId, ch)) return;
+    auto it = peerQueue_.find(peerId);
+    if (it == peerQueue_.end()) return;
+    auto& q = it->second;
+    while (!q.empty()) {
+        if (!sendOnChannel(*ch, q.front())) break;
+        q.pop_front();
+    }
+    if (q.empty()) peerQueue_.erase(it);
+}
+
+void NetworkClient::flushPeerQueues() {
+    std::vector<std::string> peers;
+    peers.reserve(peerQueue_.size());
+    for (auto& [peerId, q] : peerQueue_) {
+        if (!q.empty()) peers.push_back(peerId);
+    }
+    for (auto& peerId : peers) flushPeerQueue(peerId);
 }
 
 bool NetworkClient::sendOnChannel(Channel& ch, const std::vector<uint8_t>& inner) {
@@ -3276,19 +3304,17 @@ void NetworkClient::sendChannelFileSummary(const std::string& peerId,
 
 void NetworkClient::sendChannelFileIndex(const std::string& peerId,
                                          const std::string& channelIdHex) {
-    Channel* ch = nullptr;
-    if (!channelForPeer(peerId, ch)) return;
     Key32 cid = channelKeyFromHex(channelIdHex);
     auto sit = channelShares_.find(channelIdHex);
     if (sit == channelShares_.end()) {
         Writer begin = message(Msg::ChannelFileIndexBegin);
         writeKey32(begin, cid);
         begin.u32(0);
-        if (!sendOnChannel(*ch, begin.take())) return;
+        sendToPeer(peerId, begin.take());
         Writer end = message(Msg::ChannelFileIndexEnd);
         writeKey32(end, cid);
         end.u32(0);
-        sendOnChannel(*ch, end.take());
+        sendToPeer(peerId, end.take());
         return;
     }
     const auto& entries = sit->second.index.files;
@@ -3296,7 +3322,7 @@ void NetworkClient::sendChannelFileIndex(const std::string& peerId,
     Writer begin = message(Msg::ChannelFileIndexBegin);
     writeKey32(begin, cid);
     begin.u32(uint32_t(entries.size()));
-    if (!sendOnChannel(*ch, begin.take())) return;
+    sendToPeer(peerId, begin.take());
 
     constexpr size_t kBatch = 300;
     size_t offset = 0;
@@ -3306,14 +3332,14 @@ void NetworkClient::sendChannelFileIndex(const std::string& peerId,
         writeKey32(batch, cid);
         batch.u16(uint16_t(n));
         for (size_t i = 0; i < n; ++i) writeFileEntry(batch, entries[offset + i]);
-        if (!sendOnChannel(*ch, batch.take())) return;
+        sendToPeer(peerId, batch.take());
         offset += n;
     }
 
     Writer end = message(Msg::ChannelFileIndexEnd);
     writeKey32(end, cid);
     end.u32(uint32_t(entries.size()));
-    sendOnChannel(*ch, end.take());
+    sendToPeer(peerId, end.take());
 }
 
 void NetworkClient::handleFileRequest(Channel& ch, Reader& r) {
