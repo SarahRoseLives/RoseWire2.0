@@ -493,9 +493,6 @@ void App::drawLeftPanel(NetState& st) {
                 label += " (" + std::to_string(unreadIt->second) + ")";
             if (ImGui::Selectable(label.c_str(), sel)) {
                 selectedPeer_ = id;
-                dmPeer_ = id;
-                showDm_ = true;
-                st.directUnread.erase(id);
             }
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("@%s", p.nickname.c_str());
             ImGui::PopStyleColor();
