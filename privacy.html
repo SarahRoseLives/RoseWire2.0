@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Privacy Policy — RoseWire</title>
+<link rel="stylesheet" href="legal.css">
+</head>
+<body>
+<header class="site-header">
+  <div class="wrap header-inner">
+    <div class="breadcrumb">
+      <span class="repo-mark" aria-hidden="true"></span>
+      <strong><a href="index.html">RoseWire</a></strong>
+      <span class="slash">/</span>
+      <span>Privacy</span>
+    </div>
+    <nav class="site-nav" aria-label="Legal pages">
+      <a href="terms.html">Terms</a>
+      <a href="rules.html">Rules</a>
+      <a href="copyright.html">Copyright</a>
+      <a href="security.html">Security</a>
+    </nav>
+  </div>
+</header>
+<main class="wrap">
+  <h1 class="gh-h1">Privacy Policy</h1>
+  <p class="meta">Effective 10 December 2026 · Version 1.0</p>
+  <p class="lead">
+    RoseWire is operated by Sarah Rose, an individual in Ohio, USA. Account and
+    network data is processed on hosting infrastructure in Atlanta, Georgia,
+    USA. This policy explains what the website and network can see, what they
+    cannot see, and how long records are kept.
+  </p>
+
+  <div class="note">
+    <strong>The short version:</strong> there is no email requirement, no
+    analytics, no ad tracking, and no sale of personal data. Chat and file
+    contents are encrypted between peers and are not stored by the operator.
+    The network still sees account, connection, room, and timing metadata.
+  </div>
+
+  <h2 class="gh-h2">What we collect</h2>
+  <table>
+    <thead>
+      <tr><th>Data</th><th>Why it exists</th><th>Retention</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Handle, password hash, account ID, account status, role, trust level</td>
+        <td>Create and operate your account; enforce bans and room roles</td>
+        <td>Until account deletion; limited audit/ban records may remain</td>
+      </tr>
+      <tr>
+        <td>Device IDs, device public keys, device names, signed device certificates</td>
+        <td>Bind sessions and network admission to your devices</td>
+        <td>Until revoked or account deletion</td>
+      </tr>
+      <tr>
+        <td>Session records, hashed access/refresh tokens, expiry times, IP address, user agent</td>
+        <td>Keep you logged in, detect abuse, and revoke sessions</td>
+        <td>Access 15 minutes; refresh 30 days; records until revoked or deletion</td>
+      </tr>
+      <tr>
+        <td>Recovery-code hashes</td>
+        <td>Recover an account without email</td>
+        <td>Until used or account deletion</td>
+      </tr>
+      <tr>
+        <td>Channel membership, room roles, hosted-room sequence/epoch metadata</td>
+        <td>Operate rooms and membership controls</td>
+        <td>While membership exists; room state is ephemeral</td>
+      </tr>
+      <tr>
+        <td>Hosted-room ciphertext while a room is live</td>
+        <td>Deliver messages to current members</td>
+        <td>Memory only; no history or replay</td>
+      </tr>
+      <tr>
+        <td>Bootstrap, relay, and TURN connection metadata, including IP addresses</td>
+        <td>Connect peers and protect the network</td>
+        <td>Operational logs: 30 days</td>
+      </tr>
+      <tr>
+        <td>Audit records: actor, action, target, source IP, timestamp</td>
+        <td>Account safety, moderation, and abuse investigations</td>
+        <td>90 days</td>
+      </tr>
+      <tr>
+        <td>Database backups</td>
+        <td>Recover from failures</td>
+        <td>14 days</td>
+      </tr>
+      <tr>
+        <td>Website access logs: IP, user agent, path, timestamp</td>
+        <td>Serve the site, diagnose failures, and stop abuse</td>
+        <td>30 days</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2 class="gh-h2">What we do not collect</h2>
+  <ul>
+    <li>No email address or phone number.</li>
+    <li>No plaintext chat or file contents from P2P or hosted rooms.</li>
+    <li>No hosted-room message history; hosted messages are not persisted or replayed.</li>
+    <li>No advertising identifiers, analytics, or cross-site tracking.</li>
+    <li>No sale of personal data.</li>
+  </ul>
+
+  <h2 class="gh-h2">What the network can see</h2>
+  <p>
+    The bootstrap sees your account/device identity, handle, IP address, channel
+    metadata, presence, and relay/signalling metadata. Relays and TURN see
+    connection endpoints, timing, and encrypted traffic, not plaintext. Hosted
+    rooms see room ID, account ID, device information, membership, timestamps,
+    and sealed ciphertext.
+  </p>
+  <p>
+    Direct peer connections reveal your IP address to the other peer unless the
+    connection is relayed or you use a VPN. Peers can retain messages or files
+    you send them. Account deletion cannot remove copies held by other people.
+  </p>
+
+  <h2 class="gh-h2">Why we process data</h2>
+  <p>
+    We use account and device data to provide the service, authenticate you,
+    deliver messages, enforce bans and room roles, secure the network, and
+    respond to abuse. Where law requires a legal basis, we rely on performance
+    of the service, our legitimate interest in operating a safe network, legal
+    obligations, and consent where consent is specifically requested.
+  </p>
+
+  <h2 class="gh-h2">Sharing</h2>
+  <p>
+    Data is processed by the hosting infrastructure, the PostgreSQL database,
+    and the TURN service used to connect peers. These are operational service
+    providers, not advertising partners. We may disclose records when required
+    by valid legal process or when necessary to protect people from serious
+    harm. We do not sell personal data.
+  </p>
+  <p>
+    The website is static and does not load third-party analytics or hosted
+    fonts. The download and update feed are served from the same site.
+  </p>
+
+  <h2 class="gh-h2">International transfers</h2>
+  <p>
+    RoseWire's servers are located in Atlanta, Georgia, USA. If you access the
+    service from outside the United States, your account and connection data is
+    transferred to and processed in the United States, where privacy laws may
+    differ from those where you live.
+  </p>
+
+  <h2 class="gh-h2">Security</h2>
+  <p>
+    Passwords are stored as Argon2id hashes. Access and refresh tokens are
+    stored hashed. Recovery codes are stored as HMAC hashes. Peer sessions use
+    ephemeral X25519 keys and authenticated encryption. No system is perfectly
+    secure, and alpha software may contain defects. Report suspected
+    vulnerabilities to <a href="mailto:abuse@rosewire.network">abuse@rosewire.network</a>.
+  </p>
+
+  <h2 class="gh-h2">Your choices and rights</h2>
+  <p>
+    You can delete your account from the desktop client or by contacting
+    <a href="mailto:abuse@rosewire.network">abuse@rosewire.network</a>. Deletion
+    revokes sessions, removes device certificates, deletes recovery codes and
+    room memberships, and retires the handle. Limited backup, audit, and active
+    safety-ban records may remain for the periods listed above.
+  </p>
+  <p>
+    Depending on where you live, you may also have rights to access, correct, or
+    object to processing. Contact us to make a request. We may need to verify
+    that the account belongs to you before acting.
+  </p>
+
+  <h2 class="gh-h2">Children</h2>
+  <p>
+    RoseWire is not directed to children under 13. We do not use an age gate or
+    age verification. If we learn that an account belongs to a child under 13,
+    we will delete it. Users under the age of majority where they live need
+    permission from a parent or guardian.
+  </p>
+
+  <h2 class="gh-h2">Cookies and local storage</h2>
+  <p>
+    The website does not use advertising or analytics cookies. The theme choice
+    may be stored in your browser's local storage. Server access logs are kept
+    for 30 days for operations and abuse prevention.
+  </p>
+
+  <h2 class="gh-h2">Changes and contact</h2>
+  <p>
+    We may update this policy as the service changes. The effective date at the
+    top will change when we do. Privacy questions:
+    <a href="mailto:abuse@rosewire.network">abuse@rosewire.network</a>.
+  </p>
+
+  <footer>
+    <div class="footer-row">
+      <span><strong>RoseWire</strong> · early-alpha testing · Ohio, USA</span>
+      <span>
+        <a href="terms.html">Terms</a> · <a href="privacy.html">Privacy</a> ·
+        <a href="rules.html">Rules</a> · <a href="copyright.html">Copyright</a> ·
+        <a href="security.html">Security</a>
+      </span>
+    </div>
+  </footer>
+</main>
+</body>
+</html>

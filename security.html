@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Security — RoseWire</title>
+<link rel="stylesheet" href="legal.css">
+</head>
+<body>
+<header class="site-header">
+  <div class="wrap header-inner">
+    <div class="breadcrumb">
+      <span class="repo-mark" aria-hidden="true"></span>
+      <strong><a href="index.html">RoseWire</a></strong>
+      <span class="slash">/</span>
+      <span>Security</span>
+    </div>
+    <nav class="site-nav" aria-label="Legal pages">
+      <a href="terms.html">Terms</a>
+      <a href="privacy.html">Privacy</a>
+      <a href="rules.html">Rules</a>
+      <a href="copyright.html">Copyright</a>
+    </nav>
+  </div>
+</header>
+<main class="wrap">
+  <h1 class="gh-h1">Security</h1>
+  <p class="meta">Effective 10 December 2026 · Version 1.0</p>
+  <p class="lead">
+    RoseWire is early-alpha software. Security reports are welcome, especially
+    reports about authentication, account isolation, hosted-room access, file
+    transfers, relays, and TURN.
+  </p>
+
+  <h2 class="gh-h2">Report a vulnerability</h2>
+  <p>
+    Email <a href="mailto:abuse@rosewire.network">abuse@rosewire.network</a>
+    with a clear description, affected version or commit, reproduction steps,
+    and any relevant logs. Do not include other users' private data or illegal
+    material. If you need an encrypted channel, say so in a minimal first email.
+  </p>
+
+  <h2 class="gh-h2">Please do not</h2>
+  <ul>
+    <li>Run denial-of-service attacks or stress tests against production without permission.</li>
+    <li>Access, modify, or retain another person's account, messages, files, or device data.</li>
+    <li>Use social engineering against users or operators.</li>
+    <li>Deploy malware or attempt to persist access.</li>
+    <li>Publish details of an unreported vulnerability before giving us a reasonable chance to respond.</li>
+  </ul>
+
+  <h2 class="gh-h2">Scope and limits</h2>
+  <p>
+    Reports are reviewed on a best-effort basis. There is no bug bounty at this
+    time, and no guarantee of a particular response or fix time. The operator
+    cannot read encrypted content, so reports that require plaintext access may
+    be outside what can be investigated.
+  </p>
+  <p>
+    Good-faith research that follows these rules is welcome. This page does not
+    create a legal safe harbor beyond any rights that apply by law.
+  </p>
+
+  <h2 class="gh-h2">Security model</h2>
+  <p>
+    Account passwords are stored as Argon2id hashes. Session tokens and
+    recovery codes are stored hashed. Device keys are Ed25519 and peer sessions
+    use ephemeral X25519 with authenticated encryption. Hosted rooms use
+    server-driven epoch keys and sealed ciphertext. These protections reduce
+    risk but do not make the alpha service invulnerable.
+  </p>
+
+  <footer>
+    <div class="footer-row">
+      <span><strong>RoseWire</strong> · early-alpha testing · Ohio, USA</span>
+      <span>
+        <a href="terms.html">Terms</a> · <a href="privacy.html">Privacy</a> ·
+        <a href="rules.html">Rules</a> · <a href="copyright.html">Copyright</a> ·
+        <a href="security.html">Security</a>
+      </span>
+    </div>
+  </footer>
+</main>
+</body>
+</html>

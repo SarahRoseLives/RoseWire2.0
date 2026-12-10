@@ -5,10 +5,14 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>RoseWire — an early-alpha place to talk and share</title>
 <meta name="description" content="RoseWire is an early-alpha chat and file-sharing app for small groups. Encrypted messages, direct file transfers, account handles without email, and relay assistance for busy public rooms.">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
 <style>
+  @font-face {
+    font-family: "JetBrains Mono";
+    src: url("fonts/JetBrainsMono-Variable.ttf") format("truetype");
+    font-weight: 100 800;
+    font-style: normal;
+    font-display: swap;
+  }
   :root {
     color-scheme: light;
     --canvas: #ffffff;
@@ -251,7 +255,7 @@
   <h1 class="gh-h1"><span class="repo-mark" aria-hidden="true"></span> RoseWire</h1>
 
   <div class="badges" aria-label="Project details">
-    <span class="badge"><span class="badge-label">release</span><span class="badge-value rose" id="release-badge">v0.1.4-alpha</span></span>
+    <span class="badge"><span class="badge-label">release</span><span class="badge-value rose" id="release-badge">v0.1.5-alpha</span></span>
     <span class="badge"><span class="badge-label">platforms</span><span class="badge-value">Linux + Windows preview</span></span>
     <span class="badge"><span class="badge-label">identity</span><span class="badge-value">handle without email</span></span>
     <span class="badge"><span class="badge-label">transport</span><span class="badge-value green">P2P + encrypted relay</span></span>
@@ -267,8 +271,8 @@
   </p>
 
   <div class="actions">
-    <a id="hero-linux-download" class="btn-primary" href="/updates/alpha/rosewire-0.1.4-linux-x86_64.tar.gz" download>Download for Linux</a>
-    <a id="hero-windows-download" class="btn" href="/updates/alpha/rosewire-0.1.4-windows-x86_64.zip" download>Windows preview</a>
+    <a id="hero-linux-download" class="btn-primary" href="/updates/alpha/rosewire-0.1.5-linux-x86_64.tar.gz" download>Download for Linux</a>
+    <a id="hero-windows-download" class="btn" href="/updates/alpha/rosewire-0.1.5-windows-x86_64.zip" download>Windows preview</a>
     <a class="btn" href="#releases">All releases</a>
   </div>
 
@@ -377,13 +381,13 @@
   <p class="section-note">The alpha feed is signed. This page reads the same manifest the desktop client uses.</p>
   <div class="card">
     <div class="release-top">
-      <h3 class="release-version">RoseWire <span id="release-version">0.1.4</span> <span class="muted">alpha</span></h3>
+      <h3 class="release-version">RoseWire <span id="release-version">0.1.5</span> <span class="muted">alpha</span></h3>
       <p class="release-date" id="release-date">Latest signed alpha release</p>
     </div>
     <p class="release-notes" id="release-notes">Release notes are loaded from the signed update feed.</p>
     <div class="release-links">
-      <a id="linux-download" class="btn-primary" href="/updates/alpha/rosewire-0.1.4-linux-x86_64.tar.gz" download>Download Linux tarball</a>
-      <a id="windows-download" class="btn" href="/updates/alpha/rosewire-0.1.4-windows-x86_64.zip" download>Download Windows preview ZIP</a>
+      <a id="linux-download" class="btn-primary" href="/updates/alpha/rosewire-0.1.5-linux-x86_64.tar.gz" download>Download Linux tarball</a>
+      <a id="windows-download" class="btn" href="/updates/alpha/rosewire-0.1.5-windows-x86_64.zip" download>Download Windows preview ZIP</a>
     </div>
   </div>
 
@@ -401,16 +405,16 @@
       <tr>
         <td>Linux</td>
         <td>x86_64</td>
-        <td><code class="code-inline" id="linux-package">rosewire-0.1.4-linux-x86_64.tar.gz</code></td>
+        <td><code class="code-inline" id="linux-package">rosewire-0.1.5-linux-x86_64.tar.gz</code></td>
         <td id="linux-size">~21 MB</td>
-        <td><a id="linux-table-download" href="/updates/alpha/rosewire-0.1.4-linux-x86_64.tar.gz" download>Download</a></td>
+        <td><a id="linux-table-download" href="/updates/alpha/rosewire-0.1.5-linux-x86_64.tar.gz" download>Download</a></td>
       </tr>
       <tr>
         <td>Windows 10 / 11 preview</td>
         <td>x86_64</td>
-        <td><code class="code-inline" id="windows-package">rosewire-0.1.4-windows-x86_64.zip</code></td>
+        <td><code class="code-inline" id="windows-package">rosewire-0.1.5-windows-x86_64.zip</code></td>
         <td id="windows-size">~26 MB</td>
-        <td><a id="windows-table-download" href="/updates/alpha/rosewire-0.1.4-windows-x86_64.zip" download>Download</a></td>
+        <td><a id="windows-table-download" href="/updates/alpha/rosewire-0.1.5-windows-x86_64.zip" download>Download</a></td>
       </tr>
     </tbody>
   </table>
@@ -437,6 +441,7 @@
   </p>
 
   <h2 class="gh-h2" id="privacy">Privacy, without the jargon</h2>
+  <p class="section-note">This is the short version. The <a href="privacy.html">full Privacy Policy</a> explains what is collected and how long it is kept.</p>
   <div class="privacy">
     <p><strong>Your messages and files are locked on your device.</strong> People in the room can open them. The relay can pass them along, but it does not hold the key.</p>
     <p><strong>The network still sees some things.</strong> It can see your handle, your network address, which rooms you join, when you are online, and technical details needed to connect people. It cannot read chat or file contents. Direct transfers can reveal your address to the person you are sending to, unless you use a relay or VPN.</p>
@@ -472,7 +477,11 @@
   <footer>
     <div class="footer-row">
       <span><strong>RoseWire 2.0</strong> · early-alpha testing · <a href="https://www.gnu.org/licenses/gpl-3.0.html">GPL-3.0</a></span>
-      <span>No public sign-up link · alpha downloads are unsigned previews</span>
+      <span>
+        <a href="terms.html">Terms</a> · <a href="privacy.html">Privacy</a> ·
+        <a href="rules.html">Rules</a> · <a href="copyright.html">Copyright</a> ·
+        <a href="security.html">Security</a>
+      </span>
     </div>
   </footer>
 </main>
@@ -523,7 +532,7 @@
       const manifest = await response.json();
       if (manifest.channel !== 'alpha' || !manifest.platforms) throw new Error('invalid release feed');
 
-      const version = manifest.version || '0.1.4';
+      const version = manifest.version || '0.1.5';
       versionEl.textContent = version;
       badgeEl.textContent = 'v' + version + '-alpha';
       dateEl.textContent = manifest.published_at
@@ -548,7 +557,7 @@
         document.getElementById('windows-size').textContent = humanSize(windows.size);
       }
     } catch (error) {
-      dateEl.textContent = 'The signed release feed is unavailable right now. The fallback links point to 0.1.4.';
+      dateEl.textContent = 'The signed release feed is unavailable right now. The fallback links point to 0.1.5.';
     }
   })();
 })();

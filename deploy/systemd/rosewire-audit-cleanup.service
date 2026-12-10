@@ -1,0 +1,14 @@
+[Unit]
+Description=Prune RoseWire audit records older than 90 days
+After=postgresql.service
+
+[Service]
+Type=oneshot
+User=rosewire-control
+Group=rosewire-control
+EnvironmentFile=/etc/rosewire-control.env
+ExecStart=/usr/local/sbin/rosewire-prune-audit
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+NoNewPrivileges=true
