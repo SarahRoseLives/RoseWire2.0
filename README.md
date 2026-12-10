@@ -337,6 +337,55 @@ bootstrap TLS handshake. Real Windows requires this: after a non-blocking
 completes, and an early `SSL_connect` fails with `WSAENOTCONN` (10057). Wine did
 not expose this.
 
+## Updates and releases
+
+RoseWire uses a manually deployed, signed alpha update feed on
+`rosewire.network`. Clients check `updates/alpha/manifest.json` and its detached
+Ed25519 signature, verify the platform artifact hash, and then prompt before
+downloading or restarting. Auto-update replaces only the client executable;
+user data and config are untouched.
+
+The update key is deliberately separate from the account signing key. Keep the
+private key offline and never commit it. The public key is embedded in
+`src/client/update_keys.h`.
+
+Generate the keypair once with the offline signing tool:
+
+```sh
+go build -o build/rosewire-update-sign tools/update-sign/main.go
+./build/rosewire-update-sign keygen /secure/offline/update-private.key   /secure/offline/update-public.key
+```
+
+Put the public key in `src/client/update_keys.h`. Back up the private key
+securely; losing it prevents existing clients from trusting future releases.
+
+To make a release:
+
+1. Bump `VERSION`.
+2. Rebuild the Linux and Windows clients.
+3. Run the release script with the offline key:
+
+```sh
+UPDATE_PRIVATE_KEY=/secure/offline/update-private.key UPDATE_PUBLIC_KEY=/secure/offline/update-public.key ./scripts/release.sh 0.1.2 "Short user-facing release notes"
+```
+
+The script writes raw update executables, human-facing `.tar.gz`/`.zip`
+archives, a signed manifest, and `manifest.json.sig` under
+`dist/updates/alpha/`. It also verifies the signature before finishing.
+
+Deploy the whole directory to the static site:
+
+```sh
+sshm exec RoseWire 'install -d -m 0755 /var/www/rosewire/updates/alpha'
+sshm push dist/updates/alpha RoseWire:/var/www/rosewire/updates/alpha
+curl -fsS https://rosewire.network/updates/alpha/manifest.json
+```
+
+The client checks the feed once at startup and then once per day. The update
+dialog always asks before downloading and before restarting. Windows uses the
+same executable in a temporary helper mode because Windows cannot replace a
+running `.exe`; Linux stages the replacement and applies it atomically.
+
 ## Testing and load
 
 ```sh

@@ -95,6 +95,27 @@
   .screenshot a { display: block; border-radius: 14px; overflow: hidden; border: 1px solid var(--line); box-shadow: 0 28px 80px rgba(0,0,0,.35); }
   .screenshot img { display: block; width: 100%; height: auto; }
   .screenshot figcaption { margin-top: 10px; color: var(--muted); font-size: 13px; }
+
+  .release-card h2 { margin: 4px 0 6px; font-size: 32px; }
+  .release-kicker { color: var(--rose); font: 600 12px/1.2 ui-monospace, monospace; letter-spacing: .08em; text-transform: uppercase; }
+  .release-date { margin: 0 0 12px; color: var(--muted); font-size: 14px; }
+  .release-links { display: flex; flex-wrap: wrap; gap: 10px; margin: 18px 0; }
+  .download-button {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-height: 40px; padding: 9px 16px; border-radius: 9px;
+    background: var(--rose); color: #1b1015; font-weight: 700;
+    border: 1px solid var(--rose); text-decoration: none;
+  }
+  .download-button:hover { filter: brightness(1.08); text-decoration: none; }
+  .download-button.secondary {
+    color: var(--text); background: transparent; border-color: var(--line);
+  }
+  .release-warning {
+    padding: 10px 12px; border-left: 2px solid var(--amber);
+    color: #d7c7b3; font-size: 13px;
+  }
+  .release-meta { margin-top: 12px; color: var(--muted); font-size: 13px; }
+  .release-meta a { color: var(--muted); }
   @media (max-width: 760px) {
     main { padding-top: 48px; }
     .grid, .status-grid, .flow { grid-template-columns: 1fr; }
@@ -125,9 +146,9 @@
       only passes along locked data it cannot read.
     </p>
     <div class="notice">
-      <strong>No public download yet.</strong> RoseWire is still an early alpha.
-      We are testing it with a small group before opening it up. There is no
-      installer, public sign-up link, or release download on this page.
+      <strong>Alpha builds are available.</strong> RoseWire is still an early
+      alpha. The Linux tarball and the unsigned Windows preview are listed in
+      Releases below. There is no installer and no web sign-up link.
     </div>
   </section>
 
@@ -218,13 +239,14 @@
           <li>A Windows preview build, tested under Wine</li>
           <li>Encrypted connections to the introduction server, with abuse limits</li>
           <li>Room keys that survive restarts and rotate when someone is removed</li>
+          <li>Signed in-app alpha updates with download and restart prompts</li>
           <li>Nightly backups, health checks, and basic server health numbers</li>
         </ul>
       </div>
       <div class="card">
         <h2>Still missing</h2>
         <ul class="status-list no">
-          <li>A public download, installer, or release channel</li>
+          <li>A proper installer or signed release channel</li>
           <li>Windows code signing. Certificates cost money, so the Windows preview is unsigned and may trigger a SmartScreen warning</li>
           <li>Testing on real Windows hardware and a proper Windows installer</li>
           <li>A macOS app</li>
@@ -253,7 +275,7 @@
         of the cost. That means the preview is unsigned. Windows may warn you,
         hide the file behind SmartScreen, or make you click through extra
         prompts. Only run a build you made yourself or received from someone you
-        trust. There is no Windows download link on this page.
+        trust. The Windows preview ZIP is linked in Releases below.
       </p>
     </div>
   </section>
@@ -285,25 +307,86 @@
     </div>
   </section>
 
-  <section class="no-download">
-    <div>
-      <h2>We are not handing out public builds yet</h2>
-      <p>
-        This is a status page, not a download page. When there is a build worth
-        sharing, we will explain where it came from, what is still rough, and
-        what it can and cannot protect. Until then, there is no public source
-        archive, installer, or download button here.
-      </p>
+  <section id="releases">
+    <div class="section-title"><h2>Releases</h2><span>alpha channel</span></div>
+    <div class="grid">
+      <div class="card release-card">
+        <div class="release-kicker">Latest alpha build</div>
+        <h2 id="release-version">0.1.1</h2>
+        <p id="release-date" class="release-date">Loading release information...</p>
+        <p id="release-notes">Check back shortly for the current release notes.</p>
+        <div class="release-links">
+          <a id="linux-download" class="download-button"
+             href="/updates/alpha/rosewire-0.1.1-linux-x86_64.tar.gz" download>
+            Download for Linux
+          </a>
+          <a id="windows-download" class="download-button secondary"
+             href="/updates/alpha/rosewire-0.1.1-windows-x86_64.zip" download>
+            Download Windows preview
+          </a>
+        </div>
+        <p class="release-warning">
+          Windows builds are unsigned because code-signing certificates cost
+          money. Windows may show a SmartScreen warning. The Windows build has
+          only been tested under Wine so far.
+        </p>
+        <p class="release-meta">
+          <a href="/updates/alpha/manifest.json">Release metadata</a> ·
+          <a href="/updates/alpha/manifest.json.sig">Signature</a>
+        </p>
+      </div>
+      <div class="card">
+        <h2>How updates work</h2>
+        <p>
+          Installed clients check this alpha feed at startup and once a day. When
+          a newer build exists, RoseWire asks before downloading and asks again
+          before restarting. Updates are verified with a signed manifest and a
+          file hash before they are installed.
+        </p>
+        <p>
+          The release feed is public, but this page intentionally does not
+          create accounts or link to a web sign-up form. Accounts are created in
+          the desktop client.
+        </p>
+      </div>
     </div>
-    <span class="pill">no software link yet</span>
   </section>
 
   <footer>
     <div class="footer-row">
       <span><strong style="color:var(--text)">RoseWire 2.0</strong> · early-alpha testing</span>
-      <span>No public download · no public signup link</span>
+      <span>Alpha downloads available · no web signup</span>
     </div>
   </footer>
 </main>
+
+<script>
+(async function () {
+  const version = document.getElementById('release-version');
+  const date = document.getElementById('release-date');
+  const notes = document.getElementById('release-notes');
+  const linux = document.getElementById('linux-download');
+  const windows = document.getElementById('windows-download');
+  try {
+    const response = await fetch('/updates/alpha/manifest.json', { cache: 'no-store' });
+    if (!response.ok) throw new Error('not found');
+    const manifest = await response.json();
+    if (manifest.channel !== 'alpha' || !manifest.platforms) throw new Error('invalid');
+    version.textContent = manifest.version;
+    date.textContent = manifest.published_at
+      ? 'Published ' + new Date(manifest.published_at).toLocaleDateString(undefined, {
+          year: 'numeric', month: 'short', day: 'numeric'
+        })
+      : 'Latest alpha release';
+    notes.textContent = manifest.notes || 'No release notes provided.';
+    const linuxAsset = manifest.platforms['linux-x86_64'];
+    const windowsAsset = manifest.platforms['windows-x86_64'];
+    if (linuxAsset) linux.href = linuxAsset.archive_url || linuxAsset.url;
+    if (windowsAsset) windows.href = windowsAsset.archive_url || windowsAsset.url;
+  } catch (error) {
+    date.textContent = 'The release feed could not be loaded right now. The links below still point to release 0.1.1.';
+  }
+})();
+</script>
 </body>
 </html>

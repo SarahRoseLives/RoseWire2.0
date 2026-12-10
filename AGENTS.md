@@ -171,6 +171,12 @@ hashes, and accepts `--transport tcp|webrtc|turn`.
   and a 20-second registration timeout. The bootstrap
   sees identities, addresses, nicknames, channel metadata, and relay/signalling
   metadata. It must never receive chat/file plaintext.
+- **Updates**: signed alpha manifests and raw client binaries are served from
+  `https://rosewire.network/updates/alpha/`. The update private key must remain
+  offline and must never be committed; its public half is embedded in
+  `src/client/update_keys.h`. Use `scripts/release.sh` and follow the release
+  section in `README.md`. Clients prompt before downloading and before restart.
+
 - **Identity**: Ed25519 seed is stored in `<config>/identity.key`. Handle changes
   are not identity changes.
 - **Sessions**: ephemeral X25519 + Ed25519-signed HELLO, per-direction

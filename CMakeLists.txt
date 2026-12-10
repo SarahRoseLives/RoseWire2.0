@@ -1,5 +1,10 @@
 cmake_minimum_required(VERSION 3.20)
-project(RoseWire VERSION 0.1.0 LANGUAGES CXX C)
+file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" RW_VERSION LIMIT_COUNT 1)
+project(RoseWire VERSION ${RW_VERSION} LANGUAGES CXX C)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  "${CMAKE_CURRENT_SOURCE_DIR}/VERSION")
+configure_file("${CMAKE_CURRENT_SOURCE_DIR}/src/core/version.h.in"
+  "${CMAKE_CURRENT_BINARY_DIR}/generated/rosewire_version.h" @ONLY)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -75,7 +80,7 @@ add_library(rosewire_core STATIC
   src/core/fileshare.cpp
   src/client/ca_bundle_data.cpp
 )
-target_include_directories(rosewire_core PUBLIC src)
+target_include_directories(rosewire_core PUBLIC src ${CMAKE_CURRENT_BINARY_DIR}/generated)
 target_link_libraries(rosewire_core PUBLIC ${SODIUM_TARGET} OpenSSL::SSL OpenSSL::Crypto Threads::Threads)
 if(WIN32)
   target_link_libraries(rosewire_core PUBLIC ws2_32 crypt32)
@@ -128,6 +133,8 @@ if(ROSEWIRE_BUILD_GUI)
     src/client/admin_ui.cpp
     src/client/auth_ui.cpp
     src/client/theme.cpp
+    src/client/updater.cpp
+    src/client/update_ui.cpp
   )
   target_link_libraries(rosewire PRIVATE rosewire_client_core rosewire_account imgui ${GLFW_TARGET} OpenGL::GL)
   install(TARGETS rosewire RUNTIME DESTINATION bin)
@@ -179,6 +186,9 @@ target_link_libraries(rosewire-loadtest PRIVATE rosewire_client_core rosewire_ac
 
 add_executable(rosewire-transferloadtest tests/transferloadtest.cpp)
 target_link_libraries(rosewire-transferloadtest PRIVATE rosewire_client_core)
+
+add_executable(rosewire-updatetest tests/updatetest.cpp src/client/updater.cpp)
+target_link_libraries(rosewire-updatetest PRIVATE rosewire_account)
 
 add_executable(rosewire-dmtest tests/dmtest.cpp)
 target_link_libraries(rosewire-dmtest PRIVATE rosewire_client_core)

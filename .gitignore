@@ -25,3 +25,4 @@ id_ed25519
 
 # local control-service state
 services/control/data/
+dist/

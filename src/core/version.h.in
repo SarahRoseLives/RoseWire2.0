@@ -1,0 +1,8 @@
+#pragma once
+#include <string_view>
+
+namespace rw {
+inline constexpr std::string_view kAppVersion = "@PROJECT_VERSION@";
+inline constexpr std::string_view kUpdateChannel = "alpha";
+inline constexpr std::string_view kUpdateBaseUrl = "https://rosewire.network/updates/alpha";
+} // namespace rw

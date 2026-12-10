@@ -2,6 +2,7 @@
 #include "core/crypto.h"
 #include "core/net.h"
 #include "core/util.h"
+#include "rosewire_version.h"
 
 #include <chrono>
 #include <cstdio>
@@ -46,6 +47,7 @@ void usage(const char* argv0) {
         "  --invite <peer>        invite a peer (nickname) to the private channel\n"
         "  --get-peer <handle>    peer to download from\n"
         "  --get-file <name>      file name to download\n"
+        "  --version               show version\n"
         "  --json                 print a final JSON summary\n",
         argv0);
 }
@@ -117,6 +119,11 @@ int main(int argc, char** argv) {
         else if (a == "--invite") { if (!next(invitePeer)) { usage(argv[0]); return 2; } }
         else if (a == "--get-peer") { if (!next(getPeer)) { usage(argv[0]); return 2; } }
         else if (a == "--get-file") { if (!next(getFile)) { usage(argv[0]); return 2; } }
+        else if (a == "--version") {
+            std::printf("RoseWire %.*s (%s)\n", int(rw::kAppVersion.size()),
+                        rw::kAppVersion.data(), std::string(rw::kUpdateChannel).c_str());
+            return 0;
+        }
         else if (a == "--json") { json = true; }
         else if (a == "--help" || a == "-h") { usage(argv[0]); return 0; }
         else { std::fprintf(stderr, "unknown option: %s\n", a.c_str()); usage(argv[0]); return 2; }

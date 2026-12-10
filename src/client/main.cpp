@@ -3,9 +3,12 @@
 #include "client/auth_ui.h"
 #include "client/network.h"
 #include "client/theme.h"
+#include "client/updater.h"
+#include "client/update_ui.h"
 #include "core/crypto.h"
 #include "core/net.h"
 #include "core/util.h"
+#include "rosewire_version.h"
 
 #include <imgui.h>
 #include <imgui_impl_glfw.h>
@@ -14,6 +17,7 @@
 #include <GLFW/glfw3.h>
 #include <GL/gl.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -21,6 +25,12 @@
 #include <fstream>
 #include <memory>
 #include <string>
+
+#ifndef _WIN32
+#include <unistd.h>
+#else
+#include <windows.h>
+#endif
 
 namespace fs = std::filesystem;
 using namespace rw;
@@ -55,6 +65,7 @@ void usage(const char* argv0) {
         "  --windowed               Do not start maximized\n"
         "  --classic                Start with the classic ImGui blue theme\n"
         "  --reset-layout           Rebuild the docking layout\n"
+        "  --version                Show version\n"
         "  --help                   Show this help\n",
         argv0);
 }
@@ -93,9 +104,37 @@ const char* pickFont() {
     return nullptr;
 }
 
+std::string executablePath() {
+#ifdef _WIN32
+    wchar_t buf[4096] = {0};
+    if (GetModuleFileNameW(nullptr, buf, 4096)) return fs::path(buf).string();
+    return {};
+#else
+    char buf[4096] = {0};
+    ssize_t n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+    if (n > 0) {
+        buf[n] = 0;
+        return buf;
+    }
+    return {};
+#endif
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc >= 5 && std::string(argv[1]) == "--apply-update") {
+#ifdef _WIN32
+        std::vector<std::string> restartArgs;
+        for (int i = 5; i < argc; ++i) restartArgs.emplace_back(argv[i]);
+        return rw::runWindowsUpdateHelper(argv[2], argv[3], std::atoi(argv[4]), restartArgs);
+#else
+        return 1;
+#endif
+    }
+    std::vector<std::string> restartArgs;
+    for (int i = 1; i < argc; ++i) restartArgs.emplace_back(argv[i]);
+
     ClientConfig cfg;
     std::string bootstrap = "rosewire.network:443";
     cfg.bootstrapTls = true;
@@ -162,6 +201,11 @@ int main(int argc, char** argv) {
         else if (a == "--classic") { classic = true; }
         else if (a == "--windowed") { maximized = false; }
         else if (a == "--reset-layout") { resetLayout = true; }
+        else if (a == "--version") {
+            std::printf("RoseWire %.*s (%s)\n", int(rw::kAppVersion.size()),
+                        rw::kAppVersion.data(), std::string(rw::kUpdateChannel).c_str());
+            return 0;
+        }
         else if (a == "--help" || a == "-h") { usage(argv[0]); return 0; }
         else { std::fprintf(stderr, "unknown option: %s\n", a.c_str()); usage(argv[0]); return 2; }
     }
@@ -177,6 +221,9 @@ int main(int argc, char** argv) {
     fs::create_directories(cfg.configDir, ec);
     fs::create_directories(cfg.shareDir, ec);
     fs::create_directories(cfg.downloadDir, ec);
+
+    Updater updater(executablePath(), cfg.configDir, restartArgs);
+    UpdateUi updateUi(updater);
 
     // Windows uses the CA bundle embedded in the executable unless the user
     // explicitly supplies one. Do not auto-load files: a stale or partial
@@ -231,6 +278,8 @@ int main(int argc, char** argv) {
 
     ImGui_ImplGlfw_InitForOpenGL(window, true);
     ImGui_ImplOpenGL3_Init("#version 330");
+    updater.checkAsync();
+    auto nextUpdateCheck = std::chrono::steady_clock::now() + std::chrono::hours(24);
 
     const char* fontPath = pickFont();
     if (fontPath) {
@@ -302,6 +351,11 @@ int main(int argc, char** argv) {
             if (!startNetwork()) {
                 glfwSetWindowShouldClose(window, GLFW_TRUE);
             }
+        }
+        if (updateUi.draw()) glfwSetWindowShouldClose(window, GLFW_TRUE);
+        if (std::chrono::steady_clock::now() >= nextUpdateCheck) {
+            updater.checkAsync();
+            nextUpdateCheck = std::chrono::steady_clock::now() + std::chrono::hours(24);
         }
         ImGui::Render();
 
