@@ -65,6 +65,13 @@ func (s *Server) PublicHandler() http.Handler {
 	mux.HandleFunc("POST /v2/manage/accounts/ban", s.manageBan)
 	mux.HandleFunc("POST /v2/manage/accounts/unban", s.manageUnban)
 	mux.HandleFunc("GET /v2/manage/audit", s.manageAudit)
+	mux.HandleFunc("GET /v2/manage/accounts/{id}", s.manageAccountDetail)
+	mux.HandleFunc("POST /v2/manage/accounts/{id}/hold", s.manageAccountHold)
+	mux.HandleFunc("GET /v2/manage/ip-bans", s.manageIPBans)
+	mux.HandleFunc("POST /v2/manage/ip-bans/unban", s.manageIPUnban)
+	mux.HandleFunc("POST /v2/manage/ip-bans/hold", s.manageIPHold)
+	mux.HandleFunc("GET /v2/manage/rooms", s.manageRooms)
+	mux.HandleFunc("POST /v2/manage/rooms/{room}/hold", s.manageRoomHold)
 	mux.HandleFunc("POST /v2/service/verify-device", s.serviceAuth(s.verifyDevice))
 	mux.Handle("GET /v2/rooms/{room}/ws", s.hub)
 	mux.HandleFunc("GET /v2/rooms/{room}/members", s.roomMembers)
@@ -131,13 +138,20 @@ func (s *Server) serverInfo(w http.ResponseWriter, r *http.Request) {
 }
 
 type accountResponse struct {
-	ID         string    `json:"id"`
-	Handle     string    `json:"handle"`
-	Status     string    `json:"status"`
-	Role       string    `json:"role"`
-	Admin      bool      `json:"admin"`
-	TrustLevel int       `json:"trust_level"`
-	CreatedAt  time.Time `json:"created_at"`
+	ID              string     `json:"id"`
+	Handle          string     `json:"handle"`
+	Status          string     `json:"status"`
+	Role            string     `json:"role"`
+	Admin           bool       `json:"admin"`
+	TrustLevel      int        `json:"trust_level"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
+	BanReason       string     `json:"ban_reason,omitempty"`
+	BannedAt        *time.Time `json:"banned_at,omitempty"`
+	TermsVersion    string     `json:"terms_version,omitempty"`
+	TermsAcceptedAt *time.Time `json:"terms_accepted_at,omitempty"`
+	DeletedAt       *time.Time `json:"deleted_at,omitempty"`
+	LegalHold       bool       `json:"legal_hold"`
 }
 
 type deviceResponse struct {
@@ -1113,6 +1127,164 @@ func (s *Server) manageUnban(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "handle": handle, "account_id": acct.ID})
 }
 
+func (s *Server) manageAccountDetail(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_account", "invalid account id")
+		return
+	}
+	acct, err := s.store.FindAccountByID(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "account not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "could not load account")
+		return
+	}
+	devices, err := s.store.ListDevices(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "could not load devices")
+		return
+	}
+	sessions, err := s.store.ListSessions(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "could not load sessions")
+		return
+	}
+	recovery, err := s.store.RecoveryStats(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "could not load recovery data")
+		return
+	}
+	rooms, err := s.store.RoomsForAccount(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "could not load rooms")
+		return
+	}
+	_ = s.store.AddAudit(r.Context(), "account:"+session.Handle, "admin.account.view",
+		id.String(), "{}", clientIP(r))
+	writeJSON(w, http.StatusOK, map[string]any{
+		"account": accountResponseFrom(acct), "devices": devices,
+		"sessions": sessions, "recovery": recovery, "rooms": rooms,
+	})
+}
+
+func (s *Server) manageAccountHold(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_account", "invalid account id")
+		return
+	}
+	var req struct {
+		Hold bool `json:"hold"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if err := s.store.SetAccountLegalHold(r.Context(), id, req.Hold); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "could not update legal hold")
+		return
+	}
+	_ = s.store.AddAudit(r.Context(), "account:"+session.Handle, "admin.account.legal_hold",
+		id.String(), fmt.Sprintf(`{"hold":%t}`, req.Hold), clientIP(r))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) manageIPBans(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	bans, err := s.store.ListIPBans(r.Context(), 1000)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "could not list IP bans")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"bans": bans})
+}
+
+func (s *Server) manageIPUnban(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		IP string `json:"ip"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if err := s.store.UnbanIP(r.Context(), req.IP); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_ip", "could not unban IP")
+		return
+	}
+	_ = s.store.AddAudit(r.Context(), "account:"+session.Handle, "admin.ip.unban",
+		req.IP, "{}", clientIP(r))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) manageIPHold(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		IP   string `json:"ip"`
+		Hold bool   `json:"hold"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if err := s.store.SetIPBanLegalHold(r.Context(), req.IP, req.Hold); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_ip", "could not update IP hold")
+		return
+	}
+	_ = s.store.AddAudit(r.Context(), "account:"+session.Handle, "admin.ip.legal_hold",
+		req.IP, fmt.Sprintf(`{"hold":%t}`, req.Hold), clientIP(r))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) manageRooms(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireAdmin(w, r); !ok {
+		return
+	}
+	rooms, err := s.store.ListRooms(r.Context(), 1000)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "could not list rooms")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rooms": rooms})
+}
+
+func (s *Server) manageRoomHold(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Hold bool `json:"hold"`
+	}
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	room := r.PathValue("room")
+	if err := s.store.SetRoomLegalHold(r.Context(), room, req.Hold); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_room", "could not update room hold")
+		return
+	}
+	_ = s.store.AddAudit(r.Context(), "account:"+session.Handle, "admin.room.legal_hold",
+		room, fmt.Sprintf(`{"hold":%t}`, req.Hold), clientIP(r))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 func (s *Server) manageAudit(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireAdmin(w, r); !ok {
 		return
@@ -1132,6 +1304,10 @@ func (s *Server) deleteAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.store.DeleteAccount(r.Context(), session.AccountID, "self:"+session.Handle, clientIP(r)); err != nil {
+		if errors.Is(err, store.ErrLegalHold) {
+			writeError(w, http.StatusConflict, "legal_hold", "account is under legal hold")
+			return
+		}
 		log.Printf("delete account: %v", err)
 		writeError(w, http.StatusInternalServerError, "internal", "could not delete account")
 		return
@@ -1273,7 +1449,10 @@ func (s *Server) adminAudit(w http.ResponseWriter, r *http.Request) {
 
 func accountResponseFrom(a store.Account) accountResponse {
 	return accountResponse{ID: a.ID.String(), Handle: a.Handle, Status: a.Status,
-		Role: a.Role, TrustLevel: a.TrustLevel, CreatedAt: a.CreatedAt}
+		Role: a.Role, TrustLevel: a.TrustLevel, CreatedAt: a.CreatedAt,
+		UpdatedAt: a.UpdatedAt, BanReason: a.BanReason, BannedAt: a.BannedAt,
+		TermsVersion: a.TermsVersion, TermsAcceptedAt: a.TermsAcceptedAt,
+		DeletedAt: a.DeletedAt, LegalHold: a.LegalHold}
 }
 
 func (s *Server) accountResponse(a store.Account, devicePub []byte) accountResponse {

@@ -26,6 +26,12 @@ size_t writeResponse(char* ptr, size_t size, size_t nmemb, void* userdata) {
     return size * nmemb;
 }
 
+std::string jsonString(const json& value, const char* key) {
+    if (!value.contains(key) || value[key].is_null()) return {};
+    if (value[key].is_string()) return value[key].get<std::string>();
+    return {};
+}
+
 std::string trimUrl(std::string url) {
     while (!url.empty() && url.back() == '/') url.pop_back();
     return url;
@@ -416,7 +422,14 @@ bool AccountClient::listAccounts(const std::string& query, std::vector<ManagedAc
             m.status = a.value("status", "");
             m.role = a.value("role", "");
             m.trustLevel = a.value("trust_level", 0);
-            m.createdAt = a.value("created_at", "");
+            m.createdAt = jsonString(a, "created_at");
+            m.updatedAt = jsonString(a, "updated_at");
+            m.banReason = a.value("ban_reason", "");
+            m.bannedAt = jsonString(a, "banned_at");
+            m.termsVersion = a.value("terms_version", "");
+            m.termsAcceptedAt = jsonString(a, "terms_accepted_at");
+            m.deletedAt = jsonString(a, "deleted_at");
+            m.legalHold = a.value("legal_hold", false);
             if (!m.id.empty()) out.push_back(m);
         }
         return true;
@@ -521,6 +534,154 @@ bool AccountClient::setRoomMemberRole(const std::string& roomId, const std::stri
     std::string response;
     return adminRequest("POST", "/v2/rooms/" + urlEncode(roomId) + "/members/" +
                                    urlEncode(accountId) + "/role",
+                        body.dump(), response, err);
+}
+
+bool AccountClient::accountDetail(const std::string& accountId, ManagedAccount& account,
+                                   std::vector<ManagedDevice>& devices,
+                                   std::vector<ManagedSession>& sessions, RecoveryStats& recovery,
+                                   std::vector<ManagedAccountRoom>& rooms, std::string& err) {
+    devices.clear();
+    sessions.clear();
+    rooms.clear();
+    recovery = {};
+    std::string response;
+    if (!adminRequest("GET", "/v2/manage/accounts/" + urlEncode(accountId), "", response, err))
+        return false;
+    try {
+        auto j = json::parse(response);
+        const auto& a = j.at("account");
+        account.id = jsonString(a, "id");
+        account.handle = a.value("handle", "");
+        account.status = a.value("status", "");
+        account.role = a.value("role", "");
+        account.trustLevel = a.value("trust_level", 0);
+        account.createdAt = jsonString(a, "created_at");
+        account.updatedAt = jsonString(a, "updated_at");
+        account.banReason = a.value("ban_reason", "");
+        account.bannedAt = jsonString(a, "banned_at");
+        account.termsVersion = a.value("terms_version", "");
+        account.termsAcceptedAt = jsonString(a, "terms_accepted_at");
+        account.deletedAt = jsonString(a, "deleted_at");
+        account.legalHold = a.value("legal_hold", false);
+        if (j.contains("devices")) {
+            for (const auto& d : j["devices"]) {
+                ManagedDevice x;
+                x.id = jsonString(d, "id");
+                x.name = d.value("name", "");
+                x.status = d.value("status", "");
+                x.publicKey = d.value("public_key", "");
+                x.createdAt = jsonString(d, "created_at");
+                x.lastSeenAt = jsonString(d, "last_seen_at");
+                devices.push_back(std::move(x));
+            }
+        }
+        if (j.contains("sessions")) {
+            for (const auto& d : j["sessions"]) {
+                ManagedSession x;
+                x.id = jsonString(d, "id");
+                x.deviceId = jsonString(d, "device_id");
+                x.createdAt = jsonString(d, "created_at");
+                x.accessExpiresAt = jsonString(d, "access_expires_at");
+                x.refreshExpiresAt = jsonString(d, "refresh_expires_at");
+                x.revokedAt = jsonString(d, "revoked_at");
+                x.clientIp = d.value("client_ip", "");
+                x.userAgent = d.value("user_agent", "");
+                sessions.push_back(std::move(x));
+            }
+        }
+        recovery.total = j["recovery"].value("total", 0);
+        recovery.unused = j["recovery"].value("unused", 0);
+        if (j.contains("rooms")) {
+            for (const auto& d : j["rooms"]) {
+                ManagedAccountRoom x;
+                x.id = jsonString(d, "id");
+                x.name = d.value("name", "");
+                x.role = d.value("role", "");
+                x.status = d.value("status", "");
+                x.joinedAt = jsonString(d, "joined_at");
+                x.lastSeen = jsonString(d, "last_seen");
+                rooms.push_back(std::move(x));
+            }
+        }
+        return true;
+    } catch (const std::exception& e) {
+        err = std::string("invalid account detail: ") + e.what();
+        return false;
+    }
+}
+
+bool AccountClient::setAccountLegalHold(const std::string& accountId, bool hold, std::string& err) {
+    std::string response;
+    json body = {{"hold", hold}};
+    return adminRequest("POST", "/v2/manage/accounts/" + urlEncode(accountId) + "/hold",
+                        body.dump(), response, err);
+}
+
+bool AccountClient::listIPBans(std::vector<ManagedIPBan>& out, std::string& err) {
+    out.clear();
+    std::string response;
+    if (!adminRequest("GET", "/v2/manage/ip-bans", "", response, err)) return false;
+    try {
+        auto j = json::parse(response);
+        for (const auto& d : j["bans"]) {
+            ManagedIPBan x;
+            x.ip = d.value("ip", "");
+            x.reason = d.value("reason", "");
+            x.sourceAccountId = jsonString(d, "source_account_id");
+            x.createdBy = d.value("created_by", "");
+            x.createdAt = jsonString(d, "created_at");
+            x.legalHold = d.value("legal_hold", false);
+            if (!x.ip.empty()) out.push_back(std::move(x));
+        }
+        return true;
+    } catch (const std::exception& e) {
+        err = std::string("invalid IP ban list: ") + e.what();
+        return false;
+    }
+}
+
+bool AccountClient::unbanIP(const std::string& ip, std::string& err) {
+    std::string response;
+    json body = {{"ip", ip}};
+    return adminRequest("POST", "/v2/manage/ip-bans/unban", body.dump(), response, err);
+}
+
+bool AccountClient::setIPBanLegalHold(const std::string& ip, bool hold, std::string& err) {
+    std::string response;
+    json body = {{"ip", ip}, {"hold", hold}};
+    return adminRequest("POST", "/v2/manage/ip-bans/hold", body.dump(), response, err);
+}
+
+bool AccountClient::listRooms(std::vector<ManagedRoom>& out, std::string& err) {
+    out.clear();
+    std::string response;
+    if (!adminRequest("GET", "/v2/manage/rooms", "", response, err)) return false;
+    try {
+        auto j = json::parse(response);
+        for (const auto& d : j["rooms"]) {
+            ManagedRoom x;
+            x.id = d.value("id", "");
+            x.name = d.value("name", "");
+            x.topic = d.value("topic", "");
+            x.ownerAccountId = jsonString(d, "owner_account_id");
+            x.createdAt = jsonString(d, "created_at");
+            x.updatedAt = jsonString(d, "updated_at");
+            x.members = d.value("members", 0);
+            x.legalHold = d.value("legal_hold", false);
+            if (!x.id.empty()) out.push_back(std::move(x));
+        }
+        return true;
+    } catch (const std::exception& e) {
+        err = std::string("invalid room list: ") + e.what();
+        return false;
+    }
+}
+
+bool AccountClient::setRoomLegalHold(const std::string& roomId, bool hold, std::string& err) {
+    std::string response;
+    json body = {{"hold", hold}};
+    return adminRequest("POST", "/v2/manage/rooms/" + urlEncode(roomId) + "/hold",
                         body.dump(), response, err);
 }
 

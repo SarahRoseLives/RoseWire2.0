@@ -11,4 +11,4 @@ if [[ -z "${DATABASE_URL:-}" ]]; then
 fi
 [[ -n "${DATABASE_URL:-}" ]] || { echo "DATABASE_URL is not set" >&2; exit 1; }
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c \
-  "DELETE FROM audit_log WHERE created_at < now() - interval '${RETENTION_DAYS} days';"
+  "DELETE FROM audit_log WHERE created_at < now() - interval '${RETENTION_DAYS} days' AND target NOT IN (SELECT id::text FROM accounts WHERE legal_hold);"

@@ -27,6 +27,67 @@ struct ManagedAccount {
     std::string role;
     int trustLevel = 0;
     std::string createdAt;
+    std::string updatedAt;
+    std::string banReason;
+    std::string bannedAt;
+    std::string termsVersion;
+    std::string termsAcceptedAt;
+    std::string deletedAt;
+    bool legalHold = false;
+};
+
+struct ManagedDevice {
+    std::string id;
+    std::string name;
+    std::string status;
+    std::string publicKey;
+    std::string createdAt;
+    std::string lastSeenAt;
+};
+
+struct ManagedSession {
+    std::string id;
+    std::string deviceId;
+    std::string createdAt;
+    std::string accessExpiresAt;
+    std::string refreshExpiresAt;
+    std::string revokedAt;
+    std::string clientIp;
+    std::string userAgent;
+};
+
+struct RecoveryStats {
+    int total = 0;
+    int unused = 0;
+};
+
+struct ManagedIPBan {
+    std::string ip;
+    std::string reason;
+    std::string sourceAccountId;
+    std::string createdBy;
+    std::string createdAt;
+    bool legalHold = false;
+};
+
+struct ManagedRoom {
+    std::string id;
+    std::string name;
+    std::string topic;
+    std::string ownerAccountId;
+    std::string createdAt;
+    std::string updatedAt;
+    int members = 0;
+    bool legalHold = false;
+};
+
+struct ManagedAccountRoom {
+    std::string id;
+    std::string name;
+    std::string role;
+    std::string status;
+    std::string joinedAt;
+    std::string lastSeen;
 };
 
 struct RoomMember {
@@ -88,6 +149,16 @@ public:
     bool listAudit(std::vector<AuditEntry>& out, std::string& err);
     bool listRoomMembers(const std::string& roomId, std::vector<RoomMember>& out,
                          std::string& myRole, std::string& err);
+    bool accountDetail(const std::string& accountId, ManagedAccount& account,
+                       std::vector<ManagedDevice>& devices,
+                       std::vector<ManagedSession>& sessions, RecoveryStats& recovery,
+                       std::vector<ManagedAccountRoom>& rooms, std::string& err);
+    bool setAccountLegalHold(const std::string& accountId, bool hold, std::string& err);
+    bool listIPBans(std::vector<ManagedIPBan>& out, std::string& err);
+    bool unbanIP(const std::string& ip, std::string& err);
+    bool setIPBanLegalHold(const std::string& ip, bool hold, std::string& err);
+    bool listRooms(std::vector<ManagedRoom>& out, std::string& err);
+    bool setRoomLegalHold(const std::string& roomId, bool hold, std::string& err);
     bool banRoomMember(const std::string& roomId, const std::string& accountId,
                        const std::string& reason, std::string& err);
     bool unbanRoomMember(const std::string& roomId, const std::string& accountId,

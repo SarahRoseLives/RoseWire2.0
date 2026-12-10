@@ -254,7 +254,7 @@
   <h1 class="gh-h1"><span class="repo-mark" aria-hidden="true"></span> RoseWire</h1>
 
   <div class="badges" aria-label="Project details">
-    <span class="badge"><span class="badge-label">release</span><span class="badge-value rose" id="release-badge">v0.1.5-alpha</span></span>
+    <span class="badge"><span class="badge-label">release</span><span class="badge-value rose" id="release-badge">v0.1.6-alpha</span></span>
     <span class="badge"><span class="badge-label">platforms</span><span class="badge-value">Linux + Windows preview</span></span>
     <span class="badge"><span class="badge-label">identity</span><span class="badge-value">handle without email</span></span>
     <span class="badge"><span class="badge-label">transport</span><span class="badge-value green">P2P + encrypted relay</span></span>
@@ -270,8 +270,8 @@
   </p>
 
   <div class="actions">
-    <a id="hero-linux-download" class="btn-primary" href="/updates/alpha/rosewire-0.1.5-linux-x86_64.tar.gz" download>Download for Linux</a>
-    <a id="hero-windows-download" class="btn" href="/updates/alpha/rosewire-0.1.5-windows-x86_64.zip" download>Windows preview</a>
+    <a id="hero-linux-download" class="btn-primary" href="/updates/alpha/rosewire-0.1.6-linux-x86_64.tar.gz" download>Download for Linux</a>
+    <a id="hero-windows-download" class="btn" href="/updates/alpha/rosewire-0.1.6-windows-x86_64.zip" download>Windows preview</a>
     <a class="btn" href="#releases">All releases</a>
   </div>
 
@@ -346,13 +346,13 @@
   <p class="section-note">The alpha feed is signed. This page reads the same manifest the desktop client uses.</p>
   <div class="card">
     <div class="release-top">
-      <h3 class="release-version">RoseWire <span id="release-version">0.1.5</span> <span class="muted">alpha</span></h3>
+      <h3 class="release-version">RoseWire <span id="release-version">0.1.6</span> <span class="muted">alpha</span></h3>
       <p class="release-date" id="release-date">Latest signed alpha release</p>
     </div>
     <p class="release-notes" id="release-notes">Release notes are loaded from the signed update feed.</p>
     <div class="release-links">
-      <a id="linux-download" class="btn-primary" href="/updates/alpha/rosewire-0.1.5-linux-x86_64.tar.gz" download>Download Linux tarball</a>
-      <a id="windows-download" class="btn" href="/updates/alpha/rosewire-0.1.5-windows-x86_64.zip" download>Download Windows preview ZIP</a>
+      <a id="linux-download" class="btn-primary" href="/updates/alpha/rosewire-0.1.6-linux-x86_64.tar.gz" download>Download Linux tarball</a>
+      <a id="windows-download" class="btn" href="/updates/alpha/rosewire-0.1.6-windows-x86_64.zip" download>Download Windows preview ZIP</a>
     </div>
   </div>
 
@@ -370,16 +370,16 @@
       <tr>
         <td>Linux</td>
         <td>x86_64</td>
-        <td><code class="code-inline" id="linux-package">rosewire-0.1.5-linux-x86_64.tar.gz</code></td>
+        <td><code class="code-inline" id="linux-package">rosewire-0.1.6-linux-x86_64.tar.gz</code></td>
         <td id="linux-size">~21 MB</td>
-        <td><a id="linux-table-download" href="/updates/alpha/rosewire-0.1.5-linux-x86_64.tar.gz" download>Download</a></td>
+        <td><a id="linux-table-download" href="/updates/alpha/rosewire-0.1.6-linux-x86_64.tar.gz" download>Download</a></td>
       </tr>
       <tr>
         <td>Windows 10 / 11 preview</td>
         <td>x86_64</td>
-        <td><code class="code-inline" id="windows-package">rosewire-0.1.5-windows-x86_64.zip</code></td>
+        <td><code class="code-inline" id="windows-package">rosewire-0.1.6-windows-x86_64.zip</code></td>
         <td id="windows-size">~26 MB</td>
-        <td><a id="windows-table-download" href="/updates/alpha/rosewire-0.1.5-windows-x86_64.zip" download>Download</a></td>
+        <td><a id="windows-table-download" href="/updates/alpha/rosewire-0.1.6-windows-x86_64.zip" download>Download</a></td>
       </tr>
     </tbody>
   </table>
@@ -497,7 +497,7 @@
       const manifest = await response.json();
       if (manifest.channel !== 'alpha' || !manifest.platforms) throw new Error('invalid release feed');
 
-      const version = manifest.version || '0.1.5';
+      const version = manifest.version || '0.1.6';
       versionEl.textContent = version;
       badgeEl.textContent = 'v' + version + '-alpha';
       dateEl.textContent = manifest.published_at
@@ -522,7 +522,7 @@
         document.getElementById('windows-size').textContent = humanSize(windows.size);
       }
     } catch (error) {
-      dateEl.textContent = 'The signed release feed is unavailable right now. The fallback links point to 0.1.5.';
+      dateEl.textContent = 'The signed release feed is unavailable right now. The fallback links point to 0.1.6.';
     }
   })();
 })();

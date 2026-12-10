@@ -19,19 +19,25 @@ var (
 	ErrExpired        = errors.New("expired")
 	ErrDuplicate      = errors.New("duplicate")
 	ErrDeviceMismatch = errors.New("device mismatch")
+	ErrLegalHold      = errors.New("account is under legal hold")
 )
 
 type Account struct {
-	ID           uuid.UUID
-	Handle       string
-	HandleKey    string
-	PasswordHash string
-	Status       string
-	Role         string
-	TrustLevel   int
-	BanReason    string
-	BannedAt     *time.Time
-	CreatedAt    time.Time
+	ID              uuid.UUID
+	Handle          string
+	HandleKey       string
+	PasswordHash    string
+	Status          string
+	Role            string
+	TrustLevel      int
+	BanReason       string
+	BannedAt        *time.Time
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+	TermsVersion    string
+	TermsAcceptedAt *time.Time
+	DeletedAt       *time.Time
+	LegalHold       bool
 }
 
 type Device struct {
@@ -41,6 +47,7 @@ type Device struct {
 	Name       string
 	Status     string
 	CreatedAt  time.Time
+	LastSeenAt *time.Time
 }
 
 type RegisterInput struct {
@@ -185,6 +192,9 @@ func (s *Store) Register(ctx context.Context, in RegisterInput) error {
 		in.AccessExpiresAt, in.RefreshExpires, in.ClientIP, in.UserAgent); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(ctx, `UPDATE devices SET last_seen_at=now() WHERE id=$1`, in.DeviceID); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
 }
 
@@ -194,6 +204,16 @@ func (s *Store) DeleteAccount(ctx context.Context, accountID uuid.UUID, actor, i
 		return err
 	}
 	defer tx.Rollback(ctx)
+	var onHold bool
+	if err := tx.QueryRow(ctx, `SELECT legal_hold FROM accounts WHERE id=$1`, accountID).Scan(&onHold); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if onHold {
+		return ErrLegalHold
+	}
 
 	// Retire the handle but keep a tombstone so it cannot be reused.
 	if _, err := tx.Exec(ctx, `
@@ -238,10 +258,12 @@ func (s *Store) FindAccountByHandle(ctx context.Context, key string) (Account, e
 	var a Account
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, handle, handle_key, password_hash, status, role, trust_level,
-		       ban_reason, banned_at, created_at
+		       ban_reason, banned_at, created_at, updated_at, terms_version,
+		       terms_accepted_at, deleted_at, legal_hold
 		FROM accounts WHERE handle_key=$1`, key).Scan(
 		&a.ID, &a.Handle, &a.HandleKey, &a.PasswordHash, &a.Status, &a.Role,
-		&a.TrustLevel, &a.BanReason, &a.BannedAt, &a.CreatedAt)
+		&a.TrustLevel, &a.BanReason, &a.BannedAt, &a.CreatedAt, &a.UpdatedAt,
+		&a.TermsVersion, &a.TermsAcceptedAt, &a.DeletedAt, &a.LegalHold)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Account{}, ErrNotFound
 	}
@@ -252,10 +274,12 @@ func (s *Store) FindAccountByID(ctx context.Context, id uuid.UUID) (Account, err
 	var a Account
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, handle, handle_key, password_hash, status, role, trust_level,
-		       ban_reason, banned_at, created_at
+		       ban_reason, banned_at, created_at, updated_at, terms_version,
+		       terms_accepted_at, deleted_at, legal_hold
 		FROM accounts WHERE id=$1`, id).Scan(
 		&a.ID, &a.Handle, &a.HandleKey, &a.PasswordHash, &a.Status, &a.Role,
-		&a.TrustLevel, &a.BanReason, &a.BannedAt, &a.CreatedAt)
+		&a.TrustLevel, &a.BanReason, &a.BannedAt, &a.CreatedAt, &a.UpdatedAt,
+		&a.TermsVersion, &a.TermsAcceptedAt, &a.DeletedAt, &a.LegalHold)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Account{}, ErrNotFound
 	}
@@ -265,9 +289,9 @@ func (s *Store) FindAccountByID(ctx context.Context, id uuid.UUID) (Account, err
 func (s *Store) FindDeviceByPub(ctx context.Context, accountID uuid.UUID, pub []byte) (Device, error) {
 	var d Device
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, account_id, ed25519_pub, name, status, created_at
+		SELECT id, account_id, ed25519_pub, name, status, created_at, last_seen_at
 		FROM devices WHERE account_id=$1 AND ed25519_pub=$2`, accountID, pub).Scan(
-		&d.ID, &d.AccountID, &d.Ed25519Pub, &d.Name, &d.Status, &d.CreatedAt)
+		&d.ID, &d.AccountID, &d.Ed25519Pub, &d.Name, &d.Status, &d.CreatedAt, &d.LastSeenAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Device{}, ErrNotFound
 	}
@@ -277,9 +301,9 @@ func (s *Store) FindDeviceByPub(ctx context.Context, accountID uuid.UUID, pub []
 func (s *Store) DeviceByID(ctx context.Context, id uuid.UUID) (Device, error) {
 	var d Device
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, account_id, ed25519_pub, name, status, created_at
+		SELECT id, account_id, ed25519_pub, name, status, created_at, last_seen_at
 		FROM devices WHERE id=$1`, id).Scan(
-		&d.ID, &d.AccountID, &d.Ed25519Pub, &d.Name, &d.Status, &d.CreatedAt)
+		&d.ID, &d.AccountID, &d.Ed25519Pub, &d.Name, &d.Status, &d.CreatedAt, &d.LastSeenAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Device{}, ErrNotFound
 	}
@@ -293,6 +317,10 @@ func (s *Store) CreateSession(ctx context.Context, in SessionInput) error {
 		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
 		in.SessionID, in.AccountID, in.DeviceID, in.AccessHash, in.RefreshHash,
 		in.AccessExpiresAt, in.RefreshExpires, in.ClientIP, in.UserAgent)
+	if err != nil {
+		return err
+	}
+	_, err = s.pool.Exec(ctx, `UPDATE devices SET last_seen_at=now() WHERE id=$1`, in.DeviceID)
 	return err
 }
 
@@ -364,6 +392,9 @@ func (s *Store) CreateSessionReplacing(ctx context.Context, oldID uuid.UUID, in 
 		in.AccessExpiresAt, in.RefreshExpires, in.ClientIP, in.UserAgent); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(ctx, `UPDATE devices SET last_seen_at=now() WHERE id=$1`, in.DeviceID); err != nil {
+		return err
+	}
 	return tx.Commit(ctx)
 }
 
@@ -403,9 +434,9 @@ func (s *Store) ConsumeChallenge(ctx context.Context, id uuid.UUID) (Challenge, 
 	}
 	var d Device
 	err = tx.QueryRow(ctx, `
-		SELECT id, account_id, ed25519_pub, name, status, created_at
+		SELECT id, account_id, ed25519_pub, name, status, created_at, last_seen_at
 		FROM devices WHERE id=$1`, c.DeviceID).Scan(
-		&d.ID, &d.AccountID, &d.Ed25519Pub, &d.Name, &d.Status, &d.CreatedAt)
+		&d.ID, &d.AccountID, &d.Ed25519Pub, &d.Name, &d.Status, &d.CreatedAt, &d.LastSeenAt)
 	if err != nil {
 		return Challenge{}, Device{}, err
 	}
@@ -425,10 +456,12 @@ func (s *Store) Recover(ctx context.Context, in RecoverInput) (Account, Device, 
 	var a Account
 	err = tx.QueryRow(ctx, `
 		SELECT id, handle, handle_key, password_hash, status, role, trust_level,
-		       ban_reason, banned_at, created_at
+		       ban_reason, banned_at, created_at, updated_at, terms_version,
+		       terms_accepted_at, deleted_at, legal_hold
 		FROM accounts WHERE id=$1 FOR UPDATE`, in.AccountID).Scan(
 		&a.ID, &a.Handle, &a.HandleKey, &a.PasswordHash, &a.Status, &a.Role,
-		&a.TrustLevel, &a.BanReason, &a.BannedAt, &a.CreatedAt)
+		&a.TrustLevel, &a.BanReason, &a.BannedAt, &a.CreatedAt, &a.UpdatedAt,
+		&a.TermsVersion, &a.TermsAcceptedAt, &a.DeletedAt, &a.LegalHold)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Account{}, Device{}, ErrNotFound
 	}
@@ -649,7 +682,8 @@ func (s *Store) ListAccounts(ctx context.Context, query string, limit int) ([]Ac
 	}
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, handle, handle_key, password_hash, status, role, trust_level,
-		       ban_reason, banned_at, created_at
+		       ban_reason, banned_at, created_at, updated_at, terms_version,
+		       terms_accepted_at, deleted_at, legal_hold
 		FROM accounts
 		WHERE $1='' OR handle_key LIKE '%' || lower($1) || '%'
 		ORDER BY created_at DESC LIMIT $2`, query, limit)
@@ -661,7 +695,8 @@ func (s *Store) ListAccounts(ctx context.Context, query string, limit int) ([]Ac
 	for rows.Next() {
 		var a Account
 		if err := rows.Scan(&a.ID, &a.Handle, &a.HandleKey, &a.PasswordHash,
-			&a.Status, &a.Role, &a.TrustLevel, &a.BanReason, &a.BannedAt, &a.CreatedAt); err != nil {
+			&a.Status, &a.Role, &a.TrustLevel, &a.BanReason, &a.BannedAt, &a.CreatedAt,
+			&a.UpdatedAt, &a.TermsVersion, &a.TermsAcceptedAt, &a.DeletedAt, &a.LegalHold); err != nil {
 			return nil, err
 		}
 		out = append(out, a)
