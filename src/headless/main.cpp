@@ -347,15 +347,19 @@ int main(int argc, char** argv) {
             }
         }
 
-        if (bootstrapOnline) {
+        uint64_t lastBootstrap = net.bootstrapLastRecvMs();
+        bool bootstrapFresh = bootstrapOnline && lastBootstrap != 0 &&
+                              now - lastBootstrap < 30000;
+        if (bootstrapFresh) {
             bootstrapDownSince = 0;
         } else if (bootstrapDownSince == 0) {
             bootstrapDownSince = now;
-        } else if (now - bootstrapDownSince > 20000) {
-            // The socket can remain open after the bootstrap has gone away.
-            // Force a clean reconnect instead of waiting forever.
-            net.reconnectBootstrap();
-            bootstrapDownSince = now;
+        } else if (now - bootstrapDownSince > 30000) {
+            // In-process TLS reconnects have proven unreliable after a
+            // bootstrap restart. Exit and let systemd start a clean process.
+            std::fprintf(stderr, "bootstrap unavailable for 30s; restarting peer\n");
+            std::fflush(stderr);
+            std::_Exit(1);
         }
 
         for (auto& line : newChats) {

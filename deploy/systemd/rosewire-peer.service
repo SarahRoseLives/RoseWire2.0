@@ -1,0 +1,42 @@
+[Unit]
+Description=RoseWire headless peer (@RoseWire)
+Documentation=https://rosewire.network/
+After=network-online.target rosewire-control.service
+Wants=network-online.target rosewire-control.service
+
+[Service]
+Type=simple
+User=rosewire-peer
+Group=rosewire-peer
+WorkingDirectory=/var/lib/rosewire-peer
+EnvironmentFile=/etc/rosewire-peer.env
+ExecStart=/usr/local/bin/rosewire-headless \
+  --account-server https://rosewire.network \
+  --bootstrap rosewire.network:443 \
+  --bootstrap-tls \
+  --bootstrap-fallback 9448 \
+  --rtc-ports 50000-50100 \
+  --nick RoseWire \
+  --join-builtin \
+  --channel-share /srv/rosewire/RoseWire \
+  --config /var/lib/rosewire-peer/config \
+  --share /srv/rosewire/RoseWire \
+  --downloads /var/lib/rosewire-peer/downloads \
+  --run-forever
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+ReadWritePaths=/var/lib/rosewire-peer /srv/rosewire/RoseWire
+
+[Install]
+WantedBy=multi-user.target

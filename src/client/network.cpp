@@ -633,6 +633,8 @@ void NetworkClient::run() {
                     }
                     if (n > 0) {
                         c.lastRecv = nowMs();
+                        if (c.kind == Conn::Bootstrap)
+                            lastBootstrapRecvMs_.store(c.lastRecv, std::memory_order_relaxed);
                         c.parser.append(buf, size_t(n));
                         while (auto payload = c.parser.next()) {
                             if (c.kind == Conn::Bootstrap) handleBootstrap(c, *payload);

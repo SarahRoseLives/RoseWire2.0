@@ -272,6 +272,9 @@ public:
     void dismissPeer(const std::string& peerId);
 
     bool running() const { return running_.load(); }
+    uint64_t bootstrapLastRecvMs() const {
+        return lastBootstrapRecvMs_.load(std::memory_order_relaxed);
+    }
 
 private:
     // ---- transport structures -------------------------------------------
@@ -617,6 +620,7 @@ private:
 
     std::thread thread_;
     std::atomic<bool> running_{false};
+    std::atomic<uint64_t> lastBootstrapRecvMs_{0};
     int wakePipe_[2] = {-1, -1};
     int listenFd_ = -1;
 
