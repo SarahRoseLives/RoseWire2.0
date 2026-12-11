@@ -3,6 +3,7 @@
 #include <imgui.h>
 
 #include <cstdio>
+#include <cstdlib>
 
 namespace rw {
 
@@ -10,6 +11,24 @@ bool UpdateUi::draw() {
     UpdateState state = updater_.state();
     if (state == UpdateState::Idle || state == UpdateState::Checking) return false;
 
+    UpdateInfo info = updater_.info();
+    if (state == UpdateState::Available && info.version != notifiedVersion_) {
+        notifiedVersion_ = info.version;
+        dismissed_ = false;
+#ifndef _WIN32
+        if (!info.version.empty()) {
+            std::string version;
+            for (char c : info.version) {
+                if ((c >= '0' && c <= '9') || c == '.') version.push_back(c);
+            }
+            if (!version.empty()) {
+                std::string cmd = "notify-send -a RoseWire 'RoseWire update' "
+                                  "'RoseWire " + version + " is available.' >/dev/null 2>&1 &";
+                (void)std::system(cmd.c_str());
+            }
+        }
+#endif
+    }
     if (state == UpdateState::Available && dismissed_) return false;
     if (state == UpdateState::Error && dismissed_) return false;
     if (state == UpdateState::Ready && dismissed_) return false;
@@ -23,7 +42,6 @@ bool UpdateUi::draw() {
                  ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize |
                      ImGuiWindowFlags_NoMove);
 
-    UpdateInfo info = updater_.info();
     if (state == UpdateState::Available) {
         ImGui::Text("RoseWire %s is available.", info.version.c_str());
         if (!info.notes.empty()) {

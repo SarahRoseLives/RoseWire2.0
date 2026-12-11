@@ -14,7 +14,7 @@ Windows build has only been tested under Wine so far.
 ## Try it
 
 Grab the latest alpha from [rosewire.network](https://rosewire.network/#releases).
-The client checks for signed updates when it starts and once a day.
+The client checks for signed updates when it starts and every 15 minutes.
 
 Create an account in the app, save your recovery codes, and join `#RoseWire`
 from the channel list. There is no web sign-up.

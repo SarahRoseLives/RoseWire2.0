@@ -15,6 +15,7 @@ private:
     Updater& updater_;
     bool dismissed_ = false;
     bool restartRequested_ = false;
+    std::string notifiedVersion_;
     std::string applyError_;
 };
 

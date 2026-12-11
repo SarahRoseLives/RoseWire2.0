@@ -279,7 +279,8 @@ int main(int argc, char** argv) {
     ImGui_ImplGlfw_InitForOpenGL(window, true);
     ImGui_ImplOpenGL3_Init("#version 330");
     updater.checkAsync();
-    auto nextUpdateCheck = std::chrono::steady_clock::now() + std::chrono::hours(24);
+    auto nextUpdateCheck = std::chrono::steady_clock::now() + std::chrono::minutes(15);
+    UpdateState lastUpdateState = UpdateState::Idle;
 
     const char* fontPath = pickFont();
     if (fontPath) {
@@ -353,9 +354,17 @@ int main(int argc, char** argv) {
             }
         }
         if (updateUi.draw()) glfwSetWindowShouldClose(window, GLFW_TRUE);
+        UpdateState updateState = updater.state();
+        if (updateState == UpdateState::Available && lastUpdateState != UpdateState::Available)
+            glfwRequestWindowAttention(window);
+        lastUpdateState = updateState;
         if (std::chrono::steady_clock::now() >= nextUpdateCheck) {
-            updater.checkAsync();
-            nextUpdateCheck = std::chrono::steady_clock::now() + std::chrono::hours(24);
+            if (updateState != UpdateState::Checking &&
+                updateState != UpdateState::Downloading &&
+                updateState != UpdateState::Ready) {
+                updater.checkAsync();
+            }
+            nextUpdateCheck = std::chrono::steady_clock::now() + std::chrono::minutes(15);
         }
         ImGui::Render();
 
