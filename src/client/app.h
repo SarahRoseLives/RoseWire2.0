@@ -5,8 +5,10 @@
 #include <imgui.h>
 
 #include <deque>
+#include <map>
 #include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 struct GLFWwindow;
@@ -34,6 +36,18 @@ private:
     void drawLeftPanel(NetState& st);
     void drawCenterPanel(NetState& st);
     void drawChat(NetState& st, ChannelState& channel);
+    void drawChatAttachment(NetState& st, ChannelState& channel, const ChatMessage& msg);
+    void drawMessageLinks(const std::string& text);
+    void drawAttachPopup(NetState& st, ChannelState& channel);
+    void drawAttachFileBrowser(NetState& st);
+    bool attachLocalFile(NetState& st, ChannelState& channel, const std::string& path);
+    void clearPendingAttachment();
+    const FileEntry* findChatAttachment(NetState& st, ChannelState& channel,
+                                        const ChatMessage& msg) const;
+    std::string chatAttachmentPath(NetState& st, ChannelState& channel,
+                                   const ChatMessage& msg) const;
+    bool requestChatAttachment(NetState& st, ChannelState& channel, const ChatMessage& msg);
+    unsigned int imageTexture(const std::string& path, int& width, int& height);
     void drawSearch(NetState& st, ChannelState& channel);
     void drawPeerBrowser(NetState& st);
     void drawDirectChat(NetState& st, const std::string& peerId);
@@ -78,10 +92,12 @@ private:
     bool showChannelManager_ = false;
     bool showImportInvite_ = false;
     bool showShareBrowser_ = false;
+    bool showAttachBrowser_ = false;
     bool showDeleteAccount_ = false;
 
     char nickBuf_[64] = {0};
     char chatBuf_[4096] = {0};
+    char attachFilter_[128] = {0};
     char searchBuf_[256] = {0};
     char peerFilter_[128] = {0};
     char channelName_[64] = {0};
@@ -90,6 +106,9 @@ private:
     char shareBrowserPath_[4096] = {0};
     std::string shareBrowserChannel_;
     std::string shareBrowserError_;
+    char attachBrowserPath_[4096] = {0};
+    std::string attachBrowserChannel_;
+    std::string attachBrowserError_;
     char channelTopic_[256] = {0};
     bool createPrivate_ = false;
     char directoryFilter_[128] = {0};
@@ -101,6 +120,21 @@ private:
     std::string accountLabel_;
     std::string selectedChannel_;
     std::string selectedPeer_;
+    std::string pendingAttachChannel_;
+    std::string pendingAttachFolder_;
+    std::string pendingAttachName_;
+    std::string pendingAttachOwnerId_;
+    std::string pendingAttachOwnerName_;
+    bool hasPendingAttachment_ = false;
+    struct CachedImage {
+        unsigned int texture = 0;
+        int width = 0;
+        int height = 0;
+        uint64_t mtime = 0;
+        bool failed = false;
+    };
+    std::map<std::string, CachedImage> imageCache_;
+    std::unordered_set<std::string> autoImageRequested_;
     std::string dmPeer_;
     bool showDm_ = false;
     bool dmRefocus_ = false;

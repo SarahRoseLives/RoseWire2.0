@@ -19,6 +19,7 @@ ExecStart=/usr/local/bin/rosewire-headless \
   --nick RoseWire \
   --join-builtin \
   --channel-share /srv/rosewire/RoseWire \
+  --shared-channel iptvarchive /srv/rosewire-iptvarchive \
   --config /var/lib/rosewire-peer/config \
   --share /srv/rosewire/RoseWire \
   --downloads /var/lib/rosewire-peer/downloads \
@@ -36,7 +37,7 @@ ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
-ReadWritePaths=/var/lib/rosewire-peer /srv/rosewire/RoseWire
+ReadWritePaths=/var/lib/rosewire-peer /srv/rosewire/RoseWire /srv/rosewire-iptvarchive
 
 [Install]
 WantedBy=multi-user.target

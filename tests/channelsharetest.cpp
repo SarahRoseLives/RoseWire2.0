@@ -204,6 +204,67 @@ int main() {
         }
     }
 
+    // Folder download queues every file under the selected folder.
+    nb.requestChannelFolder(a.idHex(), ch1Id, "");
+    CHECK(waitFor([&] {
+        std::lock_guard<std::mutex> lk(nb.mutex());
+        int completed = 0;
+        for (auto& t : nb.state().transfers) if (t.completed) ++completed;
+        return completed >= 2;
+    }, 12000), "folder download completes");
+
+    // A partial failed download can resume from the existing local bytes.
+    {
+        auto files = channelFiles(nb, a.idHex(), ch1Id);
+        CHECK(!files.empty(), "resume source file indexed");
+        fs::path partial = base / "b" / "dl" / "resume-one.txt";
+        {
+            std::ofstream out(partial, std::ios::binary | std::ios::trunc);
+            out << "chann";
+        }
+        if (!files.empty()) {
+            std::lock_guard<std::mutex> lk(nb.mutex());
+            NetTransfer t;
+            t.id = 9001;
+            t.wireId = 9001;
+            t.fileName = "one.txt";
+            t.folder = "";
+            t.peerId = a.idHex();
+            t.peerName = "alice";
+            t.path = partial.string();
+            t.channelId = ch1Id;
+            t.fileId = files[0].id;
+            t.size = 17;
+            t.received = 5;
+            t.failed = true;
+            nb.state().transfers.push_back(t);
+        }
+        nb.resumeTransfer(9001);
+        CHECK(waitFor([&] {
+            std::lock_guard<std::mutex> lk(nb.mutex());
+            for (auto& t : nb.state().transfers)
+                if (t.id == 9001) return t.completed;
+            return false;
+        }, 12000), "failed download resumes");
+        std::ifstream in(partial);
+        std::string got((std::istreambuf_iterator<char>(in)), {});
+        CHECK(got == "channel one file\n", "resumed file contents match");
+    }
+
+    // Attachment-only chat messages carry file metadata without body text.
+    na.sendChannelChat(ch1Id, "", "", "one.txt", a.idHex(), "alice");
+    CHECK(waitFor([&] {
+        std::lock_guard<std::mutex> lk(nb.mutex());
+        for (auto& ch : nb.state().channels)
+            if (channelIdHex(ch.manifest.id) == ch1Id) {
+                for (auto& m : ch.messages)
+                    if (m.fileName == "one.txt" && m.text.empty() &&
+                        m.fileOwnerId == a.idHex())
+                        return true;
+            }
+        return false;
+    }, 12000), "attachment-only channel message arrives");
+
     // Clearing a share must remove the remote channel index.
     na.setChannelShare(ch1Id, "");
     CHECK(waitFor([&] { return channelFiles(nb, a.idHex(), ch1Id).empty(); }, 12000),

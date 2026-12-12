@@ -902,7 +902,7 @@ void NetworkClient::doSendChannelChat(const std::string& channelId, const std::s
                                       const std::string& fileFolder, const std::string& fileName,
                                       const std::string& fileOwnerId,
                                       const std::string& fileOwnerName) {
-    if (text.empty()) return;
+    if (text.empty() && fileName.empty()) return;
     Key32 id = channelKeyFromHex(channelId);
     ChatMessage m;
     m.id = randomHex(8);

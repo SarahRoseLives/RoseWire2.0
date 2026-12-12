@@ -177,6 +177,8 @@ struct NetTransfer {
     std::string peerId;
     std::string peerName;
     std::string path;
+    std::string channelId;
+    Key32 fileId{};
     uint64_t size = 0;
     uint64_t received = 0;
     double speed = 0;
@@ -196,6 +198,7 @@ struct NetState {
     std::string nickname;
     std::string shareDir;
     std::string downloadDir;
+    std::string configDir;
     std::string bootstrapHost;
     uint16_t bootstrapPort = 0;
     std::string listenEndpoint;
@@ -210,6 +213,7 @@ struct NetState {
     std::vector<ChannelManifest> directory;
     std::vector<ChannelJoinRequestInfo> joinRequests;
     std::map<std::string, std::string> channelShareRoots;
+    std::map<std::string, std::vector<FileEntry>> channelShareFiles;
     std::map<std::string, std::vector<DirectMessage>> directMessages;
     std::map<std::string, uint32_t> directUnread;
     uint64_t directNotifySeq = 0;
@@ -218,6 +222,7 @@ struct NetState {
     std::string lastInviteCode;
     std::string lastInviteChannel;
     std::vector<NetTransfer> transfers;
+    size_t queuedDownloads = 0;
     std::deque<std::string> toasts;
     std::string lastError;
     int directCount = 0;
@@ -259,6 +264,10 @@ public:
     void requestFile(const std::string& peerId, const std::string& fileIdHex);
     void requestChannelFile(const std::string& peerId, const std::string& channelIdHex,
                             const std::string& fileIdHex);
+    void requestChannelFolder(const std::string& peerId, const std::string& channelIdHex,
+                              const std::string& folder);
+    void resumeTransfer(uint64_t transferId);
+    void resumeFailedDownloads();
     void requestChannelFiles(const std::string& channelIdHex);
     void searchChannelFiles(const std::string& channelIdHex, const std::string& query);
     void requestMeshPeers(const std::string& channelIdHex);
@@ -400,6 +409,7 @@ private:
         Key32 fileId{};
         uint64_t size = 0;
         uint64_t received = 0;
+        uint64_t resumeOffset = 0;
         bool hashing = false;
         crypto_generichash_state hash{};
         uint64_t lastUpdate = 0;
@@ -473,7 +483,7 @@ private:
     void handleFileIndexEnd(Channel& ch, Reader& r);
     void handleFileRequest(Channel& ch, Reader& r);
     void beginUpload(Channel& ch, uint64_t wireId, const FileEntry& entry,
-                     const std::string& path);
+                     const std::string& path, uint64_t offset = 0);
     void handleFileBegin(Channel& ch, Reader& r);
     void handleFileChunk(Channel& ch, Reader& r);
     void handleFileEnd(Channel& ch, Reader& r);
@@ -656,6 +666,16 @@ private:
 
     std::map<std::pair<std::string, uint64_t>, Upload> uploads_;
     std::unordered_map<uint64_t, Download> downloads_;
+    struct QueuedDownload {
+        std::string peerId;
+        std::string channelId;
+        FileEntry entry;
+    };
+    std::deque<QueuedDownload> downloadQueue_;
+    void beginDownload(const std::string& peerId, const std::string& channelId,
+                       const FileEntry& entry, uint64_t resumeUiId = 0,
+                       bool announce = true);
+    void processDownloadQueue();
 
     std::unordered_map<int, std::unique_ptr<WebRtcLink>> rtcLinks_;
     int nextRtcLinkId_ = 1;
@@ -685,7 +705,10 @@ private:
             Directory,
             RequestFile,
             RequestChannelFile,
+            RequestChannelFolder,
             RequestChannelFiles,
+            ResumeTransfer,
+            ResumeFailed,
             SearchChannelFiles,
             SetChannelShare,
             RescanChannelShare,
@@ -697,6 +720,7 @@ private:
             DismissPeer
         } type;
         std::string a, b, c, d, e, f;
+        uint64_t offset = 0;
         bool flag = false;
     };
     std::deque<Command> commands_;

@@ -132,6 +132,7 @@ if(ROSEWIRE_BUILD_GUI)
     src/client/app.cpp
     src/client/admin_ui.cpp
     src/client/auth_ui.cpp
+    src/client/image_loader.cpp
     src/client/theme.cpp
     src/client/updater.cpp
     src/client/update_ui.cpp

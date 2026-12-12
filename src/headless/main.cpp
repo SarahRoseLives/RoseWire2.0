@@ -11,10 +11,13 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 namespace fs = std::filesystem;
 using namespace rw;
@@ -34,6 +37,7 @@ void usage(const char* argv0) {
         "  --register             create the account if no saved session exists\n"
         "  --join-builtin         join the built-in #RoseWire channel\n"
         "  --channel-share <dir>  share a directory in the built-in channel\n"
+        "  --shared-channel <name> <dir>  join and share a public channel (repeatable)\n"
         "  --run-forever          keep running (for systemd/headless use)\n"
         "  --quiet                suppress periodic status lines\n"
         "  --share <dir>          shared directory\n"
@@ -82,6 +86,7 @@ int main(int argc, char** argv) {
     std::string say, getPeer, getFile;
     std::string createPublic, createPrivate, joinPublic, importCode, invitePeer;
     std::string accountServer, channelShare;
+    std::vector<std::pair<std::string, std::string>> sharedChannels;
     std::string accountPassword = getenv("ROSEWIRE_ACCOUNT_PASSWORD") ? getenv("ROSEWIRE_ACCOUNT_PASSWORD") : "";
     int seconds = 0;
     bool json = false;
@@ -112,6 +117,11 @@ int main(int argc, char** argv) {
         else if (a == "--register") registerAccount = true;
         else if (a == "--join-builtin") joinBuiltin = true;
         else if (a == "--channel-share") { if (!next(channelShare)) { usage(argv[0]); return 2; } channelShare = expandHome(channelShare); }
+        else if (a == "--shared-channel") {
+            std::string name, dir;
+            if (!next(name) || !next(dir) || name.empty()) { usage(argv[0]); return 2; }
+            sharedChannels.push_back({name, expandHome(dir)});
+        }
         else if (a == "--run-forever") runForever = true;
         else if (a == "--quiet") quiet = true;
         else if (a == "--nick") { if (!next(cfg.nickname)) { usage(argv[0]); return 2; } }
@@ -174,6 +184,10 @@ int main(int argc, char** argv) {
     fs::create_directories(cfg.shareDir, ec);
     fs::create_directories(cfg.downloadDir, ec);
     if (!channelShare.empty()) fs::create_directories(channelShare, ec);
+    for (auto& [name, dir] : sharedChannels) {
+        (void)name;
+        fs::create_directories(dir, ec);
+    }
 
     cryptoInit();
     Identity identity = Identity::loadOrCreate(cfg.configDir + "/identity.key");
@@ -251,6 +265,7 @@ int main(int argc, char** argv) {
     std::string builtinId = channelIdHex(builtinChannelManifest().id);
     if (joinBuiltin) net.joinPublicChannel(builtinId);
     if (!channelShare.empty()) net.setChannelShare(builtinId, channelShare);
+    if (!sharedChannels.empty()) net.requestChannelDirectory();
     if (!createPublic.empty()) net.createChannel(createPublic, "headless", false);
     if (!createPrivate.empty()) net.createChannel(createPrivate, "headless", true);
     if (!importCode.empty()) net.importInviteCode(importCode);
@@ -262,6 +277,12 @@ int main(int argc, char** argv) {
     bool said = false;
     bool inviteSent = false;
     uint64_t lastShareScan = start;
+    uint64_t lastDirectoryRequest = start;
+    std::vector<bool> sharedJoinIssued(sharedChannels.size(), false);
+    std::vector<bool> sharedSet(sharedChannels.size(), false);
+    std::vector<uint64_t> sharedJoinAt(sharedChannels.size(), 0);
+    std::vector<std::string> sharedIds(sharedChannels.size());
+    std::vector<uint64_t> sharedLastScan(sharedChannels.size(), start);
     uint64_t bootstrapDownSince = 0;
     bool joinIssued = false;
     bool requested = false;
@@ -282,6 +303,25 @@ int main(int argc, char** argv) {
             net.rescanChannelShare(builtinId);
             lastShareScan = now;
         }
+        for (size_t i = 0; i < sharedChannels.size(); ++i) {
+            if (sharedSet[i] && now - sharedLastScan[i] >= 30000) {
+                net.rescanChannelShare(sharedIds[i]);
+                sharedLastScan[i] = now;
+            }
+        }
+        bool needDirectory = false;
+        for (size_t i = 0; i < sharedChannels.size(); ++i)
+            if (!sharedSet[i]) needDirectory = true;
+        if (needDirectory && now - lastDirectoryRequest >= 5000) {
+            net.requestChannelDirectory();
+            lastDirectoryRequest = now;
+        }
+        for (size_t i = 0; i < sharedChannels.size(); ++i) {
+            if (sharedJoinIssued[i] && !sharedSet[i] && sharedJoinAt[i] != 0 &&
+                now - sharedJoinAt[i] > 15000) {
+                sharedJoinIssued[i] = false;
+            }
+        }
 
         struct RouteInfo { std::string nick; RouteKind route; bool webrtc; };
         std::vector<RouteInfo> routes;
@@ -296,6 +336,8 @@ int main(int argc, char** argv) {
         std::string privateChannel;
         std::string inviteTarget;
         std::vector<std::string> channelLabels;
+        std::map<std::string, std::string> joinedByName;
+        std::map<std::string, std::string> directoryByName;
         {
             std::lock_guard<std::mutex> lk(net.mutex());
             NetState& st = net.state();
@@ -308,6 +350,9 @@ int main(int argc, char** argv) {
                 }
             }
             for (auto& ch : st.channels) {
+                if (ch.joined)
+                    joinedByName[normalizeChannelName(ch.manifest.name)] =
+                        channelIdHex(ch.manifest.id);
                 if (!joinPublic.empty() && channelIdHex(ch.manifest.id) == joinPublic && ch.joined)
                     alreadyJoined = true;
                 if (ch.joined && sayChannel.empty()) sayChannel = channelIdHex(ch.manifest.id);
@@ -324,6 +369,8 @@ int main(int argc, char** argv) {
                         newChats.push_back("@" + m.senderName + ": " + m.text);
                 }
             }
+            for (auto& m : st.directory)
+                directoryByName[normalizeChannelName(m.name)] = channelIdHex(m.id);
             if (!joinPublic.empty()) {
                 for (auto& m : st.directory)
                     if (channelIdHex(m.id) == joinPublic) dirHasJoin = true;
@@ -371,6 +418,32 @@ int main(int argc, char** argv) {
             net.joinPublicChannel(joinPublic);
             joinIssued = true;
             std::printf("JOINING %s\n", joinPublic.c_str());
+            std::fflush(stdout);
+        }
+
+        for (size_t i = 0; i < sharedChannels.size(); ++i) {
+            std::string norm = normalizeChannelName(sharedChannels[i].first);
+            auto jit = joinedByName.find(norm);
+            if (jit != joinedByName.end()) {
+                if (!sharedSet[i]) {
+                    sharedIds[i] = jit->second;
+                    net.setChannelShare(sharedIds[i], sharedChannels[i].second);
+                    sharedSet[i] = true;
+                    sharedLastScan[i] = now;
+                    std::printf("SHARED #%s %s\n", sharedChannels[i].first.c_str(),
+                                sharedChannels[i].second.c_str());
+                    std::fflush(stdout);
+                }
+                continue;
+            }
+            if (sharedJoinIssued[i]) continue;
+            auto dit = directoryByName.find(norm);
+            if (dit == directoryByName.end()) continue;
+            net.joinPublicChannel(dit->second);
+            sharedJoinIssued[i] = true;
+            sharedJoinAt[i] = now;
+            std::printf("JOINING #%s (%s)\n", sharedChannels[i].first.c_str(),
+                        dit->second.c_str());
             std::fflush(stdout);
         }
 

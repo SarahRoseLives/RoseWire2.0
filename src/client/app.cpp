@@ -1,5 +1,6 @@
 #include "client/app.h"
 #include "client/admin_ui.h"
+#include "client/image_loader.h"
 #include "client/theme.h"
 #include "core/util.h"
 
@@ -18,6 +19,7 @@
 #include <filesystem>
 #include <map>
 #include <set>
+#include <unordered_set>
 
 #ifndef _WIN32
 #include <unistd.h>
@@ -121,12 +123,586 @@ void showDmDesktopNotification(const std::string& label) {
 #endif
 }
 
+std::string lowerExt(const std::string& name) {
+    auto dot = name.find_last_of('.');
+    if (dot == std::string::npos) return {};
+    std::string ext = name.substr(dot + 1);
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) {
+        return char(std::tolower(c));
+    });
+    return ext;
+}
+
+bool isImageFileName(const std::string& name) {
+    std::string ext = lowerExt(name);
+    return ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "bmp" || ext == "gif";
+}
+
+std::string fileUrlForPath(const std::string& path) {
+    std::string p = path;
+#ifdef _WIN32
+    std::replace(p.begin(), p.end(), '\\', '/');
+#endif
+    std::string url = "file://";
+    if (p.empty() || p.front() != '/') url += '/';
+    static const char* hex = "0123456789ABCDEF";
+    for (unsigned char c : p) {
+        if (std::isalnum(c) || c == '/' || c == '-' || c == '_' || c == '.' || c == '~' ||
+            c == ':') {
+            url.push_back(char(c));
+        } else {
+            url.push_back('%');
+            url.push_back(hex[c >> 4]);
+            url.push_back(hex[c & 0x0f]);
+        }
+    }
+    return url;
+}
+
+std::vector<std::string> extractUrls(const std::string& text) {
+    std::vector<std::string> urls;
+    std::unordered_set<std::string> seen;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t start = text.find("https://", pos);
+        size_t http = text.find("http://", pos);
+        if (start == std::string::npos || (http != std::string::npos && http < start))
+            start = http;
+        if (start == std::string::npos) break;
+        size_t end = start;
+        while (end < text.size() && !std::isspace(static_cast<unsigned char>(text[end])))
+            ++end;
+        std::string url = text.substr(start, end - start);
+        while (!url.empty() && (url.back() == '.' || url.back() == ',' || url.back() == ';' ||
+                                url.back() == ':' || url.back() == '!' || url.back() == '?' ||
+                                url.back() == ')' || url.back() == ']' || url.back() == '}'))
+            url.pop_back();
+        if (url.size() > 8 && seen.insert(url).second) urls.push_back(std::move(url));
+        pos = end;
+    }
+    return urls;
+}
+
 } // namespace
 
 App::App(NetworkClient& net, GLFWwindow* window, AccountClient* account)
     : net_(net), window_(window), account_(account) {}
 
-App::~App() = default;
+App::~App() {
+    for (auto& [path, image] : imageCache_) {
+        (void)path;
+        if (image.texture) {
+            unsigned int tex = image.texture;
+            glDeleteTextures(1, &tex);
+        }
+    }
+}
+
+void App::clearPendingAttachment() {
+    pendingAttachChannel_.clear();
+    pendingAttachFolder_.clear();
+    pendingAttachName_.clear();
+    pendingAttachOwnerId_.clear();
+    pendingAttachOwnerName_.clear();
+    hasPendingAttachment_ = false;
+}
+
+const FileEntry* App::findChatAttachment(NetState& st, ChannelState& channel,
+                                         const ChatMessage& msg) const {
+    if (msg.fileName.empty()) return nullptr;
+    std::string cid = channelIdHex(channel.manifest.id);
+    std::string owner = msg.fileOwnerId.empty() ? msg.senderId : msg.fileOwnerId;
+    const std::vector<FileEntry>* files = nullptr;
+    if (owner == st.localId) {
+        auto it = st.channelShareFiles.find(cid);
+        if (it != st.channelShareFiles.end()) files = &it->second;
+    } else {
+        auto pit = st.peers.find(owner);
+        if (pit != st.peers.end()) {
+            auto cit = pit->second.channelFiles.find(cid);
+            if (cit != pit->second.channelFiles.end()) files = &cit->second.files;
+        }
+    }
+    if (!files) return nullptr;
+    for (const auto& f : *files)
+        if (f.name == msg.fileName && f.folder == msg.fileFolder) return &f;
+    for (const auto& f : *files)
+        if (f.name == msg.fileName) return &f;
+    return nullptr;
+}
+
+std::string App::chatAttachmentPath(NetState& st, ChannelState& channel,
+                                    const ChatMessage& msg) const {
+    if (msg.fileName.empty()) return {};
+    std::error_code ec;
+    std::string cid = channelIdHex(channel.manifest.id);
+    std::string owner = msg.fileOwnerId.empty() ? msg.senderId : msg.fileOwnerId;
+    if (owner == st.localId) {
+        auto it = st.channelShareRoots.find(cid);
+        if (it == st.channelShareRoots.end()) return {};
+        std::filesystem::path p = it->second;
+        if (!msg.fileFolder.empty()) p /= msg.fileFolder;
+        p /= msg.fileName;
+        if (std::filesystem::is_regular_file(p, ec)) return p.string();
+        return {};
+    }
+    for (auto it = st.transfers.rbegin(); it != st.transfers.rend(); ++it) {
+        if (it->completed && !it->outgoing && it->peerId == owner &&
+            it->fileName == msg.fileName && !it->path.empty()) {
+            if (std::filesystem::is_regular_file(it->path, ec)) return it->path;
+        }
+    }
+    std::filesystem::path fallback = st.downloadDir;
+    fallback /= msg.fileName;
+    if (std::filesystem::is_regular_file(fallback, ec)) return fallback.string();
+    return {};
+}
+
+bool App::requestChatAttachment(NetState& st, ChannelState& channel, const ChatMessage& msg) {
+    std::string cid = channelIdHex(channel.manifest.id);
+    std::string owner = msg.fileOwnerId.empty() ? msg.senderId : msg.fileOwnerId;
+    if (owner == st.localId) return true;
+    for (const auto& t : st.transfers) {
+        if (t.active && !t.outgoing && t.peerId == owner && t.fileName == msg.fileName)
+            return true;
+    }
+    const FileEntry* entry = findChatAttachment(st, channel, msg);
+    if (!entry) {
+        net_.requestChannelFiles(cid);
+        appToast(st, "File list is still loading; try again in a moment");
+        return false;
+    }
+    net_.requestChannelFile(owner, cid, hexEncode(entry->id.data(), 32));
+    return true;
+}
+
+unsigned int App::imageTexture(const std::string& path, int& width, int& height) {
+    width = height = 0;
+    std::error_code ec;
+    auto ft = std::filesystem::last_write_time(path, ec);
+    uint64_t mtime = ec ? 0 : uint64_t(ft.time_since_epoch().count());
+    auto it = imageCache_.find(path);
+    if (it != imageCache_.end() && it->second.mtime == mtime) {
+        width = it->second.width;
+        height = it->second.height;
+        return it->second.texture;
+    }
+    if (it != imageCache_.end()) {
+        if (it->second.texture) {
+            unsigned int old = it->second.texture;
+            glDeleteTextures(1, &old);
+        }
+        imageCache_.erase(it);
+    }
+
+    CachedImage cached;
+    cached.mtime = mtime;
+    std::vector<uint8_t> rgba;
+    int w = 0, h = 0;
+    std::string err;
+    if (!loadImageRGBA(path, rgba, w, h, err)) {
+        cached.failed = true;
+        imageCache_[path] = cached;
+        return 0;
+    }
+
+    GLuint tex = 0;
+    glGenTextures(1, &tex);
+    if (!tex) {
+        cached.failed = true;
+        imageCache_[path] = cached;
+        return 0;
+    }
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                 rgba.data());
+    glBindTexture(GL_TEXTURE_2D, 0);
+
+    cached.texture = tex;
+    cached.width = w;
+    cached.height = h;
+    imageCache_[path] = cached;
+    width = w;
+    height = h;
+    return tex;
+}
+
+void App::drawMessageLinks(const std::string& text) {
+    std::vector<std::string> urls = extractUrls(text);
+    if (urls.empty()) return;
+    ImGui::Indent(64.0f);
+    for (const auto& url : urls) {
+        std::string label = truncate(url, 88);
+        ImGui::PushID(url.c_str());
+        ImGui::TextLinkOpenURL(label.c_str(), url.c_str());
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", url.c_str());
+        ImGui::PopID();
+    }
+    ImGui::Unindent(64.0f);
+}
+
+void App::drawChatAttachment(NetState& st, ChannelState& channel, const ChatMessage& msg) {
+    if (msg.fileName.empty()) return;
+    const FileEntry* entry = findChatAttachment(st, channel, msg);
+    std::string path = chatAttachmentPath(st, channel, msg);
+    std::string owner = msg.fileOwnerId.empty() ? msg.senderId : msg.fileOwnerId;
+    bool downloading = false;
+    for (const auto& t : st.transfers) {
+        if (t.active && !t.outgoing && t.peerId == owner && t.fileName == msg.fileName) {
+            downloading = true;
+            break;
+        }
+    }
+    bool image = isImageFileName(msg.fileName);
+    if (image && path.empty() && !downloading && owner != st.localId) {
+        if (!entry) {
+            uint64_t now = nowMs();
+            if (requestedFilesChannel_ != channelIdHex(channel.manifest.id) ||
+                now - requestedFilesAt_ > 5000) {
+                net_.requestChannelFiles(channelIdHex(channel.manifest.id));
+                requestedFilesChannel_ = channelIdHex(channel.manifest.id);
+                requestedFilesAt_ = now;
+            }
+        } else if (entry->size <= 12ull * 1024ull * 1024ull) {
+            auto pit = st.peers.find(owner);
+            int activeDownloads = 0;
+            for (const auto& t : st.transfers)
+                if (t.active && !t.outgoing) ++activeDownloads;
+            if (pit != st.peers.end() && peerOnline(pit->second) && activeDownloads < 2 &&
+                autoImageRequested_.insert(msg.id).second) {
+                net_.requestChannelFile(owner, channelIdHex(channel.manifest.id),
+                                        hexEncode(entry->id.data(), 32));
+                downloading = true;
+            }
+        }
+    }
+
+    ImGui::Indent(64.0f);
+    ImGui::BeginGroup();
+    if (image && !path.empty()) {
+        int w = 0, h = 0;
+        unsigned int tex = imageTexture(path, w, h);
+        if (tex) {
+            float maxW = 420.0f;
+            float maxH = 300.0f;
+            float scale = 1.0f;
+            if (w > maxW) scale = maxW / float(w);
+            if (float(h) * scale > maxH) scale = maxH / float(h);
+            ImGui::Image(ImTextureID(tex), ImVec2(float(w) * scale, float(h) * scale));
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", msg.fileName.c_str());
+        } else {
+            ImGui::TextDisabled("[Image: %s]", msg.fileName.c_str());
+        }
+    } else {
+        ImGui::TextColored(hexColor("#7dd3fc"), "%s", image ? "Image attachment" : "File attachment");
+        ImGui::TextWrapped("%s", msg.fileName.c_str());
+    }
+
+    std::string meta = msg.fileFolder.empty() ? msg.fileName : msg.fileFolder + "/" + msg.fileName;
+    if (entry) meta += "  " + humanBytes(entry->size);
+    ImGui::TextDisabled("%s", meta.c_str());
+
+    if (!path.empty()) {
+        std::string url = fileUrlForPath(path);
+        ImGui::TextLinkOpenURL("Open", url.c_str());
+    } else if (downloading) {
+        ImGui::TextDisabled("Downloading...");
+    } else if (ImGui::SmallButton(image ? "Load image" : "Download")) {
+        requestChatAttachment(st, channel, msg);
+    }
+    ImGui::EndGroup();
+    ImGui::Unindent(64.0f);
+}
+
+void App::drawAttachPopup(NetState& st, ChannelState& channel) {
+    ImGui::SetNextWindowSize(ImVec2(540.0f, 430.0f), ImGuiCond_Appearing);
+    if (!ImGui::BeginPopup("attach-popup")) return;
+
+    std::string cid = channelIdHex(channel.manifest.id);
+    ImGui::TextDisabled("Attach a file from this channel's share folder.");
+    ImGui::SetNextItemWidth(-1.0f);
+    ImGui::InputTextWithHint("##attachfilter", "Filter files...", attachFilter_,
+                             sizeof attachFilter_);
+    if (ImGui::Button("Attach any file from disk...")) {
+        attachBrowserChannel_ = cid;
+        attachBrowserError_.clear();
+        auto rootIt = st.channelShareRoots.find(cid);
+        if (rootIt != st.channelShareRoots.end() && !rootIt->second.empty()) {
+            std::snprintf(attachBrowserPath_, sizeof attachBrowserPath_, "%s",
+                          rootIt->second.c_str());
+        } else {
+            const char* home = getenv("HOME");
+            std::snprintf(attachBrowserPath_, sizeof attachBrowserPath_, "%s",
+                          home ? home : "/");
+        }
+        showAttachBrowser_ = true;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::Separator();
+    auto rootIt = st.channelShareRoots.find(cid);
+    if (rootIt == st.channelShareRoots.end()) {
+        ImGui::Spacing();
+        ImGui::TextWrapped("No share folder is set for this channel.");
+        if (ImGui::Button("Open channel settings")) {
+            showChannelManager_ = true;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+        return;
+    }
+
+    auto it = st.channelShareFiles.find(cid);
+    if (it == st.channelShareFiles.end() || it->second.empty()) {
+        ImGui::Spacing();
+        ImGui::TextWrapped("This channel share is empty. Add files to the folder below, then rescan.");
+        ImGui::TextDisabled("%s", rootIt->second.c_str());
+        if (ImGui::Button("Open channel settings")) {
+            showChannelManager_ = true;
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+        return;
+    }
+
+    std::vector<const FileEntry*> files;
+    files.reserve(it->second.size());
+    for (const auto& f : it->second)
+        if (containsCI(f.name + " " + f.folder, attachFilter_)) files.push_back(&f);
+    ImGui::TextDisabled("%zu matching files in this channel share.", files.size());
+    std::string rootUrl = fileUrlForPath(rootIt->second);
+    ImGui::TextLinkOpenURL("Open share folder", rootUrl.c_str());
+    ImGui::SameLine();
+    if (ImGui::SmallButton("Rescan")) net_.rescanChannelShare(cid);
+    ImGui::BeginChild("##attachlist", ImVec2(0.0f, 270.0f), true);
+    for (const FileEntry* f : files) {
+        ImGui::PushID(hexEncode(f->id.data(), 32).c_str());
+        std::string label = f->folder.empty() ? f->name : f->folder + "/" + f->name;
+        if (ImGui::Selectable(label.c_str())) {
+            pendingAttachChannel_ = cid;
+            pendingAttachFolder_ = f->folder;
+            pendingAttachName_ = f->name;
+            pendingAttachOwnerId_ = st.localId;
+            pendingAttachOwnerName_ = st.nickname;
+            hasPendingAttachment_ = true;
+            ImGui::CloseCurrentPopup();
+        }
+        if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("%s\n%s", label.c_str(), humanBytes(f->size).c_str());
+        ImGui::PopID();
+    }
+    if (files.empty()) ImGui::TextDisabled("No files match the filter.");
+    ImGui::EndChild();
+
+    if (ImGui::Button("Open channel settings")) {
+        showChannelManager_ = true;
+        ImGui::CloseCurrentPopup();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Cancel")) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+}
+
+bool App::attachLocalFile(NetState& st, ChannelState& channel, const std::string& path) {
+    std::error_code ec;
+    std::filesystem::path src(path);
+    if (!std::filesystem::is_regular_file(src, ec)) {
+        attachBrowserError_ = "Select an existing file";
+        return false;
+    }
+
+    std::string cid = channelIdHex(channel.manifest.id);
+    std::filesystem::path root;
+    bool createdRoot = false;
+    auto rootIt = st.channelShareRoots.find(cid);
+    if (rootIt != st.channelShareRoots.end() && !rootIt->second.empty()) {
+        root = rootIt->second;
+    } else {
+        std::filesystem::path base = !st.configDir.empty() ? std::filesystem::path(st.configDir)
+                                                          : std::filesystem::path(st.shareDir);
+        if (base.empty()) {
+            attachBrowserError_ = "No channel share folder is configured";
+            return false;
+        }
+        root = base / "attachments" / cid;
+        std::filesystem::create_directories(root, ec);
+        if (ec) {
+            attachBrowserError_ = "Cannot create attachment folder: " + ec.message();
+            return false;
+        }
+        net_.setChannelShare(cid, root.string());
+        createdRoot = true;
+    }
+
+    std::filesystem::path rel = std::filesystem::relative(src, root, ec);
+    bool inside = !ec && !rel.empty() && rel != "." &&
+                  rel.generic_string().rfind("..", 0) != 0;
+    if (inside) {
+        for (const auto& part : rel) {
+            std::string name = part.string();
+            if (!name.empty() && name[0] == '.') {
+                inside = false;
+                break;
+            }
+        }
+    }
+    std::filesystem::path attachPath;
+    std::string folder;
+
+    if (inside) {
+        attachPath = src;
+        std::filesystem::path parent = rel.parent_path();
+        folder = (parent.empty() || parent == ".") ? std::string() : parent.generic_string();
+    } else {
+        std::filesystem::path attachDir = root / "Attachments";
+        std::filesystem::create_directories(attachDir, ec);
+        if (ec) {
+            attachBrowserError_ = "Cannot create attachment folder: " + ec.message();
+            return false;
+        }
+        std::string name = src.filename().string();
+        if (name.empty()) {
+            attachBrowserError_ = "File has no name";
+            return false;
+        }
+        attachPath = uniqueDownloadPath(attachDir, name);
+        std::error_code linkEc;
+        std::filesystem::create_hard_link(src, attachPath, linkEc);
+        if (linkEc) {
+            linkEc.clear();
+            std::filesystem::copy_file(src, attachPath, std::filesystem::copy_options::none,
+                                       linkEc);
+        }
+        if (linkEc) {
+            std::error_code removeEc;
+            std::filesystem::remove(attachPath, removeEc);
+            attachBrowserError_ = "Could not add file to share: " + linkEc.message();
+            return false;
+        }
+        folder = "Attachments";
+    }
+
+    pendingAttachChannel_ = cid;
+    pendingAttachFolder_ = folder;
+    pendingAttachName_ = attachPath.filename().string();
+    pendingAttachOwnerId_ = st.localId;
+    pendingAttachOwnerName_ = st.nickname;
+    hasPendingAttachment_ = true;
+    if (createdRoot) {
+        appToast(st, "Created channel attachment folder");
+    } else {
+        appToast(st, "Attached " + pendingAttachName_);
+    }
+    net_.rescanChannelShare(cid);
+    showAttachBrowser_ = false;
+    attachBrowserError_.clear();
+    return true;
+}
+
+void App::drawAttachFileBrowser(NetState& st) {
+    if (!showAttachBrowser_) return;
+    ChannelState* channel = nullptr;
+    for (auto& ch : st.channels)
+        if (channelIdHex(ch.manifest.id) == attachBrowserChannel_) {
+            channel = &ch;
+            break;
+        }
+    if (!channel) {
+        showAttachBrowser_ = false;
+        return;
+    }
+
+    ImGui::SetNextWindowSize(ImVec2(760.0f, 560.0f), ImGuiCond_FirstUseEver);
+    ImGui::Begin("Attach a file from disk", &showAttachBrowser_,
+                 ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::SetNextItemWidth(-210.0f);
+    ImGui::InputText("##attachbrowserpath", attachBrowserPath_, sizeof attachBrowserPath_);
+    ImGui::SameLine();
+    if (ImGui::Button("Go")) {
+        std::error_code ec;
+        if (!std::filesystem::is_directory(attachBrowserPath_, ec))
+            attachBrowserError_ = "Not a directory";
+        else
+            attachBrowserError_.clear();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Home")) {
+        const char* home = getenv("HOME");
+        std::snprintf(attachBrowserPath_, sizeof attachBrowserPath_, "%s", home ? home : "/");
+        attachBrowserError_.clear();
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Up")) {
+        std::filesystem::path p(attachBrowserPath_);
+        auto parent = p.parent_path();
+        if (!parent.empty()) {
+            std::snprintf(attachBrowserPath_, sizeof attachBrowserPath_, "%s",
+                          parent.string().c_str());
+            attachBrowserError_.clear();
+        }
+    }
+
+    std::filesystem::path current(attachBrowserPath_);
+    std::error_code ec;
+    if (!std::filesystem::is_directory(current, ec)) {
+        ImGui::TextColored(hexColor("#f87171"), "Not a directory: %s", attachBrowserPath_);
+    } else {
+        ImGui::TextDisabled("%s", current.string().c_str());
+        std::vector<std::string> dirs;
+        std::vector<std::filesystem::path> files;
+        std::filesystem::directory_iterator it(
+            current, std::filesystem::directory_options::skip_permission_denied, ec);
+        std::filesystem::directory_iterator end;
+        for (; !ec && it != end; it.increment(ec)) {
+            std::error_code fec;
+            std::string name = it->path().filename().string();
+            if (name.empty()) continue;
+            if (it->is_directory(fec) && !fec) {
+                dirs.push_back(name);
+            } else if (it->is_regular_file(fec) && !fec) {
+                files.push_back(it->path());
+            }
+        }
+        std::sort(dirs.begin(), dirs.end());
+        std::sort(files.begin(), files.end());
+        ImGui::BeginChild("##attachbrowserlist", ImVec2(0, -34), true);
+        for (auto& name : dirs) {
+            std::string label = name + "/";
+            if (ImGui::Selectable(label.c_str())) {
+                std::filesystem::path next = current / name;
+                std::snprintf(attachBrowserPath_, sizeof attachBrowserPath_, "%s",
+                              next.string().c_str());
+                attachBrowserError_.clear();
+            }
+        }
+        for (auto& file : files) {
+            std::error_code sec;
+            uint64_t size = uint64_t(std::filesystem::file_size(file, sec));
+            if (sec) size = 0;
+            ImGui::PushID(file.string().c_str());
+            std::string label = file.filename().string() + "  (" + humanBytes(size) + ")";
+            if (ImGui::Selectable(label.c_str())) {
+                attachLocalFile(st, *channel, file.string());
+                ImGui::PopID();
+                break;
+            }
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("%s\n%s", file.string().c_str(), humanBytes(size).c_str());
+            ImGui::PopID();
+        }
+        if (dirs.empty() && files.empty()) ImGui::TextDisabled("No files or folders here.");
+        ImGui::EndChild();
+    }
+
+    if (!attachBrowserError_.empty())
+        ImGui::TextColored(hexColor("#f87171"), "%s", attachBrowserError_.c_str());
+    if (ImGui::Button("Cancel")) showAttachBrowser_ = false;
+    ImGui::End();
+}
 
 ChannelState* App::selectedChannel(NetState& st) {
     for (auto& ch : st.channels)
@@ -223,6 +799,7 @@ void App::draw() {
     drawChannelManagerDialog(st);
     drawImportInviteDialog(st);
     drawShareBrowserDialog(st);
+    drawAttachFileBrowser(st);
     drawDeleteAccountDialog();
     if (showMetrics_) drawMetrics(st);
     if (editingNick_) drawNickBar(st);
@@ -620,12 +1197,12 @@ void App::drawCenterPanel(NetState& st) {
     }
 
     if (ImGui::BeginTabBar("CenterTabs")) {
-        if (ImGui::BeginTabItem("Live Channel Chat")) {
+        if (ImGui::BeginTabItem("Live Channel Chat##channel_chat")) {
             drawChat(st, *channel);
             ImGui::EndTabItem();
         }
-        char searchLabel[128];
-        std::snprintf(searchLabel, sizeof searchLabel, "Search Files in #%s (%zu)",
+        char searchLabel[160];
+        std::snprintf(searchLabel, sizeof searchLabel, "Search Files in #%s (%zu)##channel_files",
                       truncate(channel->manifest.name, 28).c_str(), totalFiles);
         if (ImGui::BeginTabItem(searchLabel)) {
             drawSearch(st, *channel);
@@ -658,6 +1235,7 @@ void App::drawDirectChat(NetState& st, const std::string& peerId) {
         ImGui::TextDisabled("No direct messages yet.");
     } else {
         for (auto& m : mit->second) {
+            ImGui::PushID(m.id.c_str());
             std::string ts;
             {
                 time_t t = time_t(m.ts / 1000);
@@ -679,6 +1257,8 @@ void App::drawDirectChat(NetState& st, const std::string& peerId) {
             ImGui::PushTextWrapPos(0.0f);
             ImGui::TextWrapped("%s", m.text.c_str());
             ImGui::PopTextWrapPos();
+            drawMessageLinks(m.text);
+            ImGui::PopID();
         }
         if (ImGui::GetScrollMaxY() <= 0.0f ||
             ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 12.0f)
@@ -704,7 +1284,12 @@ void App::drawDirectChat(NetState& st, const std::string& peerId) {
 }
 
 void App::drawChat(NetState& st, ChannelState& channel) {
+    std::string cid = channelIdHex(channel.manifest.id);
+    if (hasPendingAttachment_ && pendingAttachChannel_ != cid) clearPendingAttachment();
+    bool pendingHere = hasPendingAttachment_ && pendingAttachChannel_ == cid;
+
     float footer = ImGui::GetFrameHeightWithSpacing() + 6.0f;
+    if (pendingHere) footer += ImGui::GetTextLineHeightWithSpacing() + 2.0f;
     ImGui::BeginChild("##chatscroll", ImVec2(0, -footer), false,
                       ImGuiWindowFlags_HorizontalScrollbar);
 
@@ -712,65 +1297,76 @@ void App::drawChat(NetState& st, ChannelState& channel) {
     bool stick = maxY <= 0.0f || ImGui::GetScrollY() >= maxY - 12.0f;
 
     for (auto& m : channel.messages) {
+        ImGui::PushID(m.id.c_str());
         std::string ts = timeOf(m.ts);
         if (m.system) {
             ImGui::TextDisabled("[%s] * %s", ts.c_str(), m.text.c_str());
+            ImGui::PopID();
             continue;
         }
         ImGui::TextDisabled("[%s]", ts.c_str());
         ImGui::SameLine();
         ImGui::TextColored(hexColor(m.color), "<@%s>", m.senderName.c_str());
-        ImGui::SameLine();
-        ImGui::PushTextWrapPos(0.0f);
-        ImGui::TextWrapped("%s", m.text.c_str());
-        ImGui::PopTextWrapPos();
-
-        if (!m.fileName.empty()) {
-            ImGui::Indent(64.0f);
-            std::string chip = "[Get: " + m.fileName + "]";
-            if (ImGui::SmallButton(chip.c_str())) {
-                std::string owner = m.fileOwnerId.empty() ? m.senderId : m.fileOwnerId;
-                auto pit = st.peers.find(owner);
-                std::string cid = channelIdHex(channel.manifest.id);
-                if (pit != st.peers.end()) {
-                    auto cit = pit->second.channelFiles.find(cid);
-                    if (cit != pit->second.channelFiles.end()) {
-                        for (auto& f : cit->second.files) {
-                            if (f.name == m.fileName && f.folder == m.fileFolder) {
-                                net_.requestChannelFile(owner, cid, hexEncode(f.id.data(), 32));
-                                break;
-                            }
-                        }
-                    }
-                } else {
-                    appToast(st, "File owner is not currently known");
-                }
-            }
-            ImGui::Unindent(64.0f);
+        if (!m.text.empty()) {
+            ImGui::SameLine();
+            ImGui::PushTextWrapPos(0.0f);
+            ImGui::TextWrapped("%s", m.text.c_str());
+            ImGui::PopTextWrapPos();
         }
+        drawMessageLinks(m.text);
+        drawChatAttachment(st, channel, m);
+        ImGui::PopID();
     }
 
     if (stick) ImGui::SetScrollHereY(1.0f);
     ImGui::EndChild();
 
     ImGui::Separator();
+    if (pendingHere) {
+        std::string label = pendingAttachFolder_.empty()
+                                ? pendingAttachName_
+                                : pendingAttachFolder_ + "/" + pendingAttachName_;
+        ImGui::TextDisabled("Attached: %s", label.c_str());
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Remove")) {
+            clearPendingAttachment();
+            pendingHere = false;
+        }
+    }
     if (refocusChat_) {
         ImGui::SetKeyboardFocusHere();
         refocusChat_ = false;
     }
-    ImGui::SetNextItemWidth(-84.0f);
+    ImGui::SetNextItemWidth(-172.0f);
     const char* hint = channel.hostedActive
-                           ? "Message hosted room (Enter to broadcast)..."
-                           : "Message channel (Enter to broadcast P2P)...";
+                           ? (pendingHere ? "Message hosted room (optional)..."
+                                          : "Message hosted room (Enter to broadcast)...")
+                           : (pendingHere ? "Message channel (optional)..."
+                                          : "Message channel (Enter to broadcast P2P)...");
     bool submit = ImGui::InputTextWithHint("##chatinput", hint, chatBuf_, sizeof chatBuf_,
                                            ImGuiInputTextFlags_EnterReturnsTrue);
     ImGui::SameLine();
+    if (ImGui::Button("Attach")) {
+        attachFilter_[0] = 0;
+        ImGui::OpenPopup("attach-popup");
+    }
+    ImGui::SameLine();
     submit = ImGui::Button("Send") || submit;
-    if (submit && chatBuf_[0] != '\0') {
-        net_.sendChannelChat(channelIdHex(channel.manifest.id), chatBuf_);
+
+    if (submit && (chatBuf_[0] != '\0' || pendingHere)) {
+        std::string folder, name, owner, ownerName;
+        if (pendingHere) {
+            folder = pendingAttachFolder_;
+            name = pendingAttachName_;
+            owner = pendingAttachOwnerId_;
+            ownerName = pendingAttachOwnerName_;
+        }
+        net_.sendChannelChat(cid, chatBuf_, folder, name, owner, ownerName);
         chatBuf_[0] = '\0';
+        if (pendingHere) clearPendingAttachment();
         refocusChat_ = true;
     }
+    drawAttachPopup(st, channel);
 }
 
 void App::drawSearch(NetState& st, ChannelState& channel) {
@@ -798,12 +1394,13 @@ void App::drawSearch(NetState& st, ChannelState& channel) {
                                       ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_RowBg |
                                       ImGuiTableFlags_ScrollY |
                                       ImGuiTableFlags_SizingStretchProp;
-        if (ImGui::BeginTable("##meshsearchtable", 4, flags,
+        if (ImGui::BeginTable("##meshsearchtable", 5, flags,
                               ImVec2(0.0f, ImGui::GetContentRegionAvail().y))) {
             ImGui::TableSetupColumn("File Name", ImGuiTableColumnFlags_WidthStretch, 3.0f);
             ImGui::TableSetupColumn("Peer", ImGuiTableColumnFlags_WidthFixed, 150.0f);
             ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, 80.0f);
             ImGui::TableSetupColumn("Get", ImGuiTableColumnFlags_WidthFixed, 56.0f);
+            ImGui::TableSetupColumn("Folder", ImGuiTableColumnFlags_WidthFixed, 64.0f);
             ImGui::TableSetupScrollFreeze(0, 1);
             ImGui::TableHeadersRow();
             int shown = 0;
@@ -826,6 +1423,12 @@ void App::drawSearch(NetState& st, ChannelState& channel) {
                 ImGui::TableSetColumnIndex(3);
                 if (ImGui::SmallButton("Get"))
                     net_.requestChannelFile(hit.peerId, cid, hexEncode(f.id.data(), 32));
+                ImGui::TableSetColumnIndex(4);
+                if (ImGui::SmallButton("Folder")) {
+                    net_.requestChannelFolder(hit.peerId, cid, f.folder);
+                }
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Download every file in this folder");
                 ImGui::PopID();
                 ++shown;
             }
@@ -899,12 +1502,13 @@ void App::drawSearch(NetState& st, ChannelState& channel) {
     const ImGuiTableFlags flags = ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_BordersInnerV |
                                   ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY |
                                   ImGuiTableFlags_SizingStretchProp;
-    if (ImGui::BeginTable("##searchtable", 4, flags,
+    if (ImGui::BeginTable("##searchtable", 5, flags,
                           ImVec2(0.0f, ImGui::GetContentRegionAvail().y))) {
         ImGui::TableSetupColumn("File Name", ImGuiTableColumnFlags_WidthStretch, 3.0f);
         ImGui::TableSetupColumn("Peer", ImGuiTableColumnFlags_WidthFixed, 180.0f);
         ImGui::TableSetupColumn("Size", ImGuiTableColumnFlags_WidthFixed, 80.0f);
         ImGui::TableSetupColumn("Get", ImGuiTableColumnFlags_WidthFixed, 56.0f);
+        ImGui::TableSetupColumn("Folder", ImGuiTableColumnFlags_WidthFixed, 64.0f);
         ImGui::TableSetupScrollFreeze(0, 1);
         ImGui::TableHeadersRow();
 
@@ -931,6 +1535,11 @@ void App::drawSearch(NetState& st, ChannelState& channel) {
                 ImGui::TableSetColumnIndex(3);
                 if (ImGui::SmallButton("Get"))
                     net_.requestChannelFile(hit.peerId, cid, hexEncode(f.id.data(), 32));
+                ImGui::TableSetColumnIndex(4);
+                if (ImGui::SmallButton("Folder"))
+                    net_.requestChannelFolder(hit.peerId, cid, f.folder);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("Download every file in this folder");
                 ImGui::PopID();
             }
         }
@@ -994,6 +1603,11 @@ void App::drawPeerBrowser(NetState& st) {
     ImGui::TextDisabled("%zu files • %s • shared in #%s",
                         channelEntries ? channelEntries->size() : 0,
                         humanBytes(total).c_str(), selected->manifest.name.c_str());
+    if (channelEntries && !channelEntries->empty()) {
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Download all files"))
+            net_.requestChannelFolder(peer.id, chId, "");
+    }
     ImGui::SetNextItemWidth(-1.0f);
     ImGui::InputTextWithHint("##peerfilter", "Filter peer folder...", peerFilter_,
                              sizeof peerFilter_);
@@ -1036,6 +1650,10 @@ void App::drawPeerBrowser(NetState& st) {
                                     ImGuiTreeNodeFlags_Framed;
         bool open = ImGui::TreeNodeEx("##folder", tflags, "%s (%zu)", folder.c_str(),
                                       entries.size());
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Download folder")) {
+            net_.requestChannelFolder(peer.id, chId, folder == "(root)" ? "" : folder);
+        }
         if (open) {
             const ImGuiTableFlags tableFlags = ImGuiTableFlags_RowBg |
                                                ImGuiTableFlags_BordersInnerH |
@@ -1083,17 +1701,24 @@ void App::drawTransfers(NetState& st) {
     }
     ImGui::SameLine();
     ImGui::TextDisabled("| %d active (%d up, %d down)", active, activeUp, activeDown);
-    ImGui::SameLine(ImGui::GetWindowWidth() - 110.0f);
+    if (st.queuedDownloads > 0) {
+        ImGui::SameLine();
+        ImGui::TextDisabled("| %zu queued", st.queuedDownloads);
+    }
+    ImGui::SameLine(ImGui::GetWindowWidth() - 235.0f);
+    if (ImGui::SmallButton("Resume failed")) net_.resumeFailedDownloads();
+    ImGui::SameLine();
     if (ImGui::SmallButton("Clear Done")) net_.clearCompletedTransfers();
 
     const ImGuiTableFlags flags = ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_BordersInnerV |
                                   ImGuiTableFlags_RowBg | ImGuiTableFlags_SizingStretchProp;
-    if (ImGui::BeginTable("##transfers", 5, flags)) {
+    if (ImGui::BeginTable("##transfers", 6, flags)) {
         ImGui::TableSetupColumn("File", ImGuiTableColumnFlags_WidthStretch, 2.4f);
-        ImGui::TableSetupColumn("Peer", ImGuiTableColumnFlags_WidthFixed, 180.0f);
-        ImGui::TableSetupColumn("Route", ImGuiTableColumnFlags_WidthFixed, 130.0f);
-        ImGui::TableSetupColumn("Speed", ImGuiTableColumnFlags_WidthFixed, 110.0f);
-        ImGui::TableSetupColumn("Progress", ImGuiTableColumnFlags_WidthFixed, 220.0f);
+        ImGui::TableSetupColumn("Peer", ImGuiTableColumnFlags_WidthFixed, 160.0f);
+        ImGui::TableSetupColumn("Route", ImGuiTableColumnFlags_WidthFixed, 120.0f);
+        ImGui::TableSetupColumn("Speed", ImGuiTableColumnFlags_WidthFixed, 105.0f);
+        ImGui::TableSetupColumn("Progress", ImGuiTableColumnFlags_WidthFixed, 200.0f);
+        ImGui::TableSetupColumn("Action", ImGuiTableColumnFlags_WidthFixed, 70.0f);
         ImGui::TableHeadersRow();
 
         if (st.transfers.empty()) {
@@ -1140,6 +1765,11 @@ void App::drawTransfers(NetState& st) {
             ImGui::PushStyleColor(ImGuiCol_PlotHistogram, pc);
             ImGui::ProgressBar(frac, ImVec2(-1.0f, 0.0f), overlay);
             ImGui::PopStyleColor();
+            ImGui::TableSetColumnIndex(5);
+            if (t.failed && !t.outgoing) {
+                const char* label = t.received > 0 ? "Resume" : "Retry";
+                if (ImGui::SmallButton(label)) net_.resumeTransfer(t.id);
+            }
             ImGui::PopID();
         }
         ImGui::EndTable();

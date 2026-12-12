@@ -207,6 +207,7 @@ bool NetworkClient::start(const ClientConfig& cfg, const Identity& identity, std
     state_.nickname = cfg.nickname;
     state_.shareDir = cfg.shareDir;
     state_.downloadDir = cfg.downloadDir;
+    state_.configDir = cfg.configDir;
     state_.bootstrapHost = cfg.bootstrapHost;
     state_.bootstrapPort = cfg.bootstrapPort;
     state_.forceRelay = cfg.forceRelay;
@@ -271,6 +272,9 @@ void NetworkClient::stop() {
     if (thread_.joinable()) thread_.join();
     for (auto& [id, room] : hostedRooms_) if (room) room->stop();
     hostedRooms_.clear();
+    downloadQueue_.clear();
+    downloads_.clear();
+    uploads_.clear();
     if (tlsCtx_) {
         SSL_CTX_free(tlsCtx_);
         tlsCtx_ = nullptr;
@@ -436,6 +440,36 @@ void NetworkClient::requestChannelFile(const std::string& peerId,
     c.a = peerId;
     c.b = channelIdHex;
     c.c = fileIdHex;
+    commands_.push_back(std::move(c));
+    wakeSignal(wakePipe_[1]);
+}
+
+void NetworkClient::requestChannelFolder(const std::string& peerId,
+                                         const std::string& channelIdHex,
+                                         const std::string& folder) {
+    std::lock_guard<std::mutex> lk(cmdMu_);
+    Command c;
+    c.type = Command::RequestChannelFolder;
+    c.a = peerId;
+    c.b = channelIdHex;
+    c.c = folder;
+    commands_.push_back(std::move(c));
+    wakeSignal(wakePipe_[1]);
+}
+
+void NetworkClient::resumeTransfer(uint64_t transferId) {
+    std::lock_guard<std::mutex> lk(cmdMu_);
+    Command c;
+    c.type = Command::ResumeTransfer;
+    c.a = std::to_string(transferId);
+    commands_.push_back(std::move(c));
+    wakeSignal(wakePipe_[1]);
+}
+
+void NetworkClient::resumeFailedDownloads() {
+    std::lock_guard<std::mutex> lk(cmdMu_);
+    Command c;
+    c.type = Command::ResumeFailed;
     commands_.push_back(std::move(c));
     wakeSignal(wakePipe_[1]);
 }
@@ -675,6 +709,141 @@ void NetworkClient::run() {
     channels_.clear();
 }
 
+void NetworkClient::beginDownload(const std::string& peerId, const std::string& channelId,
+                                  const FileEntry& entry, uint64_t resumeUiId, bool announce) {
+    bool peerUsable = false;
+    {
+        std::lock_guard<std::mutex> lk(stateMu_);
+        auto pit = state_.peers.find(peerId);
+        peerUsable = pit != state_.peers.end() &&
+                     (pit->second.online || pit->second.route != RouteKind::Offline);
+    }
+    if (!peerUsable) {
+        if (announce) pushToast("Peer is offline; try again when it reconnects");
+        return;
+    }
+
+    ensureDirectory(cfg_.downloadDir);
+    uint64_t wireId = nextTransferId_++;
+    uint64_t uiId = wireId;
+    std::string path;
+    uint64_t offset = 0;
+    std::string safeName = sanitizeFilename(entry.name);
+
+    {
+        std::lock_guard<std::mutex> lk(stateMu_);
+        NetTransfer* old = nullptr;
+        if (resumeUiId != 0) {
+            for (auto& t : state_.transfers) {
+                if (t.id == resumeUiId && !t.active && t.failed && !t.outgoing &&
+                    t.peerId == peerId && t.channelId == channelId &&
+                    std::memcmp(t.fileId.data(), entry.id.data(), 32) == 0) {
+                    old = &t;
+                    break;
+                }
+            }
+        }
+        if (old) {
+            uiId = old->id;
+            path = old->path;
+            std::error_code ec;
+            uint64_t existing = 0;
+            if (!path.empty() && fs::is_regular_file(path, ec))
+                existing = uint64_t(fs::file_size(path, ec));
+            if (ec) existing = 0;
+            if (path.empty()) path = uniqueDownloadPath(cfg_.downloadDir, safeName);
+            if (existing > entry.size) {
+                std::error_code rec;
+                fs::remove(path, rec);
+                existing = 0;
+                path = uniqueDownloadPath(cfg_.downloadDir, safeName);
+            }
+            offset = existing;
+            old->wireId = wireId;
+            old->channelId = channelId;
+            old->fileId = entry.id;
+            old->fileName = entry.name;
+            old->folder = entry.folder;
+            old->path = path;
+            old->size = entry.size;
+            old->received = offset;
+            old->active = true;
+            old->completed = false;
+            old->failed = false;
+            old->speed = 0;
+            old->error.clear();
+            old->startedMs = nowMs();
+            old->lastUpdateMs = old->startedMs;
+            old->lastBytes = offset;
+            auto pit = state_.peers.find(peerId);
+            old->route = pit != state_.peers.end() ? routeLabel(pit->second.route) : "Pending";
+        } else {
+            path = uniqueDownloadPath(cfg_.downloadDir, safeName);
+            NetTransfer t;
+            t.id = uiId;
+            t.wireId = wireId;
+            t.fileName = entry.name;
+            t.folder = entry.folder;
+            t.peerId = peerId;
+            auto pit = state_.peers.find(peerId);
+            t.peerName = pit != state_.peers.end() ? pit->second.nickname : shortId(peerId);
+            t.path = path;
+            t.channelId = channelId;
+            t.fileId = entry.id;
+            t.size = entry.size;
+            t.received = 0;
+            t.active = true;
+            t.startedMs = nowMs();
+            t.lastUpdateMs = t.startedMs;
+            t.route = pit != state_.peers.end() ? routeLabel(pit->second.route) : "Pending";
+            state_.transfers.insert(state_.transfers.begin(), t);
+        }
+    }
+
+    Download d;
+    d.peerId = peerId;
+    d.transferId = uiId;
+    d.path = path;
+    d.fileId = entry.id;
+    d.size = entry.size;
+    d.received = offset;
+    d.resumeOffset = offset;
+    downloads_[wireId] = d;
+
+    onDemandPeers_.insert(peerId);
+    wanted_.insert(peerId);
+
+    Writer w = message(channelId.empty() ? Msg::FileRequest : Msg::ChannelFileRequest);
+    w.u64(wireId);
+    if (!channelId.empty()) writeKey32(w, channelKeyFromHex(channelId));
+    writeKey32(w, entry.id);
+    w.u64(offset);
+    sendToPeer(peerId, w.take());
+
+    if (announce) {
+        pushToast((offset > 0 ? "Resuming \"" : "Queued \"") + entry.name + "\" from @" +
+                  shortId(peerId, 4, 4));
+    }
+}
+
+void NetworkClient::processDownloadQueue() {
+    while (downloads_.size() < 3 && !downloadQueue_.empty()) {
+        QueuedDownload q = downloadQueue_.front();
+        bool online = false;
+        {
+            std::lock_guard<std::mutex> lk(stateMu_);
+            auto pit = state_.peers.find(q.peerId);
+            online = pit != state_.peers.end() &&
+                     (pit->second.online || pit->second.route != RouteKind::Offline);
+        }
+        if (!online) break;
+        downloadQueue_.pop_front();
+        beginDownload(q.peerId, q.channelId, q.entry, 0, false);
+    }
+    std::lock_guard<std::mutex> lk(stateMu_);
+    state_.queuedDownloads = downloadQueue_.size();
+}
+
 void NetworkClient::drainCommands() {
     std::deque<Command> local;
     {
@@ -771,44 +940,7 @@ void NetworkClient::drainCommands() {
                 pushToast("File is no longer in that peer's index");
                 break;
             }
-            ensureDirectory(cfg_.downloadDir);
-            uint64_t id = nextTransferId_++;
-            std::string safeName = sanitizeFilename(entry.name);
-            std::string path = uniqueDownloadPath(cfg_.downloadDir, safeName);
-            Download d;
-            d.peerId = peerId;
-            d.transferId = id;
-            d.path = path;
-            d.fileId = entry.id;
-            d.size = entry.size;
-            downloads_[id] = d;
-            {
-                std::lock_guard<std::mutex> lk(stateMu_);
-                NetTransfer t;
-                t.id = id;
-                t.wireId = id;
-                t.fileName = entry.name;
-                t.folder = entry.folder;
-                t.peerId = peerId;
-                auto pit = state_.peers.find(peerId);
-                t.peerName = pit != state_.peers.end() ? pit->second.nickname : shortId(peerId);
-                t.path = path;
-                t.size = entry.size;
-                t.active = true;
-                t.startedMs = nowMs();
-                t.lastUpdateMs = t.startedMs;
-                t.route = pit != state_.peers.end() ? routeLabel(pit->second.route) : "Pending";
-                state_.transfers.insert(state_.transfers.begin(), t);
-            }
-            onDemandPeers_.insert(peerId);
-            wanted_.insert(peerId);
-            Writer w = message(Msg::FileRequest);
-            w.u64(id);
-            writeKey32(w, entry.id);
-            sendToPeer(peerId, w.take());
-            pushToast("Queued \"" + entry.name + "\" from @" +
-                      shortId(peerId, 4, 4));
-            wanted_.insert(peerId);
+            beginDownload(peerId, "", entry);
             break;
         }
         case Command::RequestChannelFile: {
@@ -837,44 +969,154 @@ void NetworkClient::drainCommands() {
                 pushToast("File is no longer shared in that channel");
                 break;
             }
-            ensureDirectory(cfg_.downloadDir);
-            uint64_t id = nextTransferId_++;
-            std::string safeName = sanitizeFilename(entry.name);
-            std::string path = uniqueDownloadPath(cfg_.downloadDir, safeName);
-            Download d;
-            d.peerId = peerId;
-            d.transferId = id;
-            d.path = path;
-            d.fileId = entry.id;
-            d.size = entry.size;
-            downloads_[id] = d;
+            beginDownload(peerId, channelId, entry);
+            break;
+        }
+        case Command::RequestChannelFolder: {
+            const std::string peerId = cmd.a;
+            const std::string channelId = cmd.b;
+            const std::string folder = cmd.c;
+            std::vector<FileEntry> entries;
+            std::unordered_set<std::string> busy;
             {
                 std::lock_guard<std::mutex> lk(stateMu_);
-                NetTransfer t;
-                t.id = id;
-                t.wireId = id;
-                t.fileName = entry.name;
-                t.folder = entry.folder;
-                t.peerId = peerId;
+                for (auto& t : state_.transfers) {
+                    if (t.active && !t.outgoing && t.peerId == peerId &&
+                        t.channelId == channelId)
+                        busy.insert(hexEncode(t.fileId.data(), 32));
+                }
+                for (auto& q : downloadQueue_) {
+                    if (q.peerId == peerId && q.channelId == channelId)
+                        busy.insert(hexEncode(q.entry.id.data(), 32));
+                }
                 auto pit = state_.peers.find(peerId);
-                t.peerName = pit != state_.peers.end() ? pit->second.nickname : shortId(peerId);
-                t.path = path;
-                t.size = entry.size;
-                t.active = true;
-                t.startedMs = nowMs();
-                t.lastUpdateMs = t.startedMs;
-                t.route = pit != state_.peers.end() ? routeLabel(pit->second.route) : "Pending";
-                state_.transfers.insert(state_.transfers.begin(), t);
+                if (pit != state_.peers.end()) {
+                    auto cit = pit->second.channelFiles.find(channelId);
+                    if (cit != pit->second.channelFiles.end()) {
+                        for (auto& f : cit->second.files) {
+                            bool match = folder.empty() || f.folder == folder ||
+                                         f.folder.rfind(folder + "/", 0) == 0;
+                            if (!match) continue;
+                            if (busy.count(hexEncode(f.id.data(), 32))) continue;
+                            entries.push_back(f);
+                        }
+                    }
+                }
             }
-            onDemandPeers_.insert(peerId);
-            wanted_.insert(peerId);
-            Writer w = message(Msg::ChannelFileRequest);
-            w.u64(id);
-            writeKey32(w, channelKeyFromHex(channelId));
-            writeKey32(w, entry.id);
-            sendToPeer(peerId, w.take());
-            pushToast("Queued \"" + entry.name + "\" from @" + shortId(peerId, 4, 4));
-            wanted_.insert(peerId);
+            if (entries.empty()) {
+                pushToast("No files to download in that folder");
+                break;
+            }
+            for (auto& e : entries) downloadQueue_.push_back({peerId, channelId, e});
+            {
+                std::lock_guard<std::mutex> lk(stateMu_);
+                state_.queuedDownloads = downloadQueue_.size();
+            }
+            pushToast("Queued " + std::to_string(entries.size()) + " files from folder");
+            processDownloadQueue();
+            break;
+        }
+        case Command::ResumeTransfer: {
+            uint64_t id = 0;
+            try { id = std::stoull(cmd.a); } catch (...) { break; }
+            std::string peerId, channelId, fileId;
+            Key32 wantedFileId{};
+            bool found = false;
+            {
+                std::lock_guard<std::mutex> lk(stateMu_);
+                for (auto& t : state_.transfers) {
+                    if (t.id != id || !t.failed || t.outgoing) continue;
+                    peerId = t.peerId;
+                    channelId = t.channelId;
+                    wantedFileId = t.fileId;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) break;
+            FileEntry entry;
+            bool haveEntry = false;
+            {
+                std::lock_guard<std::mutex> lk(stateMu_);
+                auto pit = state_.peers.find(peerId);
+                if (pit != state_.peers.end()) {
+                    if (channelId.empty()) {
+                        for (auto& f : pit->second.files)
+                            if (std::memcmp(f.id.data(), wantedFileId.data(), 32) == 0) {
+                                entry = f;
+                                haveEntry = true;
+                                break;
+                            }
+                    } else {
+                        auto cit = pit->second.channelFiles.find(channelId);
+                        if (cit != pit->second.channelFiles.end()) {
+                            for (auto& f : cit->second.files)
+                                if (std::memcmp(f.id.data(), wantedFileId.data(), 32) == 0) {
+                                    entry = f;
+                                    haveEntry = true;
+                                    break;
+                                }
+                        }
+                    }
+                }
+            }
+            if (!haveEntry) {
+                pushToast("File is no longer available from that peer");
+                break;
+            }
+            beginDownload(peerId, channelId, entry, id);
+            break;
+        }
+        case Command::ResumeFailed: {
+            std::vector<uint64_t> ids;
+            {
+                std::lock_guard<std::mutex> lk(stateMu_);
+                for (auto& t : state_.transfers)
+                    if (t.failed && !t.outgoing) ids.push_back(t.id);
+            }
+            int started = 0;
+            for (uint64_t id : ids) {
+                if (int(downloads_.size()) >= 3) break;
+                std::string peerId, channelId;
+                Key32 fileId{};
+                {
+                    std::lock_guard<std::mutex> lk(stateMu_);
+                    for (auto& t : state_.transfers)
+                        if (t.id == id) {
+                            peerId = t.peerId;
+                            channelId = t.channelId;
+                            fileId = t.fileId;
+                            break;
+                        }
+                }
+                if (peerId.empty()) continue;
+                FileEntry entry;
+                bool haveEntry = false;
+                {
+                    std::lock_guard<std::mutex> lk(stateMu_);
+                    auto pit = state_.peers.find(peerId);
+                    if (pit != state_.peers.end()) {
+                        if (channelId.empty()) {
+                            for (auto& f : pit->second.files)
+                                if (std::memcmp(f.id.data(), fileId.data(), 32) == 0) {
+                                    entry = f; haveEntry = true; break;
+                                }
+                        } else {
+                            auto cit = pit->second.channelFiles.find(channelId);
+                            if (cit != pit->second.channelFiles.end())
+                                for (auto& f : cit->second.files)
+                                    if (std::memcmp(f.id.data(), fileId.data(), 32) == 0) {
+                                        entry = f; haveEntry = true; break;
+                                    }
+                        }
+                    }
+                }
+                if (haveEntry) {
+                    beginDownload(peerId, channelId, entry, id);
+                    ++started;
+                }
+            }
+            if (started == 0) pushToast("No failed downloads can be resumed right now");
             break;
         }
         case Command::RequestChannelFiles: {
@@ -1254,6 +1496,7 @@ void NetworkClient::tick(uint64_t now) {
     }
 
     pumpUploads(now);
+    processDownloadQueue();
     flushPeerQueues();
     pumpPings(now);
     drainHostedEvents();
@@ -3270,6 +3513,9 @@ void NetworkClient::updateSharedTotals() {
     std::lock_guard<std::mutex> lk(stateMu_);
     state_.sharedCount = count;
     state_.sharedBytes = bytes;
+    state_.channelShareFiles.clear();
+    for (const auto& [id, share] : channelShares_)
+        state_.channelShareFiles[id] = share.index.files;
 }
 
 void NetworkClient::sendFileIndex(const std::string& peerId) {
@@ -3374,6 +3620,7 @@ void NetworkClient::sendChannelFileIndex(const std::string& peerId,
 void NetworkClient::handleFileRequest(Channel& ch, Reader& r) {
     uint64_t wireId = r.u64();
     Key32 fileId = readKey32(r);
+    uint64_t offset = r.remaining() >= 8 ? r.u64() : 0;
     if (!r.ok()) return;
     std::string idHex = idHexOf(fileId);
     const FileEntry* entry = shared_.find(idHex);
@@ -3384,11 +3631,12 @@ void NetworkClient::handleFileRequest(Channel& ch, Reader& r) {
         sendOnChannel(ch, w.take());
         return;
     }
-    beginUpload(ch, wireId, *entry, shared_.pathOf(*entry).string());
+    beginUpload(ch, wireId, *entry, shared_.pathOf(*entry).string(), offset);
 }
 
 void NetworkClient::beginUpload(Channel& ch, uint64_t wireId, const FileEntry& entry,
-                                const std::string& path) {
+                                const std::string& path, uint64_t offset) {
+    if (offset > entry.size) offset = 0;
     Upload up;
     up.peerId = ch.peerId;
     up.channelId = ch.id;
@@ -3396,8 +3644,23 @@ void NetworkClient::beginUpload(Channel& ch, uint64_t wireId, const FileEntry& e
     up.uiId = nextTransferId_++;
     up.path = path;
     up.size = entry.size;
+    up.offset = offset;
     up.hashing = true;
     crypto_generichash_init(&up.hash, nullptr, 0, crypto_generichash_BYTES);
+    for (uint64_t pos = 0; pos < offset;) {
+        size_t want = size_t(std::min<uint64_t>(uint64_t(kChunkSize), offset - pos));
+        std::vector<uint8_t> data;
+        std::string err;
+        if (!readFileChunk(path, pos, want, data, err) || data.empty()) {
+            Writer w = message(Msg::FileError);
+            w.u64(wireId);
+            w.str(err.empty() ? "cannot read file for resume" : err);
+            sendOnChannel(ch, w.take());
+            return;
+        }
+        crypto_generichash_update(&up.hash, data.data(), data.size());
+        pos += data.size();
+    }
     uploads_[{ch.peerId, wireId}] = up;
 
     {
@@ -3411,6 +3674,7 @@ void NetworkClient::beginUpload(Channel& ch, uint64_t wireId, const FileEntry& e
         auto pit = state_.peers.find(ch.peerId);
         t.peerName = pit != state_.peers.end() ? pit->second.nickname : shortId(ch.peerId);
         t.size = entry.size;
+        t.received = offset;
         t.outgoing = true;
         t.active = true;
         t.startedMs = nowMs();
@@ -3450,6 +3714,7 @@ void NetworkClient::handleChannelFileRequest(Channel& ch, Reader& r) {
         sendOnChannel(ch, w.take());
         return;
     }
+    uint64_t offset = r.remaining() >= 8 ? r.u64() : 0;
     const FileEntry* entry = sit->second.index.find(fileIdHex);
     if (!entry) {
         Writer w = message(Msg::FileError);
@@ -3458,7 +3723,7 @@ void NetworkClient::handleChannelFileRequest(Channel& ch, Reader& r) {
         sendOnChannel(ch, w.take());
         return;
     }
-    beginUpload(ch, wireId, *entry, sit->second.index.pathOf(*entry).string());
+    beginUpload(ch, wireId, *entry, sit->second.index.pathOf(*entry).string(), offset);
 }
 
 void NetworkClient::pumpUploads(uint64_t now) {
@@ -3545,12 +3810,41 @@ void NetworkClient::handleFileBegin(Channel& ch, Reader& r) {
         return;
     }
     d.size = size;
-    d.received = 0;
     d.channelId = ch.id;
     d.hashing = true;
     crypto_generichash_init(&d.hash, nullptr, 0, crypto_generichash_BYTES);
     ensureDirectory(fs::path(d.path).parent_path());
-    {
+
+    std::error_code ec;
+    uint64_t existing = 0;
+    if (d.resumeOffset > 0 && fs::is_regular_file(d.path, ec))
+        existing = uint64_t(fs::file_size(d.path, ec));
+    if (ec || existing > size) existing = 0;
+    if (existing > 0) {
+        std::ifstream in(d.path, std::ios::binary);
+        if (!in) {
+            existing = 0;
+        } else {
+            std::vector<char> buf(256 * 1024);
+            uint64_t pos = 0;
+            while (pos < existing && in) {
+                size_t want = size_t(std::min<uint64_t>(buf.size(), existing - pos));
+                in.read(buf.data(), std::streamsize(want));
+                std::streamsize got = in.gcount();
+                if (got <= 0) break;
+                crypto_generichash_update(&d.hash,
+                                          reinterpret_cast<const uint8_t*>(buf.data()),
+                                          size_t(got));
+                pos += uint64_t(got);
+            }
+            if (pos != existing) {
+                existing = 0;
+                crypto_generichash_init(&d.hash, nullptr, 0, crypto_generichash_BYTES);
+            }
+        }
+    }
+    d.received = existing;
+    if (existing == 0) {
         std::ofstream out(d.path, std::ios::binary | std::ios::trunc);
         if (!out) {
             failTransfer(d.transferId, "cannot create download file");
@@ -3568,7 +3862,8 @@ void NetworkClient::handleFileBegin(Channel& ch, Reader& r) {
             t.size = size;
             t.fileName = name.empty() ? t.fileName : name;
             t.folder = folder;
-            t.received = 0;
+            t.received = existing;
+            t.size = size;
             t.active = true;
             t.route = routeLabel(ch.direct ? RouteKind::Direct
                                            : (ch.viaBootstrap ? RouteKind::BootstrapRelay
@@ -3596,6 +3891,25 @@ void NetworkClient::handleFileChunk(Channel& ch, Reader& r) {
     // treating them as a gap.
     if (ch.id != d.channelId) return;
 
+    auto actual = hashBlob(data);
+    if (actual.size() != 32 || std::memcmp(actual.data(), expected.data(), 32) != 0) {
+        Writer w = message(Msg::FileError);
+        w.u64(wireId);
+        w.str("chunk hash mismatch");
+        sendOnChannel(ch, w.take());
+        failTransfer(d.transferId, "chunk verification failed");
+        downloads_.erase(it);
+        return;
+    }
+    // Older peers always start at zero. Skip bytes already present so a
+    // resumed download works even when the sender cannot honour an offset.
+    if (offset + data.size() <= d.received) return;
+    if (offset < d.received) {
+        size_t skip = size_t(d.received - offset);
+        if (skip > data.size()) return;
+        data.erase(data.begin(), data.begin() + std::ptrdiff_t(skip));
+        offset = d.received;
+    }
     if (offset != d.received) {
         logWarn("out-of-order chunk for %s: got offset %llu, expected %llu (chunk %zu)",
                 shortId(ch.peerId, 4, 4).c_str(),
@@ -3606,16 +3920,6 @@ void NetworkClient::handleFileChunk(Channel& ch, Reader& r) {
               ", expected " + std::to_string(d.received) + ")");
         sendOnChannel(ch, w.take());
         failTransfer(d.transferId, "out-of-order chunk");
-        downloads_.erase(it);
-        return;
-    }
-    auto actual = hashBlob(data);
-    if (actual.size() != 32 || std::memcmp(actual.data(), expected.data(), 32) != 0) {
-        Writer w = message(Msg::FileError);
-        w.u64(wireId);
-        w.str("chunk hash mismatch");
-        sendOnChannel(ch, w.take());
-        failTransfer(d.transferId, "chunk verification failed");
         downloads_.erase(it);
         return;
     }

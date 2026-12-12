@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>RoseWire — an early-alpha place to talk and share</title>
-<meta name="description" content="RoseWire is an early-alpha chat and file-sharing app for small groups. Encrypted messages, direct file transfers, account handles without email, and relay assistance for busy public rooms.">
+<title>RoseWire — separate file shares for every group chat</title>
+<meta name="description" content="RoseWire gives every channel its own file share, private peer-to-peer rooms for up to 32 people, and automatic hosted delivery when public rooms outgrow P2P. Encrypted, with no email required.">
 <style>
   @font-face {
     font-family: "JetBrains Mono";
@@ -175,6 +175,7 @@
   .card p { margin: 0; color: var(--fg-muted); }
   .card p + p { margin-top: 10px; }
   .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 16px; }
+  .grid-three { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .steps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-top: 16px; }
   .step { padding: 16px; border: 1px solid var(--border); border-radius: 8px; background: var(--canvas-subtle); }
   .step .num { color: var(--rose); font: 700 11px/1 "JetBrains Mono", monospace; letter-spacing: .08em; }
@@ -191,6 +192,26 @@
   .screenshot-frame { overflow: hidden; border: 1px solid var(--border); border-radius: 8px; background: #141218; }
   .screenshot img { display: block; width: 100%; height: auto; }
   .screenshot figcaption { margin-top: 8px; color: var(--fg-muted); font-size: 12px; }
+
+  .archive-card { margin-top: 16px; border-left: 3px solid var(--rose); }
+  .archive-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 14px 24px; }
+  .archive-head h3 { margin: 0 0 6px; font-size: 18px; }
+  .archive-stats { display: flex; flex-wrap: wrap; gap: 18px; }
+  .archive-stat { min-width: 78px; }
+  .archive-stat strong { display: block; font: 600 20px/1.2 "JetBrains Mono", monospace; color: var(--fg); }
+  .archive-stat span { color: var(--fg-muted); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
+  .archive-tree {
+    margin: 16px 0 0;
+    padding: 12px 14px;
+    overflow: auto;
+    border: 1px solid var(--border-muted);
+    border-radius: 6px;
+    background: var(--canvas-subtle);
+    color: var(--fg-muted);
+    font: 12px/1.65 "JetBrains Mono", ui-monospace, monospace;
+    white-space: pre;
+  }
+  .archive-note { margin: 12px 0 0; color: var(--fg-muted); font-size: 13px; }
 
   .release-top { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px 16px; }
   .release-version { margin: 0; font-size: 24px; letter-spacing: -.02em; }
@@ -242,6 +263,8 @@
     </div>
     <nav class="site-nav" aria-label="Page sections">
       <a href="#screenshot">Screenshot</a>
+      <a href="#archive">Archive</a>
+      <a href="#sharing">Sharing</a>
       <a href="#releases">Releases</a>
       <a href="#privacy">Privacy</a>
       <a href="#faq">FAQ</a>
@@ -254,24 +277,25 @@
   <h1 class="gh-h1"><span class="repo-mark" aria-hidden="true"></span> RoseWire</h1>
 
   <div class="badges" aria-label="Project details">
-    <span class="badge"><span class="badge-label">release</span><span class="badge-value rose" id="release-badge">v0.1.7-alpha</span></span>
+    <span class="badge"><span class="badge-label">release</span><span class="badge-value rose" id="release-badge">v0.1.11-alpha</span></span>
     <span class="badge"><span class="badge-label">platforms</span><span class="badge-value">Linux + Windows preview</span></span>
     <span class="badge"><span class="badge-label">identity</span><span class="badge-value">handle without email</span></span>
+    <span class="badge"><span class="badge-label">files</span><span class="badge-value green">one share per channel</span></span>
     <span class="badge"><span class="badge-label">transport</span><span class="badge-value green">P2P + encrypted relay</span></span>
     <span class="badge"><span class="badge-label">license</span><span class="badge-value">GPL-3.0</span></span>
   </div>
 
   <p class="lead">
-    <strong>RoseWire</strong> is an early-alpha desktop chat and file-sharing app
-    for small groups. You create a room, talk with people you know, and share
-    files that stay on the machines of the people sharing them. Small rooms
-    connect directly. Busy public rooms can hand delivery to a relay that only
-    sees locked data.
+    <strong>RoseWire is group chat with a separate file shelf for every room.</strong>
+    Give each channel its own folder, invite up to 32 people into a private
+    peer-to-peer room, and let busy public rooms move to hosted delivery
+    automatically when direct connections stop keeping up. Messages and files
+    stay encrypted; the relay only handles locked data.
   </p>
 
   <div class="actions">
-    <a id="hero-linux-download" class="btn-primary" href="/updates/alpha/rosewire-0.1.7-linux-x86_64.tar.gz" download>Download for Linux</a>
-    <a id="hero-windows-download" class="btn" href="/updates/alpha/rosewire-0.1.7-windows-x86_64.zip" download>Windows preview</a>
+    <a id="hero-linux-download" class="btn-primary" href="/updates/alpha/rosewire-0.1.11-linux-x86_64.tar.gz" download>Download for Linux</a>
+    <a id="hero-windows-download" class="btn" href="/updates/alpha/rosewire-0.1.11-windows-x86_64.zip" download>Windows preview</a>
     <a class="btn" href="#releases">All releases</a>
   </div>
 
@@ -283,13 +307,91 @@
     <figcaption>An early development build. The interface and features are still changing.</figcaption>
   </figure>
 
+  <h2 class="gh-h2" id="archive">New: the IPTV Archive</h2>
+  <div class="card archive-card">
+    <div class="archive-head">
+      <div>
+        <h3><span class="muted">#</span>iptvarchive is live</h3>
+        <p>
+          RoseWire is now seeding a large community archive of independent TV,
+          hacker shows, and early internet broadcasts. Join <strong>#iptvarchive</strong>,
+          open the file search, and download directly from the <strong>@RoseWire</strong>
+          host while it is online.
+        </p>
+      </div>
+      <div class="archive-stats" aria-label="Archive size">
+        <div class="archive-stat"><strong>78</strong><span>folders</span></div>
+        <div class="archive-stat"><strong>1,582</strong><span>files</span></div>
+        <div class="archive-stat"><strong>~152 GB</strong><span>archive</span></div>
+      </div>
+    </div>
+    <pre class="archive-tree" aria-label="Selected archive collections">.
+├── amateur_logic/
+├── AVGN Upload/
+├── Ben Heck Show/
+├── BSOD Xvid/
+├── Game Hack/
+├── Hackology/
+├── HackTV/
+├── Hak 5/
+├── Hak Tip/
+├── Infinity Exists/
+├── Lock Picking Course/
+├── Systm/
+├── TechCentric/
+├── The Broken/
+├── The Glitch/
+└── ... and more</pre>
+    <p class="archive-note">
+      The archive is being uploaded to the host now; new files appear as the
+      channel share is rescanned. Files are served peer-to-peer and are only
+      available while @RoseWire is online. Rights remain with their respective
+      owners; use the <a href="copyright.html">copyright page</a> to report a
+      problem.
+    </p>
+  </div>
+
+  <h2 class="gh-h2" id="sharing">One room. One share.</h2>
+  <p>
+    RoseWire does not dump every file into one giant shared folder. Every channel
+    gets its own share root, so your work room sees the project files, your
+    friends' room sees the photos, and your reading group sees the books.
+    Different rooms, different audiences, different files.
+  </p>
+  <div class="grid grid-three">
+    <div class="card">
+      <h3>Different files for different rooms</h3>
+      <p>
+        Point each channel at its own folder. RoseWire indexes and browses files
+        only inside that channel, and only members of that channel can request
+        them.
+      </p>
+    </div>
+    <div class="card">
+      <h3>Private rooms stay direct</h3>
+      <p>
+        Create an invite-only channel for up to 32 people. Members connect
+        peer-to-peer, with encrypted relay as fallback when a direct connection
+        is unavailable.
+      </p>
+    </div>
+    <div class="card">
+      <h3>Public rooms scale automatically</h3>
+      <p>
+        Small public rooms run P2P. As a room fills, hosted delivery takes over
+        around 30 online members, then hands back to direct connections when it
+        quiets down. The relay only sees ciphertext.
+      </p>
+    </div>
+  </div>
+
   <h2 class="gh-h2">Why this exists</h2>
   <p>
-    Group chat should feel more like a room and less like a feed. You should be
-    able to talk with people you know, share a file, and leave without your
-    conversation becoming someone else's data or an endless archive. RoseWire is
-    not trying to replace every messaging app. It is trying to be a good place
-    for a few communities that want something calmer.
+    Most group apps treat files as an afterthought: one upload bucket, one link,
+    one audience. Real groups have context. Work stays at work. Photos stay with
+    friends. A project gets its own shelf. RoseWire gives every room a boundary,
+    so you can share the right files with the right people without building
+    another cloud drive.
   </p>
 
   <h2 class="gh-h2">What it is — and what it is not</h2>
@@ -297,15 +399,16 @@
     <div class="card">
       <h3>What RoseWire is</h3>
       <p>
-        A desktop chat and file-sharing app. You get a permanent handle without
-        giving an email address, and you save recovery codes in case you lose
-        your password. You can talk in a room or send a private message to one
-        person.
+        A desktop chat app organized around channels. You get a permanent handle
+        without giving an email address, and you save recovery codes in case you
+        lose your password. You can talk in a room or send a private message to
+        one person.
       </p>
       <p>
-        Files stay with the people sharing them. Downloads go straight from one
-        person to another when possible, or through an encrypted relay when a
-        direct connection is not available.
+        Every channel can have its own file share. Private channels are
+        invite-only and peer-to-peer; public channels can scale into hosted
+        delivery. Files stay with the people sharing them, moving directly or
+        through an encrypted relay.
       </p>
     </div>
     <div class="card">
@@ -317,8 +420,9 @@
         cooperative, and moderation is limited to removing or banning members.
       </p>
       <p>
-        It is not a macOS app or a signed Windows release. There is no installer
-        and no production support promise.
+        Private channels remain P2P in this alpha; hosted scaling currently
+        applies to public channels. It is not a macOS app or a signed Windows
+        release. There is no installer and no production support promise.
       </p>
     </div>
   </div>
@@ -327,18 +431,18 @@
   <div class="steps">
     <div class="step">
       <div class="num">01</div>
-      <h3>Small rooms go direct</h3>
-      <p>Members connect to each other. Messages and files travel between them, not through a central server. If two people cannot connect directly, encrypted traffic can be passed along.</p>
+      <h3>Give every room its own shelf</h3>
+      <p>Attach a folder to each channel. The files you share in one room do not appear in another. Channel search and browsing stay scoped to that room.</p>
     </div>
     <div class="step">
       <div class="num">02</div>
-      <h3>Busy rooms get help</h3>
-      <p>When a public room gets busy, a relay can take over delivery so everyone can keep up. It sees locked boxes of data and passes them along. It does not have the key.</p>
+      <h3>Keep private rooms private</h3>
+      <p>Invite up to 32 people into a private P2P channel. Messages and files go directly between members, with encrypted relay assistance when needed.</p>
     </div>
     <div class="step">
       <div class="num">03</div>
-      <h3>Then it quiets down</h3>
-      <p>When the room empties, it goes back to direct connections. Hosted rooms are live only. When the last person leaves, the temporary room state goes away. There is no server-side chat history to scroll back through.</p>
+      <h3>Let public rooms grow</h3>
+      <p>When a public room outgrows direct P2P delivery, RoseWire promotes it to hosted mode automatically. When the room quiets down, it returns to P2P. The hosted relay cannot read chat or file contents.</p>
     </div>
   </div>
 
@@ -346,13 +450,13 @@
   <p class="section-note">The alpha feed is signed. This page reads the same manifest the desktop client uses.</p>
   <div class="card">
     <div class="release-top">
-      <h3 class="release-version">RoseWire <span id="release-version">0.1.7</span> <span class="muted">alpha</span></h3>
+      <h3 class="release-version">RoseWire <span id="release-version">0.1.11</span> <span class="muted">alpha</span></h3>
       <p class="release-date" id="release-date">Latest signed alpha release</p>
     </div>
     <p class="release-notes" id="release-notes">Release notes are loaded from the signed update feed.</p>
     <div class="release-links">
-      <a id="linux-download" class="btn-primary" href="/updates/alpha/rosewire-0.1.7-linux-x86_64.tar.gz" download>Download Linux tarball</a>
-      <a id="windows-download" class="btn" href="/updates/alpha/rosewire-0.1.7-windows-x86_64.zip" download>Download Windows preview ZIP</a>
+      <a id="linux-download" class="btn-primary" href="/updates/alpha/rosewire-0.1.11-linux-x86_64.tar.gz" download>Download Linux tarball</a>
+      <a id="windows-download" class="btn" href="/updates/alpha/rosewire-0.1.11-windows-x86_64.zip" download>Download Windows preview ZIP</a>
     </div>
   </div>
 
@@ -370,16 +474,16 @@
       <tr>
         <td>Linux</td>
         <td>x86_64</td>
-        <td><code class="code-inline" id="linux-package">rosewire-0.1.7-linux-x86_64.tar.gz</code></td>
+        <td><code class="code-inline" id="linux-package">rosewire-0.1.11-linux-x86_64.tar.gz</code></td>
         <td id="linux-size">~21 MB</td>
-        <td><a id="linux-table-download" href="/updates/alpha/rosewire-0.1.7-linux-x86_64.tar.gz" download>Download</a></td>
+        <td><a id="linux-table-download" href="/updates/alpha/rosewire-0.1.11-linux-x86_64.tar.gz" download>Download</a></td>
       </tr>
       <tr>
         <td>Windows 10 / 11 preview</td>
         <td>x86_64</td>
-        <td><code class="code-inline" id="windows-package">rosewire-0.1.7-windows-x86_64.zip</code></td>
+        <td><code class="code-inline" id="windows-package">rosewire-0.1.11-windows-x86_64.zip</code></td>
         <td id="windows-size">~26 MB</td>
-        <td><a id="windows-table-download" href="/updates/alpha/rosewire-0.1.7-windows-x86_64.zip" download>Download</a></td>
+        <td><a id="windows-table-download" href="/updates/alpha/rosewire-0.1.11-windows-x86_64.zip" download>Download</a></td>
       </tr>
     </tbody>
   </table>
@@ -408,12 +512,28 @@
   <h2 class="gh-h2" id="privacy">Privacy, without the jargon</h2>
   <p class="section-note">This is the short version. The <a href="privacy.html">full Privacy Policy</a> explains what is collected and how long it is kept.</p>
   <div class="privacy">
-    <p><strong>Your messages and files are locked on your device.</strong> People in the room can open them. The relay can pass them along, but it does not hold the key.</p>
+    <p><strong>Your messages and files are locked on your device.</strong> People in the room can open them. The relay can pass them along, but it does not hold the key. Channel shares are scoped to the channel they belong to: members of one room do not see files shared in another.</p>
     <p><strong>The network still sees some things.</strong> It can see your handle, your network address, which rooms you join, when you are online, and technical details needed to connect people. It cannot read chat or file contents. Direct transfers can reveal your address to the person you are sending to, unless you use a relay or VPN.</p>
     <p><strong>The operator can step in, but not read.</strong> Accounts can be suspended and addresses can be blocked. Room owners and moderators can remove or ban members. Because content is encrypted, nobody can read it to moderate it.</p>
   </div>
 
   <h2 class="gh-h2" id="faq">FAQ</h2>
+  <details class="faq">
+    <summary>Can I share different files with different channels?</summary>
+    <p>Yes. Each channel has its own share root. Files shared there are indexed only for that channel, and only its members can browse or request them.</p>
+  </details>
+  <details class="faq">
+    <summary>How many people can a private channel hold?</summary>
+    <p>Private channels are designed for up to 32 people. They are invite-only and stay peer-to-peer in this alpha.</p>
+  </details>
+  <details class="faq">
+    <summary>When does hosted mode start?</summary>
+    <p>Public rooms promote to hosted delivery at around 30 online members and return to P2P around 24. Private channels remain P2P for now.</p>
+  </details>
+  <details class="faq">
+    <summary>Can hosted mode read my files?</summary>
+    <p>No. Hosted delivery passes encrypted data. The relay does not hold the channel key.</p>
+  </details>
   <details class="faq">
     <summary>Do I need an email address?</summary>
     <p>No. RoseWire uses a permanent handle and a password. You save recovery codes in case you lose the password. Account creation happens in the desktop client, not on this website.</p>
@@ -497,7 +617,7 @@
       const manifest = await response.json();
       if (manifest.channel !== 'alpha' || !manifest.platforms) throw new Error('invalid release feed');
 
-      const version = manifest.version || '0.1.7';
+      const version = manifest.version || '0.1.11';
       versionEl.textContent = version;
       badgeEl.textContent = 'v' + version + '-alpha';
       dateEl.textContent = manifest.published_at
@@ -522,7 +642,7 @@
         document.getElementById('windows-size').textContent = humanSize(windows.size);
       }
     } catch (error) {
-      dateEl.textContent = 'The signed release feed is unavailable right now. The fallback links point to 0.1.7.';
+      dateEl.textContent = 'The signed release feed is unavailable right now. The fallback links point to 0.1.11.';
     }
   })();
 })();
