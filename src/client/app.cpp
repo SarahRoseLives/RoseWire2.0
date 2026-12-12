@@ -1051,11 +1051,12 @@ void App::drawLeftPanel(NetState& st) {
         }
     }
 
-    ImGui::Spacing();
-    if (ImGui::CollapsingHeader("PEERS IN MESH", ImGuiTreeNodeFlags_DefaultOpen)) {
+    auto collectPeerIds = [&](bool channelOnly) {
         std::vector<std::string> ids;
         ids.reserve(st.peers.size());
+        if (channelOnly && (!currentChannel || !currentChannel->joined)) return ids;
         for (auto& [id, p] : st.peers) {
+            if (channelOnly && !peerInChannel(*currentChannel, id)) continue;
             if (!showOffline_ && !p.online && p.route == RouteKind::Offline) continue;
             ids.push_back(id);
         }
@@ -1067,46 +1068,69 @@ void App::drawLeftPanel(NetState& st) {
             if (oa != ob) return oa;
             return pa.nickname < pb.nickname;
         });
-        if (ids.empty()) ImGui::TextDisabled("No peers yet — waiting for the mesh.");
-        for (auto& id : ids) {
-            NetPeer& p = st.peers[id];
-            ImGui::PushID(id.c_str());
-            bool sel = selectedPeer_ == id;
-            ImGui::PushStyleColor(ImGuiCol_Text, hexColor(p.color));
-            std::string label = "● @" + truncate(p.nickname, 18);
-            auto unreadIt = st.directUnread.find(id);
-            if (unreadIt != st.directUnread.end() && unreadIt->second > 0)
-                label += " (" + std::to_string(unreadIt->second) + ")";
-            if (ImGui::Selectable(label.c_str(), sel)) {
-                selectedPeer_ = id;
-            }
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("@%s", p.nickname.c_str());
-            ImGui::PopStyleColor();
-            ImGui::SameLine(ImGui::GetWindowWidth() - 84.0f);
-            ImGui::TextColored(routeColor(p.route), "[%s]", routeTag(p.route));
-            std::string note;
-            if (currentChannel && currentChannel->joined) {
-                if (peerInChannel(*currentChannel, id)) {
-                    auto cit = p.channelFiles.find(currentChannelId);
-                    if (cit != p.channelFiles.end() && cit->second.haveSummary)
-                        note = std::to_string(cit->second.count) + " files in channel";
-                    else if (cit != p.channelFiles.end() && cit->second.haveIndex)
-                        note = std::to_string(cit->second.files.size()) + " files in channel";
-                    else
-                        note = "waiting for channel index";
-                } else {
-                    note = "not in this channel";
-                }
+        return ids;
+    };
+
+    auto drawPeerEntry = [&](const std::string& id) {
+        NetPeer& p = st.peers[id];
+        ImGui::PushID(id.c_str());
+        bool sel = selectedPeer_ == id;
+        ImGui::PushStyleColor(ImGuiCol_Text, hexColor(p.color));
+        std::string label = "● @" + truncate(p.nickname, 18);
+        auto unreadIt = st.directUnread.find(id);
+        if (unreadIt != st.directUnread.end() && unreadIt->second > 0)
+            label += " (" + std::to_string(unreadIt->second) + ")";
+        if (ImGui::Selectable(label.c_str(), sel)) selectedPeer_ = id;
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("@%s", p.nickname.c_str());
+        ImGui::PopStyleColor();
+        ImGui::SameLine(ImGui::GetWindowWidth() - 84.0f);
+        ImGui::TextColored(routeColor(p.route), "[%s]", routeTag(p.route));
+        std::string note;
+        if (currentChannel && currentChannel->joined) {
+            if (peerInChannel(*currentChannel, id)) {
+                auto cit = p.channelFiles.find(currentChannelId);
+                if (cit != p.channelFiles.end() && cit->second.haveSummary)
+                    note = std::to_string(cit->second.count) + " files in channel";
+                else if (cit != p.channelFiles.end() && cit->second.haveIndex)
+                    note = std::to_string(cit->second.files.size()) + " files in channel";
+                else
+                    note = "waiting for channel index";
             } else {
-                note = "select a channel";
+                note = "not in this channel";
             }
-            if (p.webrtc) note += " • RTC";
-            if (p.route == RouteKind::Direct && p.pingMs > 0)
-                note += " • " + std::to_string(p.pingMs) + "ms";
-            ImGui::TextDisabled("   %s", note.c_str());
-            ImGui::PopID();
+        } else {
+            note = "select a channel";
+        }
+        if (p.webrtc) note += " • RTC";
+        if (p.route == RouteKind::Direct && p.pingMs > 0)
+            note += " • " + std::to_string(p.pingMs) + "ms";
+        ImGui::TextDisabled("   %s", note.c_str());
+        ImGui::PopID();
+    };
+
+    ImGui::Spacing();
+    ImGui::PushID("channel-peers");
+    if (ImGui::CollapsingHeader("PEERS IN CHANNEL", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (!currentChannel || !currentChannel->joined) {
+            ImGui::TextDisabled("Select a joined channel to see its peers.");
+        } else {
+            auto ids = collectPeerIds(true);
+            if (ids.empty())
+                ImGui::TextDisabled("No connected peers in #%s yet.",
+                                    currentChannel->manifest.name.c_str());
+            for (auto& id : ids) drawPeerEntry(id);
         }
     }
+    ImGui::PopID();
+
+    ImGui::Spacing();
+    ImGui::PushID("mesh-peers");
+    if (ImGui::CollapsingHeader("PEERS IN MESH", ImGuiTreeNodeFlags_DefaultOpen)) {
+        auto ids = collectPeerIds(false);
+        if (ids.empty()) ImGui::TextDisabled("No peers yet — waiting for the mesh.");
+        for (auto& id : ids) drawPeerEntry(id);
+    }
+    ImGui::PopID();
 
     ImGui::End();
 }
@@ -1646,8 +1670,8 @@ void App::drawPeerBrowser(NetState& st) {
     for (auto& [folder, entries] : folders) {
         ImGui::PushID(folder.c_str());
         ImGuiTreeNodeFlags tflags = ImGuiTreeNodeFlags_DefaultOpen |
-                                    ImGuiTreeNodeFlags_SpanAvailWidth |
                                     ImGuiTreeNodeFlags_Framed;
+        ImGui::SetNextItemAllowOverlap();
         bool open = ImGui::TreeNodeEx("##folder", tflags, "%s (%zu)", folder.c_str(),
                                       entries.size());
         ImGui::SameLine();
