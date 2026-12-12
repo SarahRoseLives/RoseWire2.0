@@ -90,9 +90,12 @@ struct NetPeer {
         bool haveIndex = false;
         bool indexing = false;
         bool haveSummary = false;
+        bool stale = false;
         uint32_t count = 0;
         uint64_t bytes = 0;
         uint64_t version = 0;
+        uint64_t indexVersion = 0;
+        uint64_t indexingVersion = 0;
     };
     std::unordered_map<std::string, ChannelFiles> channelFiles;
     uint64_t lastSeen = 0;

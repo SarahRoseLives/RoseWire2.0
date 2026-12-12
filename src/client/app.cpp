@@ -1469,7 +1469,8 @@ void App::drawSearch(NetState& st, ChannelState& channel) {
         if (!peerOnline(p) || !peerInChannel(channel, pid)) continue;
         auto cit = p.channelFiles.find(cid);
         if (cit != p.channelFiles.end() && cit->second.haveSummary &&
-            cit->second.count > 0 && !cit->second.haveIndex) {
+            (!cit->second.haveIndex || cit->second.stale) &&
+            (cit->second.count > 0 || !cit->second.files.empty())) {
             needIndexes = true;
             break;
         }
@@ -1631,6 +1632,16 @@ void App::drawPeerBrowser(NetState& st) {
         ImGui::SameLine();
         if (ImGui::SmallButton("Download all files"))
             net_.requestChannelFolder(peer.id, chId, "");
+    }
+    if (cfIt != peer.channelFiles.end() && cfIt->second.haveSummary &&
+        (!cfIt->second.haveIndex || cfIt->second.stale) &&
+        (cfIt->second.count > 0 || !cfIt->second.files.empty())) {
+        uint64_t now = nowMs();
+        if (requestedFilesChannel_ != chId || now - requestedFilesAt_ > 5000) {
+            net_.requestChannelFiles(chId);
+            requestedFilesChannel_ = chId;
+            requestedFilesAt_ = now;
+        }
     }
     ImGui::SetNextItemWidth(-1.0f);
     ImGui::InputTextWithHint("##peerfilter", "Filter peer folder...", peerFilter_,

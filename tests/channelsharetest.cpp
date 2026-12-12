@@ -213,6 +213,19 @@ int main() {
         return completed >= 2;
     }, 12000), "folder download completes");
 
+    // A new summary must not blank the visible index while a refresh is pending.
+    na.rescanChannelShare(ch1Id);
+    CHECK(waitFor([&] {
+        std::lock_guard<std::mutex> lk(nb.mutex());
+        auto pit = nb.state().peers.find(a.idHex());
+        if (pit == nb.state().peers.end()) return false;
+        auto cit = pit->second.channelFiles.find(ch1Id);
+        return cit != pit->second.channelFiles.end() && cit->second.haveSummary &&
+               cit->second.stale;
+    }, 12000), "channel summary marks index stale");
+    CHECK(!channelFiles(nb, a.idHex(), ch1Id).empty(),
+          "old channel index remains visible during refresh");
+
     // A partial failed download can resume from the existing local bytes.
     {
         auto files = channelFiles(nb, a.idHex(), ch1Id);
@@ -265,8 +278,17 @@ int main() {
         return false;
     }, 12000), "attachment-only channel message arrives");
 
-    // Clearing a share must remove the remote channel index.
+    // Clearing a share must remove the remote channel index after a refresh.
     na.setChannelShare(ch1Id, "");
+    CHECK(waitFor([&] {
+        std::lock_guard<std::mutex> lk(nb.mutex());
+        auto pit = nb.state().peers.find(a.idHex());
+        if (pit == nb.state().peers.end()) return false;
+        auto cit = pit->second.channelFiles.find(ch1Id);
+        return cit != pit->second.channelFiles.end() && cit->second.haveSummary &&
+               cit->second.count == 0 && cit->second.stale;
+    }, 12000), "cleared share summary is received");
+    nb.requestChannelFiles(ch1Id);
     CHECK(waitFor([&] { return channelFiles(nb, a.idHex(), ch1Id).empty(); }, 12000),
           "clearing a channel share clears remote index");
 

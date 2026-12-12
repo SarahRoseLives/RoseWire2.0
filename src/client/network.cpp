@@ -1135,8 +1135,10 @@ void NetworkClient::drainCommands() {
                         // an already loaded index) resets the display and
                         // makes file lists flicker.
                         if (cit == pit->second.channelFiles.end() ||
-                            !cit->second.haveSummary || cit->second.haveIndex ||
-                            cit->second.count == 0)
+                            !cit->second.haveSummary)
+                            return;
+                        if (!cit->second.stale &&
+                            (cit->second.haveIndex || cit->second.count == 0))
                             return;
                         if (std::find(targets.begin(), targets.end(), pid) == targets.end())
                             targets.push_back(pid);
@@ -3364,23 +3366,20 @@ void NetworkClient::handleChannelFileSummary(Channel& ch, Reader& r) {
     std::lock_guard<std::mutex> lk(stateMu_);
     NetPeer& p = ensurePeerLocked(ch.peerId);
     auto& cf = p.channelFiles[id];
-    bool changed = !cf.haveSummary || cf.version != version || cf.count != count;
     cf.haveSummary = true;
     cf.count = count;
     cf.bytes = bytes;
     cf.version = version;
-    if (changed) {
-        cf.files.clear();
-        cf.haveIndex = false;
-    }
+    if (!cf.haveIndex)
+        cf.stale = true;
+    else
+        cf.stale = cf.version != cf.indexVersion || cf.count != cf.files.size();
 }
 
 void NetworkClient::handleChannelFileIndexReq(Channel& ch, Reader& r) {
     Key32 cid = readKey32(r);
     if (!r.ok()) return;
     std::string id = idHexOf(cid);
-    auto sit = channelShares_.find(id);
-    if (sit == channelShares_.end()) return;
     {
         std::lock_guard<std::mutex> lk(stateMu_);
         auto* channel = findChannelLocked(id);
@@ -3388,6 +3387,8 @@ void NetworkClient::handleChannelFileIndexReq(Channel& ch, Reader& r) {
                                                              channelKeyFromHex(ch.peerId)))
             return;
     }
+    // sendChannelFileIndex sends an empty index when the share is gone, which
+    // lets a peer clear a stale file list instead of leaving it on screen.
     sendChannelFileIndex(ch.peerId, id);
 }
 
@@ -3458,6 +3459,7 @@ void NetworkClient::handleChannelFileIndexBegin(Channel& ch, Reader& r) {
     // Clearing here makes repeated index requests flicker the file browser.
     cf.pendingFiles.clear();
     cf.indexing = true;
+    cf.indexingVersion = cf.version;
 }
 
 void NetworkClient::handleChannelFileIndex(Channel& ch, Reader& r) {
@@ -3494,6 +3496,9 @@ void NetworkClient::handleChannelFileIndexEnd(Channel& ch, Reader& r) {
         cf.indexing = false;
     }
     cf.haveIndex = true;
+    cf.indexVersion = cf.indexingVersion;
+    cf.stale = cf.haveSummary &&
+               (cf.version != cf.indexVersion || cf.count != cf.files.size());
 }
 
 void NetworkClient::sendPresence(const std::string& peerId) {
