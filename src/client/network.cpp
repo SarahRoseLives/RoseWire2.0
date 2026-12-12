@@ -274,6 +274,7 @@ void NetworkClient::stop() {
     hostedRooms_.clear();
     downloadQueue_.clear();
     downloads_.clear();
+    resumeDownloads_.clear();
     uploads_.clear();
     if (tlsCtx_) {
         SSL_CTX_free(tlsCtx_);
@@ -709,125 +710,371 @@ void NetworkClient::run() {
     channels_.clear();
 }
 
-void NetworkClient::beginDownload(const std::string& peerId, const std::string& channelId,
-                                  const FileEntry& entry, uint64_t resumeUiId, bool announce) {
-    bool peerUsable = false;
+void NetworkClient::removeDownloadWires(const std::shared_ptr<Download>& download) {
+    for (auto it = downloads_.begin(); it != downloads_.end();) {
+        if (it->second == download)
+            it = downloads_.erase(it);
+        else
+            ++it;
+    }
+}
+
+void NetworkClient::failDownload(const std::shared_ptr<Download>& download,
+                                 const std::string& reason, bool removeFile) {
+    if (!download || download->failed) return;
+    download->failed = true;
+    removeDownloadWires(download);
+    std::error_code ec;
+    if (removeFile) {
+        fs::remove(download->path, ec);
+        resumeDownloads_.erase(download->transferId);
+    } else if (download->received > 0) {
+        for (auto& s : download->sources) s.failed = true;
+        resumeDownloads_[download->transferId] = download;
+    } else {
+        fs::remove(download->path, ec);
+        resumeDownloads_.erase(download->transferId);
+    }
     {
         std::lock_guard<std::mutex> lk(stateMu_);
-        auto pit = state_.peers.find(peerId);
-        peerUsable = pit != state_.peers.end() &&
-                     (pit->second.online || pit->second.route != RouteKind::Offline);
+        for (auto& t : state_.transfers) {
+            if (t.id != download->transferId) continue;
+            t.active = false;
+            t.failed = true;
+            t.completed = false;
+            t.speed = 0;
+            t.error = reason;
+            t.received = download->received;
+            break;
+        }
     }
-    if (!peerUsable) {
-        if (announce) pushToast("Peer is offline; try again when it reconnects");
+}
+
+void NetworkClient::finalizeDownload(const std::shared_ptr<Download>& download) {
+    if (!download || download->failed) return;
+    if (!download->haveHash || download->received != download->size) return;
+    std::string err;
+    auto raw = hashFile(download->path, err);
+    if (raw.size() != 32 ||
+        std::memcmp(raw.data(), download->expectedHash.data(), 32) != 0) {
+        failDownload(download, "whole-file hash mismatch", true);
         return;
     }
-
-    ensureDirectory(cfg_.downloadDir);
-    uint64_t wireId = nextTransferId_++;
-    uint64_t uiId = wireId;
-    std::string path;
-    uint64_t offset = 0;
-    std::string safeName = sanitizeFilename(entry.name);
-
+    removeDownloadWires(download);
+    resumeDownloads_.erase(download->transferId);
     {
         std::lock_guard<std::mutex> lk(stateMu_);
-        NetTransfer* old = nullptr;
-        if (resumeUiId != 0) {
-            for (auto& t : state_.transfers) {
-                if (t.id == resumeUiId && !t.active && t.failed && !t.outgoing &&
-                    t.peerId == peerId && t.channelId == channelId &&
-                    std::memcmp(t.fileId.data(), entry.id.data(), 32) == 0) {
-                    old = &t;
-                    break;
-                }
-            }
-        }
-        if (old) {
-            uiId = old->id;
-            path = old->path;
-            std::error_code ec;
-            uint64_t existing = 0;
-            if (!path.empty() && fs::is_regular_file(path, ec))
-                existing = uint64_t(fs::file_size(path, ec));
-            if (ec) existing = 0;
-            if (path.empty()) path = uniqueDownloadPath(cfg_.downloadDir, safeName);
-            if (existing > entry.size) {
-                std::error_code rec;
-                fs::remove(path, rec);
-                existing = 0;
-                path = uniqueDownloadPath(cfg_.downloadDir, safeName);
-            }
-            offset = existing;
-            old->wireId = wireId;
-            old->channelId = channelId;
-            old->fileId = entry.id;
-            old->fileName = entry.name;
-            old->folder = entry.folder;
-            old->path = path;
-            old->size = entry.size;
-            old->received = offset;
-            old->active = true;
-            old->completed = false;
-            old->failed = false;
-            old->speed = 0;
-            old->error.clear();
-            old->startedMs = nowMs();
-            old->lastUpdateMs = old->startedMs;
-            old->lastBytes = offset;
-            auto pit = state_.peers.find(peerId);
-            old->route = pit != state_.peers.end() ? routeLabel(pit->second.route) : "Pending";
-        } else {
-            path = uniqueDownloadPath(cfg_.downloadDir, safeName);
-            NetTransfer t;
-            t.id = uiId;
-            t.wireId = wireId;
-            t.fileName = entry.name;
-            t.folder = entry.folder;
-            t.peerId = peerId;
-            auto pit = state_.peers.find(peerId);
-            t.peerName = pit != state_.peers.end() ? pit->second.nickname : shortId(peerId);
-            t.path = path;
-            t.channelId = channelId;
-            t.fileId = entry.id;
-            t.size = entry.size;
-            t.received = 0;
-            t.active = true;
-            t.startedMs = nowMs();
-            t.lastUpdateMs = t.startedMs;
-            t.route = pit != state_.peers.end() ? routeLabel(pit->second.route) : "Pending";
-            state_.transfers.insert(state_.transfers.begin(), t);
+        for (auto& t : state_.transfers) {
+            if (t.id != download->transferId) continue;
+            t.received = t.size;
+            t.active = false;
+            t.completed = true;
+            t.failed = false;
+            t.speed = 0;
+            t.sourceDone = t.sourceCount;
+            if (t.sourceCount > 1) t.route = "swarm";
+            break;
         }
     }
+    pushToast("Downloaded " + fs::path(download->path).filename().string());
+}
 
-    Download d;
-    d.peerId = peerId;
-    d.transferId = uiId;
-    d.path = path;
-    d.fileId = entry.id;
-    d.size = entry.size;
-    d.received = offset;
-    d.resumeOffset = offset;
-    downloads_[wireId] = d;
-
-    onDemandPeers_.insert(peerId);
-    wanted_.insert(peerId);
+void NetworkClient::startDownloadRange(const std::shared_ptr<Download>& download,
+                                       const std::string& peerId,
+                                       const std::string& channelId, uint64_t begin,
+                                       uint64_t end) {
+    if (!download || download->failed) return;
+    if (begin > end || (begin == end && download->size != 0)) return;
+    uint64_t wireId = nextTransferId_++;
+    DownloadSource source;
+    source.peerId = peerId;
+    source.wireId = wireId;
+    source.begin = begin;
+    source.end = end;
+    download->sources.push_back(source);
+    downloads_[wireId] = download;
 
     Writer w = message(channelId.empty() ? Msg::FileRequest : Msg::ChannelFileRequest);
     w.u64(wireId);
     if (!channelId.empty()) writeKey32(w, channelKeyFromHex(channelId));
-    writeKey32(w, entry.id);
-    w.u64(offset);
+    writeKey32(w, download->fileId);
+    w.u64(begin);
+    bool full = begin == 0 && end == download->size;
+    w.u64(full ? 0 : end - begin);
     sendToPeer(peerId, w.take());
+    wanted_.insert(peerId);
 
+    std::set<std::string> peers;
+    for (auto& s : download->sources) peers.insert(s.peerId);
+    std::lock_guard<std::mutex> lk(stateMu_);
+    for (auto& t : state_.transfers) {
+        if (t.id != download->transferId) continue;
+        t.sourceCount = int(peers.size());
+        t.sourceDone = 0;
+        if (t.wireId == 0) t.wireId = wireId;
+        break;
+    }
+}
+
+void NetworkClient::beginDownload(const std::string& peerId, const std::string& channelId,
+                                  const FileEntry& entry, uint64_t resumeUiId, bool announce) {
+    std::shared_ptr<Download> download;
+    std::string path;
+    uint64_t uiId = resumeUiId;
+    uint64_t priorReceived = 0;
+    bool priorRow = false;
+
+    bool haveResumeState = false;
+    if (resumeUiId != 0) {
+        auto rit = resumeDownloads_.find(resumeUiId);
+        if (rit != resumeDownloads_.end()) {
+            download = rit->second;
+            if (download->fileId != entry.id || download->size != entry.size ||
+                download->channelId != channelId) {
+                download.reset();
+                resumeDownloads_.erase(rit);
+            } else {
+                haveResumeState = true;
+            }
+        }
+        std::lock_guard<std::mutex> lk(stateMu_);
+        for (auto& t : state_.transfers) {
+            if (t.id != resumeUiId) continue;
+            priorRow = true;
+            path = t.path;
+            priorReceived = t.received;
+            break;
+        }
+    }
+
+    std::vector<std::string> sourcePeers;
+    {
+        std::lock_guard<std::mutex> lk(stateMu_);
+        std::set<std::string> seen;
+        auto addPeer = [&](const std::string& id) {
+            if (id.empty() || id == identity_.idHex()) return;
+            if (!seen.insert(id).second) return;
+            auto pit = state_.peers.find(id);
+            if (pit == state_.peers.end()) return;
+            if (!pit->second.online && pit->second.route == RouteKind::Offline) return;
+            if (!channelId.empty()) {
+                auto cit = pit->second.channelFiles.find(channelId);
+                if (cit == pit->second.channelFiles.end()) return;
+                bool found = false;
+                for (auto& f : cit->second.files)
+                    if (f.size == entry.size &&
+                        std::memcmp(f.id.data(), entry.id.data(), 32) == 0) {
+                        found = true;
+                        break;
+                    }
+                if (!found) return;
+            }
+            sourcePeers.push_back(id);
+            if (sourcePeers.size() >= 4) return;
+        };
+        addPeer(peerId);
+        if (!channelId.empty()) {
+            std::vector<std::string> others;
+            for (auto& [id, p] : state_.peers) {
+                if (id == peerId) continue;
+                if (!p.online && p.route == RouteKind::Offline) continue;
+                auto cit = p.channelFiles.find(channelId);
+                if (cit == p.channelFiles.end()) continue;
+                for (auto& f : cit->second.files)
+                    if (f.size == entry.size &&
+                        std::memcmp(f.id.data(), entry.id.data(), 32) == 0) {
+                        others.push_back(id);
+                        break;
+                    }
+            }
+            std::sort(others.begin(), others.end(), [&](const std::string& a, const std::string& b) {
+                auto pa = state_.peers.find(a);
+                auto pb = state_.peers.find(b);
+                auto rank = [](RouteKind r) {
+                    switch (r) {
+                    case RouteKind::Direct: return 0;
+                    case RouteKind::PeerRelay: return 1;
+                    case RouteKind::BootstrapRelay: return 2;
+                    case RouteKind::Connecting: return 3;
+                    case RouteKind::Offline: return 4;
+                    }
+                    return 4;
+                };
+                if (pa == state_.peers.end() || pb == state_.peers.end()) return a < b;
+                int ra = rank(pa->second.route);
+                int rb = rank(pb->second.route);
+                if (ra != rb) return ra < rb;
+                return a < b;
+            });
+            for (auto& id : others) {
+                if (sourcePeers.size() >= 4) break;
+                addPeer(id);
+            }
+        }
+    }
+    if (sourcePeers.empty()) {
+        if (announce) pushToast("No online peer currently has that file");
+        return;
+    }
+    if (haveResumeState) resumeDownloads_.erase(download->transferId);
+
+    if (!download) {
+        download = std::make_shared<Download>();
+        download->transferId = resumeUiId ? resumeUiId : nextTransferId_++;
+        download->path = path;
+        download->channelId = channelId;
+        download->fileId = entry.id;
+        download->size = entry.size;
+        download->chunkSize = kChunkSize;
+        uint64_t count = (entry.size + kChunkSize - 1) / kChunkSize;
+        download->chunks.assign(size_t(count), 0);
+        std::error_code ec;
+        if (!download->path.empty() && fs::is_regular_file(download->path, ec)) {
+            uint64_t have = uint64_t(fs::file_size(download->path, ec));
+            if (ec || have > entry.size) {
+                have = 0;
+                fs::remove(download->path, ec);
+            }
+            for (uint64_t i = 0; i < count; ++i) {
+                uint64_t start = i * kChunkSize;
+                uint64_t end = std::min<uint64_t>(entry.size, start + kChunkSize);
+                if (end <= have) {
+                    download->chunks[size_t(i)] = 1;
+                    download->received += end - start;
+                }
+            }
+        }
+        if (download->path.empty() || !fs::is_regular_file(download->path, ec)) {
+            download->path = uniqueDownloadPath(cfg_.downloadDir, sanitizeFilename(entry.name));
+            std::error_code cec;
+            std::ofstream out(download->path, std::ios::binary | std::ios::trunc);
+            if (!out) {
+                if (announce) pushToast("Cannot create download file");
+                return;
+            }
+            out.close();
+            if (entry.size > 0) fs::resize_file(download->path, entry.size, cec);
+        }
+    } else {
+        std::error_code ec;
+        if (!fs::is_regular_file(download->path, ec)) {
+            std::ofstream out(download->path, std::ios::binary | std::ios::trunc);
+            if (!out) {
+                if (announce) pushToast("Cannot create download file");
+                return;
+            }
+            out.close();
+            fs::resize_file(download->path, download->size, ec);
+        }
+        if (download->chunks.size() !=
+            size_t((download->size + download->chunkSize - 1) / download->chunkSize))
+            download->chunks.assign(size_t((download->size + download->chunkSize - 1) /
+                                           download->chunkSize),
+                                    0);
+    }
+    uiId = download->transferId;
+    download->sources.clear();
+    download->failed = false;
+
+    if (uiId == 0) uiId = download->transferId;
+    {
+        std::lock_guard<std::mutex> lk(stateMu_);
+        NetTransfer* row = nullptr;
+        for (auto& t : state_.transfers)
+            if (t.id == uiId) { row = &t; break; }
+        if (!row) {
+            NetTransfer t;
+            t.id = uiId;
+            t.fileName = entry.name;
+            t.folder = entry.folder;
+            t.peerId = peerId;
+            t.peerName = state_.peers.count(peerId) ? state_.peers[peerId].nickname
+                                                    : shortId(peerId);
+            t.path = download->path;
+            t.channelId = channelId;
+            t.fileId = entry.id;
+            t.size = entry.size;
+            t.received = download->received;
+            t.active = true;
+            t.startedMs = nowMs();
+            t.lastUpdateMs = t.startedMs;
+            t.route = "swarm";
+            state_.transfers.insert(state_.transfers.begin(), t);
+            row = &state_.transfers.front();
+        }
+        row->path = download->path;
+        row->channelId = channelId;
+        row->fileId = entry.id;
+        row->size = entry.size;
+        row->received = download->received;
+        row->active = true;
+        row->failed = false;
+        row->completed = false;
+        row->speed = 0;
+        row->error.clear();
+        row->startedMs = nowMs();
+        row->lastUpdateMs = row->startedMs;
+        row->route = sourcePeers.size() > 1 ? "swarm" : row->route;
+        row->sourceCount = 0;
+        row->sourceDone = 0;
+    }
+
+    std::vector<std::pair<uint64_t, uint64_t>> missing;
+    uint64_t count = (download->size + download->chunkSize - 1) / download->chunkSize;
+    for (uint64_t i = 0; i < count;) {
+        if (download->chunks[size_t(i)]) { ++i; continue; }
+        uint64_t start = i;
+        while (i < count && !download->chunks[size_t(i)]) ++i;
+        missing.push_back({start * download->chunkSize,
+                           std::min<uint64_t>(download->size, i * download->chunkSize)});
+    }
+    if (missing.empty()) {
+        if (download->haveHash) finalizeDownload(download);
+        else failDownload(download, "no source hash available", false);
+        return;
+    }
+
+    size_t sourceCount = sourcePeers.size();
+    if (missing.size() == 1 && sourceCount > 1) {
+        uint64_t begin = missing[0].first;
+        uint64_t end = missing[0].second;
+        uint64_t totalChunks = (end - begin + kChunkSize - 1) / kChunkSize;
+        uint64_t base = totalChunks / sourceCount;
+        uint64_t extra = totalChunks % sourceCount;
+        uint64_t cursor = begin;
+        for (size_t i = 0; i < sourceCount; ++i) {
+            uint64_t takeChunks = base + (i < extra ? 1 : 0);
+            uint64_t next = std::min<uint64_t>(end, cursor + takeChunks * kChunkSize);
+            if (next > cursor)
+                startDownloadRange(download, sourcePeers[i], channelId, cursor, next);
+            cursor = next;
+        }
+    } else {
+        for (size_t i = 0; i < missing.size(); ++i)
+            startDownloadRange(download, sourcePeers[i % sourcePeers.size()], channelId,
+                               missing[i].first, missing[i].second);
+    }
+
+    (void)priorReceived;
+    (void)priorRow;
     if (announce) {
-        pushToast((offset > 0 ? "Resuming \"" : "Queued \"") + entry.name + "\" from @" +
-                  shortId(peerId, 4, 4));
+        std::string msg = download->received > 0 ? "Resuming " : "Queued ";
+        msg += "\"" + entry.name + "\" from ";
+        if (sourcePeers.size() > 1)
+            msg += std::to_string(sourcePeers.size()) + " peers";
+        else
+            msg += "@" + shortId(peerId, 4, 4);
+        pushToast(msg);
     }
 }
 
 void NetworkClient::processDownloadQueue() {
-    while (downloads_.size() < 3 && !downloadQueue_.empty()) {
+    auto activeFiles = [&]() {
+        std::set<uint64_t> ids;
+        for (auto& [wire, d] : downloads_) ids.insert(d->transferId);
+        return ids.size();
+    };
+    while (activeFiles() < 3 && !downloadQueue_.empty()) {
         QueuedDownload q = downloadQueue_.front();
         bool online = false;
         {
@@ -1076,7 +1323,9 @@ void NetworkClient::drainCommands() {
             }
             int started = 0;
             for (uint64_t id : ids) {
-                if (int(downloads_.size()) >= 3) break;
+                std::set<uint64_t> activeIds;
+                for (auto& [wire, d] : downloads_) activeIds.insert(d->transferId);
+                if (activeIds.size() >= 3) break;
                 std::string peerId, channelId;
                 Key32 fileId{};
                 {
@@ -1351,11 +1600,17 @@ void NetworkClient::drainCommands() {
             break;
         }
         case Command::ClearDone: {
-            std::lock_guard<std::mutex> lk(stateMu_);
-            state_.transfers.erase(
-                std::remove_if(state_.transfers.begin(), state_.transfers.end(),
-                               [](const NetTransfer& t) { return !t.active; }),
-                state_.transfers.end());
+            std::vector<uint64_t> removed;
+            {
+                std::lock_guard<std::mutex> lk(stateMu_);
+                for (auto& t : state_.transfers)
+                    if (!t.active) removed.push_back(t.id);
+                state_.transfers.erase(
+                    std::remove_if(state_.transfers.begin(), state_.transfers.end(),
+                                   [](const NetTransfer& t) { return !t.active; }),
+                    state_.transfers.end());
+            }
+            for (uint64_t id : removed) resumeDownloads_.erase(id);
             break;
         }
         case Command::DismissPeer: {
@@ -2878,6 +3133,7 @@ void NetworkClient::closeChannel(uint64_t id, bool notifyCarrier, const std::str
     if (it == channels_.end()) return;
     Channel& ch = *it->second;
     if (ch.closing) return;
+    const bool wasRoute = ch.isRoute;
     ch.closing = true;
 
     if (!ch.direct) {
@@ -2902,51 +3158,29 @@ void NetworkClient::closeChannel(uint64_t id, bool notifyCarrier, const std::str
     if (c && c->channelId == ch.id) c->channelId = 0;
 
     std::string peer = ch.peerId;
-    uint64_t closedId = ch.id;
     channels_.erase(it);
 
     if (!peer.empty()) {
-        // A file transfer is pinned to the channel that carried FileBegin.
-        // It cannot migrate to another route mid-stream, so fail transfers
-        // pinned to this closed channel even if the peer has another route.
-        std::vector<uint64_t> deadDown;
-        for (auto& [tid, d] : downloads_)
-            if (d.peerId == peer && d.channelId == closedId) deadDown.push_back(tid);
-        for (uint64_t tid : deadDown) {
-            auto dit = downloads_.find(tid);
-            if (dit != downloads_.end()) {
-                failTransfer(dit->second.transferId, "link lost: " + reason);
-                downloads_.erase(dit);
+        if (wasRoute || !routes_.count(peer)) {
+            std::set<std::shared_ptr<Download>> affected;
+            for (auto& [wire, d] : downloads_) {
+                for (auto& source : d->sources)
+                    if (source.peerId == peer) {
+                        affected.insert(d);
+                        break;
+                    }
             }
+            for (auto& d : affected) failDownload(d, "link lost: " + reason, false);
         }
         for (auto uit = uploads_.begin(); uit != uploads_.end();) {
-            if (uit->second.peerId == peer && uit->second.channelId == closedId) {
+            if (uit->second.peerId == peer) {
                 failTransfer(uit->second.uiId, "link lost: " + reason);
                 uit = uploads_.erase(uit);
             } else {
                 ++uit;
             }
         }
-        // Only fail the rest if this peer has no alternative route left.
         if (!routes_.count(peer)) {
-            deadDown.clear();
-            for (auto& [tid, d] : downloads_)
-                if (d.peerId == peer) deadDown.push_back(tid);
-            for (uint64_t tid : deadDown) {
-                auto dit = downloads_.find(tid);
-                if (dit != downloads_.end()) {
-                    failTransfer(dit->second.transferId, "link lost: " + reason);
-                    downloads_.erase(dit);
-                }
-            }
-            for (auto uit = uploads_.begin(); uit != uploads_.end();) {
-                if (uit->second.peerId == peer) {
-                    failTransfer(uit->second.uiId, "link lost: " + reason);
-                    uit = uploads_.erase(uit);
-                } else {
-                    ++uit;
-                }
-            }
             discovery_[peer].nextAttempt = nowMs() + 700;
             wanted_.insert(peer);
         }
@@ -3626,6 +3860,7 @@ void NetworkClient::handleFileRequest(Channel& ch, Reader& r) {
     uint64_t wireId = r.u64();
     Key32 fileId = readKey32(r);
     uint64_t offset = r.remaining() >= 8 ? r.u64() : 0;
+    uint64_t length = r.remaining() >= 8 ? r.u64() : 0;
     if (!r.ok()) return;
     std::string idHex = idHexOf(fileId);
     const FileEntry* entry = shared_.find(idHex);
@@ -3636,12 +3871,31 @@ void NetworkClient::handleFileRequest(Channel& ch, Reader& r) {
         sendOnChannel(ch, w.take());
         return;
     }
-    beginUpload(ch, wireId, *entry, shared_.pathOf(*entry).string(), offset);
+    beginUpload(ch, wireId, *entry, shared_.pathOf(*entry).string(), offset, length);
+}
+
+Key32 NetworkClient::contentHash(const std::string& path, uint64_t size, std::string& err) {
+    std::error_code ec;
+    uint64_t mtime = 0;
+    auto ft = fs::last_write_time(path, ec);
+    if (!ec) mtime = uint64_t(ft.time_since_epoch().count());
+    auto it = fileHashCache_.find(path);
+    if (it != fileHashCache_.end() && it->second.size == size && it->second.mtime == mtime)
+        return it->second.hash;
+    auto raw = hashFile(path, err);
+    if (raw.size() != 32) return Key32{};
+    Key32 hash{};
+    std::memcpy(hash.data(), raw.data(), 32);
+    fileHashCache_[path] = FileHashCacheEntry{size, mtime, hash};
+    return hash;
 }
 
 void NetworkClient::beginUpload(Channel& ch, uint64_t wireId, const FileEntry& entry,
-                                const std::string& path, uint64_t offset) {
+                                const std::string& path, uint64_t offset, uint64_t length) {
     if (offset > entry.size) offset = 0;
+    uint64_t end = entry.size;
+    if (length > 0 && offset + length < end) end = offset + length;
+    if (end < offset) end = offset;
     Upload up;
     up.peerId = ch.peerId;
     up.channelId = ch.id;
@@ -3650,21 +3904,39 @@ void NetworkClient::beginUpload(Channel& ch, uint64_t wireId, const FileEntry& e
     up.path = path;
     up.size = entry.size;
     up.offset = offset;
-    up.hashing = true;
+    up.end = end;
     crypto_generichash_init(&up.hash, nullptr, 0, crypto_generichash_BYTES);
-    for (uint64_t pos = 0; pos < offset;) {
-        size_t want = size_t(std::min<uint64_t>(uint64_t(kChunkSize), offset - pos));
-        std::vector<uint8_t> data;
+    if (end == entry.size) {
+        // The sender streams through EOF, so the whole-file hash can be built
+        // while sending (including the prefix on a resumed transfer).
+        up.hashing = true;
+        for (uint64_t pos = 0; pos < offset;) {
+            size_t want = size_t(std::min<uint64_t>(uint64_t(kChunkSize), offset - pos));
+            std::vector<uint8_t> data;
+            std::string err;
+            if (!readFileChunk(path, pos, want, data, err) || data.empty()) {
+                Writer w = message(Msg::FileError);
+                w.u64(wireId);
+                w.str(err.empty() ? "cannot read file for resume" : err);
+                sendOnChannel(ch, w.take());
+                return;
+            }
+            crypto_generichash_update(&up.hash, data.data(), data.size());
+            pos += data.size();
+        }
+    } else {
+        // A bounded range skips part of the file, so hash the whole file now.
         std::string err;
-        if (!readFileChunk(path, pos, want, data, err) || data.empty()) {
+        Key32 whole = contentHash(path, entry.size, err);
+        if (whole[0] == 0 && whole[1] == 0 && whole[2] == 0 && whole[3] == 0) {
             Writer w = message(Msg::FileError);
             w.u64(wireId);
-            w.str(err.empty() ? "cannot read file for resume" : err);
+            w.str(err.empty() ? "cannot hash file for range" : err);
             sendOnChannel(ch, w.take());
             return;
         }
-        crypto_generichash_update(&up.hash, data.data(), data.size());
-        pos += data.size();
+        up.wholeHash.assign(whole.begin(), whole.end());
+        up.hashing = false;
     }
     uploads_[{ch.peerId, wireId}] = up;
 
@@ -3720,6 +3992,7 @@ void NetworkClient::handleChannelFileRequest(Channel& ch, Reader& r) {
         return;
     }
     uint64_t offset = r.remaining() >= 8 ? r.u64() : 0;
+    uint64_t length = r.remaining() >= 8 ? r.u64() : 0;
     const FileEntry* entry = sit->second.index.find(fileIdHex);
     if (!entry) {
         Writer w = message(Msg::FileError);
@@ -3728,7 +4001,7 @@ void NetworkClient::handleChannelFileRequest(Channel& ch, Reader& r) {
         sendOnChannel(ch, w.take());
         return;
     }
-    beginUpload(ch, wireId, *entry, sit->second.index.pathOf(*entry).string(), offset);
+    beginUpload(ch, wireId, *entry, sit->second.index.pathOf(*entry).string(), offset, length);
 }
 
 void NetworkClient::pumpUploads(uint64_t now) {
@@ -3743,9 +4016,9 @@ void NetworkClient::pumpUploads(uint64_t now) {
             failTransfer(up.uiId, "link lost during upload");
             continue;
         }
-        while (budget > 0 && up.offset < up.size) {
+        while (budget > 0 && up.offset < up.end) {
             if (!carrierWritable(ch->carrierFd, kChunkSize + 512)) break;
-            size_t want = size_t(std::min<uint64_t>(uint64_t(kChunkSize), up.size - up.offset));
+            size_t want = size_t(std::min<uint64_t>(uint64_t(kChunkSize), up.end - up.offset));
             std::vector<uint8_t> data;
             std::string err;
             if (!readFileChunk(up.path, up.offset, want, data, err)) {
@@ -3775,9 +4048,12 @@ void NetworkClient::pumpUploads(uint64_t now) {
             budget -= std::min<uint64_t>(budget, data.size());
             updateTransferProgress(up.uiId, up.offset, up.size);
         }
-        if (up.offset >= up.size) {
-            std::vector<uint8_t> total(crypto_generichash_BYTES);
-            crypto_generichash_final(&up.hash, total.data(), total.size());
+        if (up.offset >= up.end) {
+            std::vector<uint8_t> total = up.wholeHash;
+            if (total.size() != crypto_generichash_BYTES) {
+                total.resize(crypto_generichash_BYTES);
+                crypto_generichash_final(&up.hash, total.data(), total.size());
+            }
             Writer w = message(Msg::FileEnd);
             w.u64(up.wireId);
             w.raw(total.data(), total.size());
@@ -3804,78 +4080,26 @@ void NetworkClient::handleFileBegin(Channel& ch, Reader& r) {
         sendOnChannel(ch, w.take());
         return;
     }
-    Download& d = it->second;
-    if (ch.peerId != d.peerId || std::memcmp(fileId.data(), d.fileId.data(), 32) != 0) {
-        Writer w = message(Msg::FileError);
-        w.u64(wireId);
-        w.str("transfer does not match request");
-        sendOnChannel(ch, w.take());
-        failTransfer(d.transferId, "transfer does not match request");
-        downloads_.erase(it);
+    auto download = it->second;
+    DownloadSource* source = nullptr;
+    for (auto& s : download->sources)
+        if (s.wireId == wireId) { source = &s; break; }
+    if (!source || source->peerId != ch.peerId) return;
+    if (download->failed) return;
+    if (std::memcmp(fileId.data(), download->fileId.data(), 32) != 0 ||
+        size != download->size) {
+        failDownload(download, "transfer metadata mismatch", true);
         return;
     }
-    d.size = size;
-    d.channelId = ch.id;
-    d.hashing = true;
-    crypto_generichash_init(&d.hash, nullptr, 0, crypto_generichash_BYTES);
-    ensureDirectory(fs::path(d.path).parent_path());
-
-    std::error_code ec;
-    uint64_t existing = 0;
-    if (d.resumeOffset > 0 && fs::is_regular_file(d.path, ec))
-        existing = uint64_t(fs::file_size(d.path, ec));
-    if (ec || existing > size) existing = 0;
-    if (existing > 0) {
-        std::ifstream in(d.path, std::ios::binary);
-        if (!in) {
-            existing = 0;
-        } else {
-            std::vector<char> buf(256 * 1024);
-            uint64_t pos = 0;
-            while (pos < existing && in) {
-                size_t want = size_t(std::min<uint64_t>(buf.size(), existing - pos));
-                in.read(buf.data(), std::streamsize(want));
-                std::streamsize got = in.gcount();
-                if (got <= 0) break;
-                crypto_generichash_update(&d.hash,
-                                          reinterpret_cast<const uint8_t*>(buf.data()),
-                                          size_t(got));
-                pos += uint64_t(got);
+    if (!name.empty()) {
+        std::lock_guard<std::mutex> lk(stateMu_);
+        for (auto& t : state_.transfers)
+            if (t.id == download->transferId) {
+                t.fileName = name;
+                t.folder = folder;
+                break;
             }
-            if (pos != existing) {
-                existing = 0;
-                crypto_generichash_init(&d.hash, nullptr, 0, crypto_generichash_BYTES);
-            }
-        }
     }
-    d.received = existing;
-    if (existing == 0) {
-        std::ofstream out(d.path, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            failTransfer(d.transferId, "cannot create download file");
-            Writer w = message(Msg::FileError);
-            w.u64(wireId);
-            w.str("cannot create download file");
-            sendOnChannel(ch, w.take());
-            downloads_.erase(it);
-            return;
-        }
-    }
-    std::lock_guard<std::mutex> lk(stateMu_);
-    for (auto& t : state_.transfers) {
-        if (t.id == d.transferId) {
-            t.size = size;
-            t.fileName = name.empty() ? t.fileName : name;
-            t.folder = folder;
-            t.received = existing;
-            t.size = size;
-            t.active = true;
-            t.route = routeLabel(ch.direct ? RouteKind::Direct
-                                           : (ch.viaBootstrap ? RouteKind::BootstrapRelay
-                                                              : RouteKind::PeerRelay));
-        }
-    }
-    (void)fileId;
 }
 
 void NetworkClient::handleFileChunk(Channel& ch, Reader& r) {
@@ -3889,105 +4113,115 @@ void NetworkClient::handleFileChunk(Channel& ch, Reader& r) {
 
     auto it = downloads_.find(wireId);
     if (it == downloads_.end()) return;
-    Download& d = it->second;
-    if (ch.peerId != d.peerId) return;
-    // A transfer is pinned to the link that carried FileBegin. Frames from a
-    // previous/upgraded route may still arrive; ignore them rather than
-    // treating them as a gap.
-    if (ch.id != d.channelId) return;
+    auto download = it->second;
+    if (download->failed) return;
+    DownloadSource* source = nullptr;
+    for (auto& s : download->sources)
+        if (s.wireId == wireId) { source = &s; break; }
+    if (!source || source->peerId != ch.peerId) return;
 
     auto actual = hashBlob(data);
     if (actual.size() != 32 || std::memcmp(actual.data(), expected.data(), 32) != 0) {
-        Writer w = message(Msg::FileError);
-        w.u64(wireId);
-        w.str("chunk hash mismatch");
-        sendOnChannel(ch, w.take());
-        failTransfer(d.transferId, "chunk verification failed");
-        downloads_.erase(it);
+        failDownload(download, "chunk verification failed", false);
         return;
     }
-    // Older peers always start at zero. Skip bytes already present so a
-    // resumed download works even when the sender cannot honour an offset.
-    if (offset + data.size() <= d.received) return;
-    if (offset < d.received) {
-        size_t skip = size_t(d.received - offset);
-        if (skip > data.size()) return;
+
+    uint64_t start = offset;
+    uint64_t finish = offset + data.size();
+    if (finish <= source->begin || start >= source->end) {
+        if (start >= source->end && download->haveHash) {
+            Writer w = message(Msg::FileError);
+            w.u64(wireId);
+            w.str("range complete");
+            sendOnChannel(ch, w.take());
+            source->complete = true;
+            downloads_.erase(it);
+        }
+        return;
+    }
+    if (start < source->begin) {
+        size_t skip = size_t(source->begin - start);
+        if (skip >= data.size()) return;
         data.erase(data.begin(), data.begin() + std::ptrdiff_t(skip));
-        offset = d.received;
+        start = source->begin;
     }
-    if (offset != d.received) {
-        logWarn("out-of-order chunk for %s: got offset %llu, expected %llu (chunk %zu)",
-                shortId(ch.peerId, 4, 4).c_str(),
-                (unsigned long long)offset, (unsigned long long)d.received, data.size());
-        Writer w = message(Msg::FileError);
-        w.u64(wireId);
-        w.str("out-of-order chunk (got " + std::to_string(offset) +
-              ", expected " + std::to_string(d.received) + ")");
-        sendOnChannel(ch, w.take());
-        failTransfer(d.transferId, "out-of-order chunk");
-        downloads_.erase(it);
+    if (finish > source->end) {
+        size_t keep = size_t(source->end - start);
+        if (keep == 0) return;
+        data.resize(keep);
+        finish = source->end;
+    }
+    if (start % download->chunkSize != 0) {
+        failDownload(download, "unaligned chunk", false);
         return;
     }
+    uint64_t chunk = start / download->chunkSize;
+    if (chunk >= download->chunks.size()) return;
+    uint64_t expectedLen =
+        std::min<uint64_t>(download->chunkSize, download->size - start);
+    if (data.size() != expectedLen) {
+        failDownload(download, "short range chunk", false);
+        return;
+    }
+    if (download->chunks[size_t(chunk)]) return;
     std::string err;
-    if (!writeFileChunk(d.path, offset, data, err)) {
-        failTransfer(d.transferId, err);
-        downloads_.erase(it);
+    if (!writeFileChunk(download->path, start, data, err)) {
+        failDownload(download, err, false);
         return;
     }
-    if (d.hashing) crypto_generichash_update(&d.hash, data.data(), data.size());
-    d.received += data.size();
-    updateTransferProgress(d.transferId, d.received, d.size);
+    download->chunks[size_t(chunk)] = 1;
+    download->received += data.size();
+    updateTransferProgress(download->transferId, download->received, download->size);
 }
 
 void NetworkClient::handleFileEnd(Channel& ch, Reader& r) {
     uint64_t wireId = r.u64();
     const uint8_t* hashPtr = r.takePtr(32);
     if (!r.ok() || !hashPtr) return;
-    Key32 expected{};
-    std::memcpy(expected.data(), hashPtr, 32);
+    Key32 hash{};
+    std::memcpy(hash.data(), hashPtr, 32);
 
     auto it = downloads_.find(wireId);
     if (it == downloads_.end()) return;
-    if (ch.peerId != it->second.peerId) return;
-    if (ch.id != it->second.channelId) return;
-    Download d = it->second;
-    downloads_.erase(it);
-
-    std::vector<uint8_t> total(crypto_generichash_BYTES);
-    crypto_generichash_final(&d.hash, total.data(), total.size());
-    bool ok = d.received == d.size && std::memcmp(total.data(), expected.data(), 32) == 0;
-    if (!ok) {
-        std::error_code ec;
-        fs::remove(d.path, ec);
-        failTransfer(d.transferId, "whole-file hash mismatch");
+    auto download = it->second;
+    if (download->failed) return;
+    DownloadSource* source = nullptr;
+    for (auto& s : download->sources)
+        if (s.wireId == wireId) { source = &s; break; }
+    if (!source || source->peerId != ch.peerId) return;
+    source->complete = true;
+    if (!download->haveHash) {
+        download->expectedHash = hash;
+        download->haveHash = true;
+    } else if (std::memcmp(download->expectedHash.data(), hash.data(), 32) != 0) {
+        failDownload(download, "sources disagree on file hash", true);
         return;
     }
     {
         std::lock_guard<std::mutex> lk(stateMu_);
-        for (auto& t : state_.transfers) {
-            if (t.id == d.transferId) {
-                t.received = t.size;
-                t.active = false;
-                t.completed = true;
-                t.failed = false;
-                t.speed = 0;
-                t.route = routeLabel(ch.direct ? RouteKind::Direct
-                                               : (ch.viaBootstrap ? RouteKind::BootstrapRelay
-                                                                  : RouteKind::PeerRelay));
+        for (auto& t : state_.transfers)
+            if (t.id == download->transferId) {
+                t.sourceDone++;
+                break;
             }
-        }
     }
-    pushToast("Downloaded " + fs::path(d.path).filename().string());
+    if (download->received == download->size && download->haveHash)
+        finalizeDownload(download);
 }
 
 void NetworkClient::handleFileError(Channel& ch, Reader& r) {
     uint64_t wireId = r.u64();
     std::string reason = r.str();
     auto dit = downloads_.find(wireId);
-    if (dit != downloads_.end() && dit->second.peerId == ch.peerId) {
-        failTransfer(dit->second.transferId, reason);
-        downloads_.erase(dit);
-        return;
+    if (dit != downloads_.end()) {
+        auto download = dit->second;
+        DownloadSource* source = nullptr;
+        for (auto& s : download->sources)
+            if (s.wireId == wireId) { source = &s; break; }
+        if (source && source->peerId == ch.peerId) {
+            failDownload(download, reason, false);
+            return;
+        }
     }
     for (auto uit = uploads_.begin(); uit != uploads_.end();) {
         if (uit->second.peerId == ch.peerId && uit->second.wireId == wireId) {

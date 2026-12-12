@@ -184,6 +184,8 @@ struct NetTransfer {
     Key32 fileId{};
     uint64_t size = 0;
     uint64_t received = 0;
+    int sourceCount = 0;
+    int sourceDone = 0;
     double speed = 0;
     bool outgoing = false;
     bool active = false;
@@ -353,6 +355,8 @@ private:
         std::string path;
         uint64_t size = 0;
         uint64_t offset = 0;
+        uint64_t end = 0;
+        std::vector<uint8_t> wholeHash;
         bool hashing = false;
         crypto_generichash_state hash{};
         uint64_t lastUpdate = 0;
@@ -404,19 +408,28 @@ private:
         uint64_t lastAntiEntropy = 0;
     };
 
-    struct Download {
+    struct DownloadSource {
         std::string peerId;
-        uint64_t channelId = 0;
+        uint64_t wireId = 0;
+        uint64_t begin = 0;
+        uint64_t end = 0;
+        bool complete = false;
+        bool failed = false;
+    };
+
+    struct Download {
         uint64_t transferId = 0;
         std::string path;
+        std::string channelId;
         Key32 fileId{};
         uint64_t size = 0;
         uint64_t received = 0;
-        uint64_t resumeOffset = 0;
-        bool hashing = false;
-        crypto_generichash_state hash{};
-        uint64_t lastUpdate = 0;
-        uint64_t lastBytes = 0;
+        uint64_t chunkSize = kChunkSize;
+        std::vector<uint8_t> chunks;
+        std::vector<DownloadSource> sources;
+        Key32 expectedHash{};
+        bool haveHash = false;
+        bool failed = false;
     };
 
     // ---- thread ----------------------------------------------------------
@@ -486,7 +499,8 @@ private:
     void handleFileIndexEnd(Channel& ch, Reader& r);
     void handleFileRequest(Channel& ch, Reader& r);
     void beginUpload(Channel& ch, uint64_t wireId, const FileEntry& entry,
-                     const std::string& path, uint64_t offset = 0);
+                     const std::string& path, uint64_t offset = 0,
+                     uint64_t length = 0);
     void handleFileBegin(Channel& ch, Reader& r);
     void handleFileChunk(Channel& ch, Reader& r);
     void handleFileEnd(Channel& ch, Reader& r);
@@ -667,8 +681,16 @@ private:
     std::string channelsPath_;
     ssl_ctx_st* tlsCtx_ = nullptr;
 
+    struct FileHashCacheEntry {
+        uint64_t size = 0;
+        uint64_t mtime = 0;
+        Key32 hash{};
+    };
+    std::map<std::string, FileHashCacheEntry> fileHashCache_;
+
     std::map<std::pair<std::string, uint64_t>, Upload> uploads_;
-    std::unordered_map<uint64_t, Download> downloads_;
+    std::unordered_map<uint64_t, std::shared_ptr<Download>> downloads_;
+    std::unordered_map<uint64_t, std::shared_ptr<Download>> resumeDownloads_;
     struct QueuedDownload {
         std::string peerId;
         std::string channelId;
@@ -679,6 +701,13 @@ private:
                        const FileEntry& entry, uint64_t resumeUiId = 0,
                        bool announce = true);
     void processDownloadQueue();
+    void startDownloadRange(const std::shared_ptr<Download>& download, const std::string& peerId,
+                            const std::string& channelId, uint64_t begin, uint64_t end);
+    void finalizeDownload(const std::shared_ptr<Download>& download);
+    void failDownload(const std::shared_ptr<Download>& download, const std::string& reason,
+                      bool removeFile = false);
+    void removeDownloadWires(const std::shared_ptr<Download>& download);
+    Key32 contentHash(const std::string& path, uint64_t size, std::string& err);
 
     std::unordered_map<int, std::unique_ptr<WebRtcLink>> rtcLinks_;
     int nextRtcLinkId_ = 1;

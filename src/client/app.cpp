@@ -1771,11 +1771,19 @@ void App::drawTransfers(NetState& st) {
             ImGui::TableSetColumnIndex(1);
             {
                 ImVec4 dirColor = t.outgoing ? hexColor("#fbbf24") : hexColor("#4ade80");
-                ImGui::TextColored(dirColor, t.outgoing ? "↑ To @%s" : "↓ From @%s",
-                                   t.peerName.c_str());
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip(t.outgoing ? "Uploading to @%s" : "Downloading from @%s",
-                                      t.peerName.c_str());
+                if (!t.outgoing && t.sourceCount > 1) {
+                    ImGui::TextColored(dirColor, "↓ From %d peers", t.sourceCount);
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip("Downloading chunks from %d peers",
+                                          t.sourceCount);
+                } else {
+                    ImGui::TextColored(dirColor, t.outgoing ? "↑ To @%s" : "↓ From @%s",
+                                       t.peerName.c_str());
+                    if (ImGui::IsItemHovered())
+                        ImGui::SetTooltip(t.outgoing ? "Uploading to @%s"
+                                                     : "Downloading from @%s",
+                                          t.peerName.c_str());
+                }
             }
             ImGui::TableSetColumnIndex(2);
             ImGui::TextDisabled("%s", t.route.c_str());

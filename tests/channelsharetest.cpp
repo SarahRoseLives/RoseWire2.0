@@ -316,6 +316,100 @@ int main() {
     CHECK(channelFiles(nb, a.idHex(), ch2Id).empty(), "B cannot see channel two index");
     CHECK(channelFiles(nc, a.idHex(), ch1Id).empty(), "C cannot see channel one index after joining two");
 
+    // Two peers with the same file id can serve disjoint ranges in parallel.
+    {
+        fs::create_directories(base / "a" / "swarm");
+        fs::create_directories(base / "b" / "swarm");
+        std::string payload(128 * 1024, '\0');
+        for (size_t i = 0; i < payload.size(); ++i)
+            payload[i] = char((i * 31 + 7) & 0xff);
+        {
+            std::ofstream out(base / "a" / "swarm" / "same.bin", std::ios::binary);
+            out.write(payload.data(), std::streamsize(payload.size()));
+        }
+        {
+            std::ofstream out(base / "b" / "swarm" / "same.bin", std::ios::binary);
+            out.write(payload.data(), std::streamsize(payload.size()));
+        }
+
+        std::string swarmName = "swarm-" + randomHex(2);
+        na.createChannel(swarmName, "swarm test", false);
+        std::string swarmId;
+        CHECK(waitFor([&] { swarmId = channelId(na, swarmName); return !swarmId.empty(); }, 12000),
+              "swarm channel created");
+        nb.requestChannelDirectory();
+        nc.requestChannelDirectory();
+        CHECK(waitFor([&] {
+            std::lock_guard<std::mutex> lk(nb.mutex());
+            for (auto& m : nb.state().directory)
+                if (channelIdHex(m.id) == swarmId) return true;
+            return false;
+        }, 8000), "B sees swarm channel");
+        CHECK(waitFor([&] {
+            std::lock_guard<std::mutex> lk(nc.mutex());
+            for (auto& m : nc.state().directory)
+                if (channelIdHex(m.id) == swarmId) return true;
+            return false;
+        }, 8000), "C sees swarm channel");
+        nb.joinPublicChannel(swarmId);
+        nc.joinPublicChannel(swarmId);
+        CHECK(waitJoined(nb, swarmId), "B joins swarm channel");
+        CHECK(waitJoined(nc, swarmId), "C joins swarm channel");
+        CHECK(waitRoster(na, swarmId, b.idHex()), "A sees B in swarm channel");
+        CHECK(waitRoster(na, swarmId, c.idHex()), "A sees C in swarm channel");
+        CHECK(waitRoster(nb, swarmId, c.idHex()), "B sees C in swarm channel");
+        CHECK(waitRoster(nc, swarmId, b.idHex()), "C sees B in swarm channel");
+        na.setChannelShare(swarmId, (base / "a" / "swarm").string());
+        nb.setChannelShare(swarmId, (base / "b" / "swarm").string());
+
+        auto waitPeerFiles = [&](NetworkClient& n, const std::string& peerId) {
+            return waitFor([&] {
+                std::lock_guard<std::mutex> lk(n.mutex());
+                auto pit = n.state().peers.find(peerId);
+                if (pit == n.state().peers.end()) return false;
+                auto cit = pit->second.channelFiles.find(swarmId);
+                return cit != pit->second.channelFiles.end() && cit->second.haveIndex &&
+                       !cit->second.files.empty();
+            }, 12000);
+        };
+        auto waitPeerSummary = [&](NetworkClient& n, const std::string& peerId) {
+            return waitFor([&] {
+                std::lock_guard<std::mutex> lk(n.mutex());
+                auto pit = n.state().peers.find(peerId);
+                if (pit == n.state().peers.end()) return false;
+                auto cit = pit->second.channelFiles.find(swarmId);
+                return cit != pit->second.channelFiles.end() &&
+                       cit->second.haveSummary && cit->second.count > 0;
+            }, 12000);
+        };
+        CHECK(waitPeerSummary(nc, a.idHex()), "C receives A swarm summary");
+        CHECK(waitPeerSummary(nc, b.idHex()), "C receives B swarm summary");
+        nc.requestChannelFiles(swarmId);
+        CHECK(waitPeerFiles(nc, a.idHex()), "C receives A swarm index");
+        CHECK(waitPeerFiles(nc, b.idHex()), "C receives B swarm index");
+
+        std::string fileId;
+        {
+            auto files = channelFiles(nc, a.idHex(), swarmId);
+            CHECK(files.size() == 1, "swarm source has one file");
+            if (!files.empty()) fileId = hexEncode(files[0].id.data(), 32);
+        }
+        CHECK(!fileId.empty(), "swarm file id available");
+        nc.requestChannelFile(a.idHex(), swarmId, fileId);
+        CHECK(waitFor([&] {
+            std::lock_guard<std::mutex> lk(nc.mutex());
+            for (auto& t : nc.state().transfers)
+                if (t.fileName == "same.bin" && t.completed)
+                    return t.sourceCount >= 2;
+            return false;
+        }, 20000), "swarm download completes from multiple peers");
+        {
+            std::ifstream in(base / "c" / "dl" / "same.bin", std::ios::binary);
+            std::string got((std::istreambuf_iterator<char>(in)), {});
+            CHECK(got == payload, "swarm file contents match");
+        }
+    }
+
     na.stop(); nb.stop(); nc.stop();
 
     // Restarting a client must reload the persisted channel share.
